@@ -32,16 +32,37 @@ pub fn load() -> Vec<PathBuf> {
         .collect()
 }
 
+fn save_to(f: &Path, list: &[PathBuf]) {
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = codebaby_core::fsx::write(f, text);
+    }
+}
+
 pub fn remember(root: &Path) {
     let Some(f) = file() else { return };
     let mut list = load();
     list.retain(|p| p != root);
     list.insert(0, root.to_path_buf());
     list.truncate(MAX);
-    if let Some(dir) = f.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    save_to(&f, &list);
+}
+
+/// 从最近打开列表移除单条记录（不删除磁盘上的项目目录）
+pub fn remove(root: &Path) {
+    let Some(f) = file() else { return };
+    let mut list = load();
+    let before = list.len();
+    list.retain(|p| p != root);
+    if list.len() != before {
+        save_to(&f, &list);
     }
-    if let Ok(text) = serde_json::to_string_pretty(&list) {
-        let _ = codebaby_core::fsx::write(f, text);
-    }
+}
+
+/// 清空最近打开列表（不删除磁盘上的项目目录）
+pub fn clear() {
+    let Some(f) = file() else { return };
+    save_to(&f, &[]);
 }

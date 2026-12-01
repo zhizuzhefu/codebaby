@@ -271,23 +271,68 @@ impl Shell {
             .w(px(692.))
             .gap_1()
             .when(!recent.is_empty(), |this| {
-                this.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted).child("最近打开"))
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted).child("最近打开"))
+                        .child(
+                            Button::new("recent-clear")
+                                .ghost()
+                                .xsmall()
+                                .label("清空")
+                                .tooltip("清空最近打开的项目列表（不会删除本地文件）")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    recent::clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .children(recent.into_iter().enumerate().map(|(ix, root)| {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let path = root.display().to_string();
+                let open_root = root.clone();
+                let remove_root = root;
                 h_flex()
-                    .id(("recent", ix))
-                    .px_2()
-                    .py_1()
-                    .gap_3()
+                    .group("recent-row")
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
                     .rounded(cx.theme().radius)
-                    .cursor_pointer()
                     .hover(|d| d.bg(cx.theme().table_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_project(root.clone(), window, cx)))
-                    .child(Icon::new(IconName::Folder).small().text_color(muted))
-                    .child(div().w(px(160.)).text_sm().font_weight(FontWeight::MEDIUM).child(name))
-                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_xs().text_color(muted).child(path))
+                    .child(
+                        h_flex()
+                            .id(("recent", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .gap_3()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_project(open_root.clone(), window, cx)))
+                            .child(Icon::new(IconName::Folder).small().text_color(muted))
+                            .child(div().w(px(160.)).text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_xs().text_color(muted).child(path)),
+                    )
+                    .child(
+                        div()
+                            .invisible()
+                            .group_hover("recent-row", |d| d.visible())
+                            .child(
+                                Button::new(("recent-remove", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .tooltip("从列表移除（不会删除本地文件）")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        recent::remove(&remove_root);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
             }))
     }
 }
