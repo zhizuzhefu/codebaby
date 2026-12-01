@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "codebaby-core",
