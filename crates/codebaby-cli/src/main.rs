@@ -51,7 +51,7 @@ fn main() -> ExitCode {
         Cmd::Collection { action } => cmd_item(action.into()),
         Cmd::Fmt { paths, check, fix } => cmd_fmt(&paths, check, fix),
         Cmd::Doctor { env, json } => cmd_doctor(env.as_deref(), json),
-        Cmd::Guide { init: true, update, .. } => cmd_guide_init(update),
+        Cmd::Guide { init: true, update, claude_rules, .. } => cmd_guide_init(update, claude_rules),
         Cmd::Guide { topic, init: false, .. } => match guide::topic(topic.as_deref().unwrap_or_default()) {
             Some(text) => {
                 println!("{text}");
@@ -332,9 +332,12 @@ fn cmd_verify(env: Option<String>, report: Option<&str>, output: Option<String>,
 }
 
 /// `send --suggest`：真实响应 → 可直接粘贴的 expect / capture（与 Desktop 响应面板「字段」页同一实现）
-fn print_suggestions(status: &str, body: &str) {
+fn print_suggestions(status: &str, body: &str, is_bad: bool) {
     let fields = codebaby_core::suggest::fields(body, 3, 60);
     let (dim, reset) = ("\x1b[2m", "\x1b[0m");
+    if is_bad {
+        println!("\x1b[33m⚠ 当前响应为异常状态码（{status}），以下仅供查看字段路径，切勿将错误值写入 expect\x1b[0m");
+    }
     if fields.is_empty() {
         println!("{dim}── 建议断言：响应体不是 JSON，可断言状态码与整个响应体{reset}");
         println!("  \"expect\": {{\"status\": {status}, \"body\": {{\"$\": {{\"contains\": \"…\"}}}}}}");
@@ -437,7 +440,7 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
         }
         if suggest {
             let status = if resp.protocol == codebaby_core::config::Protocol::Grpc { format!("\"{}\"", res.status_text()) } else { resp.status.to_string() };
-            print_suggestions(&status, &resp.body);
+            print_suggestions(&status, &resp.body, res.status_is_bad());
         }
     }
     if !res.tests.is_empty() {

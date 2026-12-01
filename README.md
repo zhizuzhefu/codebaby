@@ -207,9 +207,13 @@ codebaby run --report junit > junit.xml        # 退出码照常：0 通过 / 1 
 
 ## 和 AI 配合
 
-让 AI 写用例的话，先让它读 `codebaby guide`，那是一页写法速查，读完就能写出能通过校验的用例。桌面端右上角「⋯」菜单里有「复制用例写法速查」，可以直接贴进对话。`codebaby init` 生成的 `AGENTS.md` 和 `CLAUDE.md` 也写好了这条约定，Claude Code、Codex 等工具在项目目录里会自动读到。
+让 AI 写用例的话，先让它读 `codebaby guide`，那是一页写法速查，读完就能写出能通过校验的用例。桌面端右上角「⋯」菜单里有「复制用例写法速查」，可以直接贴进对话。
 
-AI 写完之后，`codebaby validate` 会检查用例并给出写法建议，`codebaby fmt --fix` 可以一键改写。
+`codebaby init` / `codebaby guide --init` 会自动按仓库类型写入精简 AI 规则（包含覆盖清单、禁止改 `expect` 迎合报错、证据驱动交付等铁律）：
+- **独立测试仓库**：写入根目录 `AGENTS.md` 和 `CLAUDE.md`
+- **业务 Git 仓库**（推荐放子目录，如 `codebaby init e2e`）：自动写入 `<git 根>/.claude/rules/codebaby.md`，绝不触碰业务仓库原有的 `CLAUDE.md` / `AGENTS.md`，并对 `.gitignore` 幂等补齐 `.codebaby/` 和 `envs/*.local.json`
+
+AI 写完之后，按 `codebaby fmt --fix` → `codebaby validate --report json` → `codebaby verify --plan` → `codebaby verify --report json` 闭环验收。
 
 ## 文档
 

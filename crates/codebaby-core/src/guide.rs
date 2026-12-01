@@ -8,7 +8,7 @@
 use crate::scaffold::ScaffoldEntry;
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 速查卡
 pub const QUICKSTART: &str = include_str!("../../../docs/guide/quickstart.md");
@@ -189,35 +189,46 @@ fn type_of(root: &Value, def: &Value) -> String {
 
 // ---------------------------------------------------------------- 项目内 AI 入口
 
-/// 项目内的 AI 入口：通用约定 AGENTS.md（Codex / Cursor 等读取）
-pub const AGENTS_MD: &str = r#"# codebaby 接口测试项目
+/// 单源精简规则：独立测试仓写入 AGENTS.md（CLAUDE.md 用 @AGENTS.md 引用），
+/// 业务 Git 仓库写入 <git_root>/.claude/rules/codebaby.md，避免与宿主仓库冲突。
+pub const AGENTS_MD: &str = r#"# codebaby 测试编写与验收规范
 
-本目录用 [codebaby](https://github.com/zhizuzhefu/codebaby) 做接口自动化测试。AI 编码助手在编写或修改这里的用例前，先执行：
+> 首次编写或遇到不熟悉的协议/语法，先跑 `codebaby guide`（速查卡）或 `codebaby guide <主题>`。
 
-```bash
-codebaby guide          # 速查卡：5 个概念、典型用例、expect / capture 写法、闭环命令（与已安装版本一致，必读）
-codebaby guide <主题>   # 按场景深入：expect capture vars flow auth e2e data setup env web android desktop scripts cli ref
-```
+## 三条红线
+1. **先清单后 JSON**：写用例前先列出覆盖清单并确认——API 用例覆盖 4 类（**正向主流程、鉴权/越权 401/403、参数边界/非法值、状态机/幂等**）；UI 用例覆盖核心路径、异常/空态与关键元素断言。清单未确认前不生成 JSON。
+2. **严禁改 `expect` 迎合报错**：`expect` 必须严格忠于 PRD 或接口契约。`codebaby send --suggest` 仅用于查看响应字段路径，禁止抄写错误返回值；测试失败若是被测系统 Bug，必须如实报告，严禁放宽断言凑通过。
+3. **证据驱动交付**：不跑通闭环验收并贴出真实退出码与 `coverage`，禁止宣称完成。
 
-闭环：写用例 → `codebaby validate --report json`（exit 2 = 配置错误；warn 是写法建议，`codebaby fmt --fix` 自动改写）
-→ `codebaby run --report json`（exit 1 = 断言失败，读 results[].tests[].detail 修；`codebaby run --failed` 只重跑失败的）
-→ `codebaby verify --plan` 预览 → `codebaby verify --report json`（核对 coverage，exit 0 才算完成）。明确验收流程时用 `--workflow`，约定的必验文件用 `--require-case` 固定（guide cli）。
+## 编写硬规范
+- **命名与串联**：用例放 `collections/<模块>/NN-名称.json`（文件名序即执行序）；新建优先 `codebaby new case`（已有 cURL 用 `--curl`）；取值只用 `capture`，禁止写 `post` 脚本。
+- **鉴权与环境**：公共头（如 `Authorization`）放目录的 `collection.json`；测 401 时在用例里覆盖为 `{ "value": "", "disabled": true }`；URL 一律写 `{{baseUrl}}/路径`；变量用 `codebaby vars set`，密钥加 `--secret --local <环境>`，禁止明文写密钥。
+- **断言与类型**：断言一律用 `expect`（仅跨字段计算才用 `tests` JS）；请求体数字变量写 `"{{id:number}}"`；小数比较用 `{"gte": x, "lte": y}`；区分 `null` 与 `{"exists": false}`。
+- **流程与多端**：多流程共用登录时抽独立流程并用 `needs` 依赖，切用户用步骤 `as`；只能在单环境跑的用 `codebaby workflow env` 固定，不写环境守卫脚本；`.codebaby/` 为运行历史，不要修改。
+- **按需查文档**：涉及 `expect` / `capture` / `vars` / `flow` / `auth` / `e2e` / `mixed` / `data` / `setup` / `env` / `grpc` / `ws` / `web` / `android` / `desktop` / `ocr` / `control` / `proxy` / `scripts` / `cli` / `ref` 时，先跑 `codebaby guide <主题>`；UI 定位先跑 `web` / `android` / `desktop snapshot`，禁止盲猜。
 
-约定：
-- 断言写 `expect`，取值写 `capture`；只有跨字段计算才用 JS（tests / post）
-- 用例 = `collections/**/NN-名称.json`，文件名序即执行序；新建用 `codebaby new case <集合目录> <名称> -m <方法>`，已有 curl 用 `--curl "curl …"`
-- 期望结果从需求或契约确定；`codebaby send <用例> --suggest` 用于查看响应路径和断言写法
-- URL 写 `{{baseUrl}}/路径`；变量用 `codebaby vars set …` 写进环境，密钥加 `--secret`，本机真实值用 `--local <环境>`
-- 只能在某个环境跑的，用流程固定环境（`codebaby workflow env <流程> <环境>`），不写环境守卫脚本
-- 界面用例（web / android / desktop）：先 `codebaby web snapshot <url>` / `android snapshot` / `desktop snapshot <应用>` 看元素与定位；API、Web、Android、Mac 桌面可放进同一个流程，`capture` 的值互通
-- 每个场景都要先登录的：登录做成一个流程，其他流程 `needs` 依赖它，不要重复登录；切用户用步骤的 `as`（`codebaby guide flow`）
-- 被测服务由你自己启动；`.codebaby/` 是运行历史，不要修改
+## 闭环验收命令（按序执行）
+1. `codebaby fmt --fix`
+2. `codebaby validate --report json`（必须 0 错）
+3. `codebaby verify -e <环境> [--workflow <流程>] --plan`（核对必验范围，避免副作用重复）
+4. `codebaby verify -e <环境> [--workflow <流程>] [--require-case <文件>] --report json`
+   - 退出码 `0`：核对 `coverage` 无遗漏后交付
+   - 退出码 `1`：读本次 JSON 的 `results[].tests[].detail` 与 `response` 区分用例错或产品 Bug，修用例后用 `codebaby run --failed` 回归，再重跑 `verify`
+   - 退出码 `2`：读 `blocked`、`issues[]` 与 `coverage.unverified[]`，补齐配置或必验用例
 "#;
 
 /// Claude Code 读取 CLAUDE.md：只引用 AGENTS.md，内容只维护一份
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";
 
-/// 项目里 AGENTS.md 的状态
+/// 业务 Git 仓库里的零冲突规则路径（相对 git 根或项目根）
+pub const CLAUDE_RULE_REL: &str = ".claude/rules/codebaby.md";
+
+const SUBDIR_NOTE_PREFIX: &str = "> codebaby 项目目录：`";
+
+/// 常见的业务仓库标志文件：与 `.git` 同时出现时视为宿主业务仓，不写根目录 AGENTS.md / CLAUDE.md
+const HOST_MARKERS: &[&str] = &["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+
+/// 项目里 AI 入口（AGENTS.md 或 .claude/rules/codebaby.md）的状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentEntryStatus {
     Missing,
@@ -229,19 +240,76 @@ pub enum AgentEntryStatus {
     Custom,
 }
 
-/// 历史上 codebaby 生成过的 AGENTS.md 模板（SHA-256）。内容恰好等于其中之一 = 没人改过的旧版；
-/// 其余（标题相同但被改过）视为用户自己维护的，不提示、不覆盖。
+/// 历史上 codebaby 生成过的模板（SHA-256）。内容恰好等于其中之一 = 没人改过的旧版；
+/// 其余视为用户自己维护的，不提示、不覆盖。
 /// 改模板时：把改动前的哈希追加到这里，并更新测试里的 `CURRENT_AGENTS_SHA256`（`agents_template_history_is_maintained` 会提醒）
 const PAST_AGENTS_SHA256: &[&str] = &[
     "b3331d48d6ca199e45ea88a5ab6bdb1d69d33530d3623de3b560344ff4adb084",
     "e38915adec85ef3769d11e2940e2cb8d3c27023e69868464d0fe98edd3b1606f",
     "dd81c4d5da51c9ef2ad82a7089ec99a6a4deb23a193e8c1f1d2e57afd9cad95d",
     "a5cb96e8dfd8525f6e7b76389259b42af2c1da9c96aadf72d4c8d3bd8c267484",
+    "cdc681ec353866f06eb96d037253c6ab90b6f197a831aa2acf20719bf1e5ff97",
 ];
 
 fn sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// 向上查找 `.git`（目录或 worktree 文件），返回所在仓库根
+pub fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let abs = std::fs::canonicalize(start).unwrap_or_else(|_| {
+        if start.is_absolute() {
+            start.to_path_buf()
+        } else {
+            std::env::current_dir().map(|c| c.join(start)).unwrap_or_else(|_| start.to_path_buf())
+        }
+    });
+    let mut dir = if abs.is_dir() { abs } else { abs.parent()?.to_path_buf() };
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// 生成 `.claude/rules/codebaby.md` 内容；子目录模式附带一行相对路径提示
+fn claude_rule_content(rel_dir: Option<&str>) -> String {
+    match rel_dir.filter(|r| !r.is_empty()) {
+        Some(rel) => {
+            let mut lines = AGENTS_MD.lines();
+            let head = lines.next().unwrap_or_default();
+            let rest: Vec<&str> = lines.collect();
+            format!("{head}\n\n{SUBDIR_NOTE_PREFIX}{rel}/`（执行命令前先进入该目录）\n{}\n", rest.join("\n"))
+        }
+        None => AGENTS_MD.to_string(),
+    }
+}
+
+/// 剥离动态子目录提示行，便于与 `AGENTS_MD` / `PAST_AGENTS_SHA256` 统一做版本比对
+fn normalize_rule_text(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut skip_blank = false;
+    for line in text.lines() {
+        if line.starts_with(SUBDIR_NOTE_PREFIX) {
+            skip_blank = true;
+            continue;
+        }
+        if skip_blank && line.is_empty() {
+            skip_blank = false;
+            continue;
+        }
+        skip_blank = false;
+        out.push(line);
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    s
 }
 
 fn classify_agents(text: &str, current: &str, past: &[&str]) -> AgentEntryStatus {
@@ -254,32 +322,109 @@ fn classify_agents(text: &str, current: &str, past: &[&str]) -> AgentEntryStatus
     }
 }
 
+/// 判断是否处于宿主业务 Git 仓库中：子目录模式，或根目录已有业务标志 / 自定义 CLAUDE.md / AGENTS.md
+fn is_host_git_repo(root: &Path, git_root: Option<&Path>, past: &[&str]) -> bool {
+    let Some(gr) = git_root else { return false };
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_git = std::fs::canonicalize(gr).unwrap_or_else(|_| gr.to_path_buf());
+    if canon_root != canon_git {
+        return true;
+    }
+    if HOST_MARKERS.iter().any(|m| root.join(m).exists()) {
+        return true;
+    }
+    if let Ok(t) = std::fs::read_to_string(root.join("CLAUDE.md")) {
+        if t != CLAUDE_MD {
+            return true;
+        }
+    }
+    if let Ok(t) = std::fs::read_to_string(root.join("AGENTS.md")) {
+        if classify_agents(&t, AGENTS_MD, past) == AgentEntryStatus::Custom {
+            return true;
+        }
+    }
+    false
+}
+
+/// 规则文件目标位置：(文件路径, codebaby 项目相对 git 根的子目录)
+fn claude_rule_target(root: &Path) -> (PathBuf, Option<String>) {
+    match find_git_root(root) {
+        Some(gr) => {
+            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let canon_git = std::fs::canonicalize(&gr).unwrap_or_else(|_| gr.clone());
+            let rel = canon_root
+                .strip_prefix(&canon_git)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            (gr.join(CLAUDE_RULE_REL), rel)
+        }
+        None => (root.join(CLAUDE_RULE_REL), None),
+    }
+}
+
 pub fn agent_entry_status(root: &Path) -> AgentEntryStatus {
     agent_entry_status_in(root, PAST_AGENTS_SHA256)
 }
 
 fn agent_entry_status_in(root: &Path, past: &[&str]) -> AgentEntryStatus {
-    match std::fs::read_to_string(root.join("AGENTS.md")) {
-        Err(_) => AgentEntryStatus::Missing,
-        Ok(t) => classify_agents(&t, AGENTS_MD, past),
+    let agents = std::fs::read_to_string(root.join("AGENTS.md")).ok().map(|t| classify_agents(&t, AGENTS_MD, past));
+    let (rule_path, _) = claude_rule_target(root);
+    let rule = std::fs::read_to_string(&rule_path).ok().map(|t| classify_agents(&normalize_rule_text(&t), AGENTS_MD, past));
+    let statuses: Vec<AgentEntryStatus> = [agents, rule].into_iter().flatten().collect();
+    if statuses.is_empty() {
+        AgentEntryStatus::Missing
+    } else if statuses.contains(&AgentEntryStatus::Current) {
+        AgentEntryStatus::Current
+    } else if statuses.contains(&AgentEntryStatus::Outdated) {
+        AgentEntryStatus::Outdated
+    } else {
+        AgentEntryStatus::Custom
     }
 }
 
-/// 在项目根写入 AI 入口文件；已存在的跳过（用户可能已有自己的 AGENTS.md / CLAUDE.md）
+/// 在项目写入 AI 入口：业务 Git 仓自动写入 `.claude/rules/codebaby.md`（零冲突），独立仓写入 `AGENTS.md` / `CLAUDE.md`
 pub fn write_agent_entry(root: &Path) -> Result<Vec<ScaffoldEntry>> {
-    write_agent_entry_with(root, false)
+    write_agent_entry_opts(root, false, false)
 }
 
-/// update = true：旧版 codebaby 生成的 AGENTS.md 更新为当前版本（用户自己写的文件仍不覆盖）
+/// update = true：旧版 codebaby 生成的入口更新为当前版本（用户自己写的不覆盖）
 pub fn write_agent_entry_with(root: &Path, update: bool) -> Result<Vec<ScaffoldEntry>> {
-    write_agent_entry_in(root, update, PAST_AGENTS_SHA256)
+    write_agent_entry_opts(root, update, false)
 }
 
-fn write_agent_entry_in(root: &Path, update: bool, past: &[&str]) -> Result<Vec<ScaffoldEntry>> {
+/// claude_rules = true：显式写入 `.claude/rules/codebaby.md`
+pub fn write_agent_entry_opts(root: &Path, update: bool, claude_rules: bool) -> Result<Vec<ScaffoldEntry>> {
+    write_agent_entry_in(root, update, claude_rules, PAST_AGENTS_SHA256)
+}
+
+fn write_agent_entry_in(root: &Path, update: bool, claude_rules: bool, past: &[&str]) -> Result<Vec<ScaffoldEntry>> {
+    let git_root = find_git_root(root);
+    if claude_rules || is_host_git_repo(root, git_root.as_deref(), past) {
+        let (path, rel) = claude_rule_target(root);
+        let content = claude_rule_content(rel.as_deref());
+        let stale = update
+            && std::fs::read_to_string(&path)
+                .ok()
+                .is_some_and(|t| classify_agents(&normalize_rule_text(&t), AGENTS_MD, past) == AgentEntryStatus::Outdated);
+        let created = !path.exists() || stale;
+        if created {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+            }
+            crate::fsx::write(&path, &content).with_context(|| format!("写入失败: {}", path.display()))?;
+        }
+        return Ok(vec![ScaffoldEntry { path, created }]);
+    }
+
     let mut out = vec![];
     for (name, content) in [("AGENTS.md", AGENTS_MD), ("CLAUDE.md", CLAUDE_MD)] {
         let path = root.join(name);
-        let stale = update && name == "AGENTS.md" && agent_entry_status_in(root, past) == AgentEntryStatus::Outdated;
+        let stale = update
+            && name == "AGENTS.md"
+            && std::fs::read_to_string(&path)
+                .ok()
+                .is_some_and(|t| classify_agents(&t, AGENTS_MD, past) == AgentEntryStatus::Outdated);
         let created = !path.exists() || stale;
         if created {
             crate::fsx::write(&path, content).with_context(|| format!("写入失败: {}", path.display()))?;
@@ -297,7 +442,7 @@ mod tests {
     #[test]
     fn agents_template_history_is_maintained() {
         /// 当前模板 [`AGENTS_MD`] 的 SHA-256
-        const CURRENT_AGENTS_SHA256: &str = "cdc681ec353866f06eb96d037253c6ab90b6f197a831aa2acf20719bf1e5ff97";
+        const CURRENT_AGENTS_SHA256: &str = "4819eaacce869afdc88065aa65bba1508117b8377e4f6d7bddac436d25c0dc35";
         assert_eq!(
             sha256_hex(AGENTS_MD),
             CURRENT_AGENTS_SHA256,
@@ -378,20 +523,20 @@ mod tests {
         let past = [sha256_hex(old)];
         let past: Vec<&str> = past.iter().map(String::as_str).collect();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Missing);
-        write_agent_entry_in(root, false, &past).unwrap();
+        write_agent_entry_in(root, false, false, &past).unwrap();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Current);
         std::fs::write(root.join("AGENTS.md"), old).unwrap();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Outdated);
-        write_agent_entry_in(root, false, &past).unwrap();
+        write_agent_entry_in(root, false, false, &past).unwrap();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Outdated, "不带 update 不覆盖");
-        let e = write_agent_entry_in(root, true, &past).unwrap();
+        let e = write_agent_entry_in(root, true, false, &past).unwrap();
         assert!(e[0].created && !e[1].created);
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Current);
         // 旧版基础上用户改过：不再提示，更新也不覆盖
         let edited = format!("{old}我们团队的约定：…\n");
         std::fs::write(root.join("AGENTS.md"), &edited).unwrap();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Custom);
-        write_agent_entry_in(root, true, &past).unwrap();
+        write_agent_entry_in(root, true, false, &past).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("AGENTS.md")).unwrap(), edited, "用户改过的文件永不覆盖");
     }
 
@@ -403,5 +548,38 @@ mod tests {
         assert!(entries[0].created && !entries[1].created);
         assert_eq!(std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(), "mine\n");
         assert!(std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap().contains("codebaby guide"));
+    }
+
+    #[test]
+    fn host_git_repo_uses_claude_rule_without_touching_host_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "# host claude\n").unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# host agents\n").unwrap();
+
+        // 子目录模式：e2e/ 下初始化，规则写到 repo/.claude/rules/codebaby.md 并注明相对路径
+        let e2e = repo.join("e2e");
+        std::fs::create_dir(&e2e).unwrap();
+        let entries = write_agent_entry(&e2e).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].created);
+        let rule_path = repo.join(CLAUDE_RULE_REL);
+        assert_eq!(std::fs::canonicalize(&entries[0].path).unwrap(), std::fs::canonicalize(&rule_path).unwrap());
+        let rule = std::fs::read_to_string(&rule_path).unwrap();
+        assert!(rule.contains("`e2e/`"), "{rule}");
+        assert_eq!(agent_entry_status(&e2e), AgentEntryStatus::Current);
+        assert_eq!(std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), "# host claude\n");
+        assert_eq!(std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(), "# host agents\n");
+        assert!(!e2e.join("AGENTS.md").exists());
+        assert!(!e2e.join("CLAUDE.md").exists());
+
+        // 根目录模式（宿主仓已有 CLAUDE.md）：同样不覆盖宿主文件
+        std::fs::remove_file(&rule_path).unwrap();
+        let root_entries = write_agent_entry(repo).unwrap();
+        assert_eq!(std::fs::canonicalize(&root_entries[0].path).unwrap(), std::fs::canonicalize(&rule_path).unwrap());
+        assert!(root_entries[0].created);
+        assert!(!std::fs::read_to_string(&rule_path).unwrap().contains(SUBDIR_NOTE_PREFIX));
+        assert_eq!(std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), "# host claude\n");
     }
 }

@@ -29,21 +29,21 @@ pub(crate) fn cmd_init(path: Option<&str>, base_url: Option<&str>) -> u8 {
     }
 }
 
-pub(crate) fn cmd_guide_init(update: bool) -> u8 {
+pub(crate) fn cmd_guide_init(update: bool, claude_rules: bool) -> u8 {
     let root = match project_root_or_err() {
         Ok(r) => r,
         Err(code) => return code,
     };
     let status = guide::agent_entry_status(&root);
-    match guide::write_agent_entry_with(&root, update) {
+    match guide::write_agent_entry_opts(&root, update, claude_rules) {
         Ok(entries) => {
             for e in entries {
-                let agents = e.path.file_name().is_some_and(|n| n == "AGENTS.md");
-                if e.created && agents && status == guide::AgentEntryStatus::Outdated {
+                let managed = e.path.file_name().is_some_and(|n| n == "AGENTS.md" || n == "codebaby.md");
+                if e.created && managed && status == guide::AgentEntryStatus::Outdated {
                     println!("已更新: {}", e.path.display());
                 } else if e.created {
                     println!("创建: {}", e.path.display());
-                } else if agents && status == guide::AgentEntryStatus::Outdated {
+                } else if managed && status == guide::AgentEntryStatus::Outdated {
                     eprintln!("跳过已存在: {}（是旧版入口：加 --update 更新）", e.path.display());
                 } else {
                     eprintln!("跳过已存在: {}", e.path.display());

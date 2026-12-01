@@ -50,12 +50,59 @@ const DEMO_LOGIN: &str = r#"{
 "#;
 const GITIGNORE: &str = "# 运行历史（CLI / Desktop 共享，本地状态不入库）\n.codebaby/\n# 本机覆盖（密钥 / 端口，不入库）\nenvs/*.local.json\n";
 
+const STATE_IGNORE: &str = ".codebaby/";
 const LOCAL_IGNORE: &str = "envs/*.local.json";
 
-/// 项目根 .gitignore 是否已忽略本机覆盖文件
+fn gitignore_has(path: &Path, patterns: &[&str]) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| patterns.contains(&l.trim())))
+}
+
+fn any_gitignore_has(root: &Path, patterns: &[&str]) -> bool {
+    if gitignore_has(&root.join(".gitignore"), patterns) {
+        return true;
+    }
+    crate::guide::find_git_root(root)
+        .filter(|g| g != root)
+        .is_some_and(|g| gitignore_has(&g.join(".gitignore"), patterns))
+}
+
+/// 项目根（或所属 git 根）.gitignore 是否已忽略本机覆盖文件
 pub fn local_env_ignored(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(".gitignore"))
-        .is_ok_and(|t| t.lines().any(|l| matches!(l.trim(), "envs/*.local.json" | "*.local.json" | "/envs/*.local.json")))
+    any_gitignore_has(root, &["envs/*.local.json", "*.local.json", "/envs/*.local.json"])
+}
+
+/// 项目根（或所属 git 根）.gitignore 是否已忽略运行历史目录 `.codebaby/`
+pub fn state_dir_ignored(root: &Path) -> bool {
+    any_gitignore_has(root, &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"])
+}
+
+/// 幂等确保 `dir/.gitignore` 忽略 `.codebaby/` 与 `envs/*.local.json`：不覆盖已有内容，仅追加缺失条目
+pub fn ensure_gitignore(dir: &Path) -> Result<bool> {
+    let path = dir.join(".gitignore");
+    if !path.exists() {
+        return write_new(&path, GITIGNORE);
+    }
+    let has_state = gitignore_has(&path, &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"]);
+    let has_local = gitignore_has(&path, &["envs/*.local.json", "*.local.json", "/envs/*.local.json"]);
+    if has_state && has_local {
+        return Ok(false);
+    }
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !has_state {
+        text.push_str("# 运行历史（CLI / Desktop 共享，本地状态不入库）\n");
+        text.push_str(STATE_IGNORE);
+        text.push('\n');
+    }
+    if !has_local {
+        text.push_str("# 本机覆盖（密钥 / 端口，不入库）\n");
+        text.push_str(LOCAL_IGNORE);
+        text.push('\n');
+    }
+    crate::fsx::write(&path, text).with_context(|| format!("写入失败: {}", path.display()))?;
+    Ok(true)
 }
 
 /// 写本机覆盖文件前调用：确保项目根 .gitignore 忽略 `envs/*.local.json`（没有则追加 / 新建）
@@ -91,20 +138,20 @@ pub fn init_project_with(dir: &Path, base_url: Option<&str>) -> Result<Vec<Scaff
         }
         None => ENV_DEV.to_string(),
     };
-    let files: [(&str, &str); 7] = [
+    let files: [(&str, &str); 6] = [
         (discover::PROJECT_FILE, PROJECT),
         ("envs/dev.json", &env_dev),
         ("envs/prod.json", ENV_PROD),
         ("collections/demo/collection.json", DEMO_COLLECTION),
         ("collections/demo/01-health.json", DEMO_HEALTH),
         ("collections/demo/02-login.json", DEMO_LOGIN),
-        (".gitignore", GITIGNORE),
     ];
     let mut out = vec![];
     for (rel, content) in files {
         let path = dir.join(rel);
         out.push(ScaffoldEntry { created: write_new(&path, content)?, path });
     }
+    out.push(ScaffoldEntry { created: ensure_gitignore(dir)?, path: dir.join(".gitignore") });
     out.extend(crate::guide::write_agent_entry(dir)?);
     Ok(out)
 }

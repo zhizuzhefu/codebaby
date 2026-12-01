@@ -101,14 +101,17 @@ pub fn run(start: &Path, env: Option<&str>) -> DoctorReport {
             check_base_url(root, env, &proxy, &mut checks);
             use crate::guide::AgentEntryStatus as A;
             match crate::guide::agent_entry_status(root) {
-                A::Current => push(&mut checks, CheckLevel::Ok, "AGENTS.md 与已安装版本一致（AI 编码助手的入口）".into()),
+                A::Current => push(&mut checks, CheckLevel::Ok, "AI 入口（AGENTS.md / .claude/rules/codebaby.md）与已安装版本一致".into()),
                 A::Outdated => push(
                     &mut checks,
                     CheckLevel::Warn,
-                    "AGENTS.md 是旧版 codebaby 生成的入口，与已安装版本不一致：codebaby guide --init --update 更新".into(),
+                    "AI 入口是旧版 codebaby 生成的模板，与已安装版本不一致：codebaby guide --init --update 更新".into(),
                 ),
-                A::Missing => push(&mut checks, CheckLevel::Warn, "没有 AGENTS.md：AI 编码助手不知道这里的约定（codebaby guide --init 生成）".into()),
-                A::Custom => push(&mut checks, CheckLevel::Ok, "AGENTS.md 由你维护（不检查）".into()),
+                A::Missing => push(&mut checks, CheckLevel::Warn, "没有 AI 入口：AI 编码助手不知道这里的约定（codebaby guide --init 生成）".into()),
+                A::Custom => push(&mut checks, CheckLevel::Ok, "AI 入口由你维护（不检查）".into()),
+            }
+            if crate::guide::find_git_root(root).is_some() && !crate::scaffold::state_dir_ignored(root) {
+                push(&mut checks, CheckLevel::Warn, ".codebaby/ 未被 .gitignore 忽略：运行历史与截图可能被提交进 Git".into());
             }
             let runs = crate::history::list_paths(root).len();
             let dir = crate::history::runs_dir(root);

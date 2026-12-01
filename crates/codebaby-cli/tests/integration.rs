@@ -680,6 +680,44 @@ fn init_and_guide_init_write_agent_entry_without_overwriting() {
     assert!(dir.path().join("CLAUDE.md").exists());
 }
 
+#[test]
+fn init_in_host_git_repo_avoids_conflicts_and_appends_gitignore() {
+    // 场景 1：业务 Git 仓子目录模式（repo/e2e）
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "# host project\n").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "# host agents\n").unwrap();
+    assert!(run_cli(&["init", "e2e"], repo).status.success());
+    assert_eq!(std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), "# host project\n");
+    assert_eq!(std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(), "# host agents\n");
+    let rule = std::fs::read_to_string(repo.join(".claude/rules/codebaby.md")).unwrap();
+    assert!(rule.contains("`e2e/`") && rule.contains("三条红线"), "{rule}");
+    assert!(!repo.join("e2e/CLAUDE.md").exists());
+    // doctor 识别 .claude/rules/codebaby.md 且不误报缺少 AI 入口
+    let doc = run_cli(&["doctor", "--json"], &repo.join("e2e"));
+    assert!(doc.status.success());
+    let doc_text = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_text.contains("已安装版本一致"), "{doc_text}");
+    assert!(!doc_text.contains("未被 .gitignore 忽略"), "{doc_text}");
+
+    // 场景 2：业务 Git 仓根目录模式 + 已有 .gitignore 幂等追加
+    let root_dir = TempDir::new().unwrap();
+    let root = root_dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("package.json"), "{}\n").unwrap();
+    std::fs::write(root.join("CLAUDE.md"), "# host claude\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    assert!(run_cli(&["init"], root).status.success());
+    assert_eq!(std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "# host claude\n");
+    assert!(root.join(".claude/rules/codebaby.md").exists());
+    let gi = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(gi.contains("node_modules/") && gi.contains(".codebaby/") && gi.contains("envs/*.local.json"), "{gi}");
+    // 再次 init 不重复追加 .gitignore
+    assert!(run_cli(&["init"], root).status.success());
+    assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), gi);
+}
+
 /// verify 用的项目：被测服务 = 测试内回显（codebaby 不负责启动服务）
 fn write_verify_project(dir: &std::path::Path, port: u16) {
     std::fs::create_dir_all(dir.join("envs")).unwrap();

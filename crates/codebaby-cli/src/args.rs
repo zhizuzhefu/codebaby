@@ -60,12 +60,15 @@ pub(crate) enum Cmd {
     Guide {
         /// 主题：expect capture vars flow auth e2e data setup env grpc ws web android desktop scripts cli ref all（也接受中文：断言 / 捕获 / 流程 …）
         topic: Option<String>,
-        /// 在项目根写入 AGENTS.md / CLAUDE.md 入口（已存在的跳过）
+        /// 写入 AI 入口：独立仓写 AGENTS.md / CLAUDE.md；业务 Git 仓自动写 .claude/rules/codebaby.md（零冲突，已存在的跳过）
         #[arg(long)]
         init: bool,
-        /// 与 --init 一起用：旧版 codebaby 生成的 AGENTS.md 更新为当前版本（你自己写的不覆盖）
+        /// 与 --init 一起用：旧版 codebaby 生成的入口更新为当前版本（你自己写的不覆盖）
         #[arg(long, requires = "init")]
         update: bool,
+        /// 与 --init 一起用：强制写入 .claude/rules/codebaby.md（不触碰根目录 CLAUDE.md / AGENTS.md）
+        #[arg(long, requires = "init")]
+        claude_rules: bool,
     },
     /// gRPC：列出服务的方法、查看请求消息骨架（来源：codebaby.json 的 grpc.protos，未配置则服务端反射）
     Grpc {
@@ -171,7 +174,7 @@ pub(crate) enum Cmd {
         /// 环境名
         #[arg(short, long)]
         env: Option<String>,
-        /// 按真实响应列出可直接粘贴进 tests 的断言（字段 = 当前值 / 类型），以及 post 捕获语句
+        /// 按真实响应列出可直接粘贴进 expect 的断言（字段 = 当前值 / 类型），以及 capture 捕获项（仅供查看路径，勿抄错误值）
         #[arg(long)]
         suggest: bool,
         /// 把响应体原样保存到文件（图片 / 文件下载等二进制响应用）

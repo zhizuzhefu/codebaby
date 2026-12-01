@@ -86,8 +86,8 @@ codebaby verify --workflow smoke -e test --report json \
 ## 其他
 
 ```bash
-codebaby init                          # 项目骨架 + AGENTS.md / CLAUDE.md
-codebaby guide --init                  # 已有项目补 AGENTS.md / CLAUDE.md
+codebaby init                          # 项目骨架 + AI 入口（独立仓 AGENTS.md/CLAUDE.md；业务 Git 仓自动写 .claude/rules/codebaby.md）
+codebaby guide --init                  # 已有项目补 AI 入口（加 --claude-rules 强制写 .claude/rules/codebaby.md；--update 更新旧版）
 codebaby schema --all                  # 四类配置文件的 JSON Schema
 codebaby about                         # 版本、官网、源码、文档与反馈地址
 codebaby upgrade                       # 升级到最新版本（--check 只检查，有新版本时 exit 1；在 App 里的命令行随 App 自动更新）
