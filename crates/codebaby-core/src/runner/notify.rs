@@ -5,7 +5,6 @@
 
 use crate::engine::{CurlTransport, ResolvedRequest, Transport};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// 通知内容最长保留的字符数（本机通知和日志都只留开头）
 const MAX_CHARS: usize = 500;
@@ -62,20 +61,62 @@ fn local_time() -> String {
     format!("{}", crate::history::now_ms() / 1000)
 }
 
-/// 系统通知：macOS 用 osascript，Linux 用 notify-send（没装就算了）。内容作为参数传入，不拼进脚本
+/// 系统通知：macOS 用原生 UserNotifications（仅在有 bundle ID 的 .app 内触发）
+#[cfg(target_os = "macos")]
+fn desktop_notification(msg: &str) -> bool {
+    use block2::RcBlock;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
+        UNUserNotificationCenter,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    autoreleasepool(|_| {
+        // 无 bundle ID（独立 CLI / cargo test）时绝不调用 currentNotificationCenter，避免 bundleProxyForCurrentProcess is nil 崩溃
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            return false;
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = format!("codebaby-{}-{}", crate::history::now_ms(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let body = msg.to_string();
+
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let opts = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+        let block = RcBlock::new(move |granted: Bool, err: *mut NSError| {
+            if !granted.as_bool() || !err.is_null() {
+                return;
+            }
+            autoreleasepool(|_| {
+                let content = UNMutableNotificationContent::new();
+                content.setTitle(&NSString::from_str("codebaby"));
+                content.setBody(&NSString::from_str(&body));
+                content.setSound(Some(&UNNotificationSound::defaultSound()));
+                let req = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                    &NSString::from_str(&id),
+                    &content,
+                    None,
+                );
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .addNotificationRequest_withCompletionHandler(&req, None);
+            });
+        });
+        center.requestAuthorizationWithOptions_completionHandler(opts, &block);
+        true
+    })
+}
+
+/// 系统通知：Linux 用 notify-send（没装就算了）
+#[cfg(target_os = "linux")]
 fn desktop_notification(msg: &str) -> bool {
     use std::process::{Command, Stdio};
-    let mut c = if cfg!(target_os = "macos") {
-        let mut c = Command::new("osascript");
-        c.args(["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"codebaby\" sound name \"Glass\"", "-e", "end run", msg]);
-        c
-    } else if cfg!(target_os = "linux") {
-        let mut c = Command::new("notify-send");
-        c.args(["codebaby", msg]);
-        c
-    } else {
-        return false;
-    };
+    use std::time::{Duration, Instant};
+
+    let mut c = Command::new("notify-send");
+    c.args(["codebaby", msg]);
     let Ok(mut child) = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -89,6 +130,11 @@ fn desktop_notification(msg: &str) -> bool {
             }
         }
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn desktop_notification(_msg: &str) -> bool {
+    false
 }
 
 fn post_webhook(url: &str, msg: &str, proxy: &crate::engine::proxy::ProxyPolicy) -> Result<(), String> {
