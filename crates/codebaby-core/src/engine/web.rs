@@ -2850,6 +2850,7 @@ mod tests {
         assert!(err.contains("手指移动的方向"), "{err}");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cand(
         area: f64,
         cw: f64,
