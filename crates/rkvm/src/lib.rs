@@ -1,14 +1,17 @@
 //! rkvm：极简 RFB（VNC）客户端，用来远程看屏幕、动键鼠（软件版 IP-KVM）。
 //!
 //! 依据 RFC 6143（RFB 3.8）与 rfbproto 社区文档，只实现自动化需要的最小子集：
-//! - 握手：服务端 3.3 / 3.7 / 3.8 及更高（macOS 屏幕共享报 3.889），客户端按 3.3 / 3.7 / 3.8 应答
+//! - 握手：服务端 3.3 / 3.7 / 3.8 及更高，客户端按 3.3 / 3.7 / 3.8 应答；
+//!   macOS 屏幕共享报 3.889 时按 3.889 应答，走苹果扩展（剪贴板、输入法、按距离滚动，见 [`apple`]）
 //! - 认证：None（1）、VNC 密码（2）、Apple Remote Desktop（30，macOS 账号密码）
 //! - 像素：连上后强制 32 位真彩色（小端，R16 G8 B0），不处理调色板
-//! - 编码：Raw（0）、CopyRect（1），伪编码 DesktopSize（-223，分辨率变化）、LastRect（-224）
-//! - 输入：KeyEvent（keysym）、PointerEvent（按键掩码：1 左 / 2 中 / 4 右 / 8 / 16 滚轮）、ClientCutText
+//! - 编码：zlib（6）、ZRLE（16）两种无损压缩，Raw（0）、CopyRect（1），伪编码 DesktopSize（-223，分辨率变化）、LastRect（-224）
+//! - 输入：KeyEvent（keysym）、PointerEvent（按键掩码：1 左 / 2 中 / 4 右 / 8 / 16 滚轮）、剪贴板
 //!
 //! 同步 API：连接后起一个读线程，一直请求增量更新，把帧缓冲保持为最新；调用方随时取画面、等「画面稳定」、发键鼠。
+pub mod apple;
 pub mod auth;
+mod decode;
 pub mod keysym;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
@@ -34,6 +37,10 @@ pub struct Options {
     pub timeout: Duration,
     /// 共享会话：不踢掉其他已连接的客户端（缺省 true）
     pub shared: bool,
+    /// 请求压缩编码（zlib / ZRLE，缺省 true）；false = 只要 Raw（诊断用）
+    pub compress: bool,
+    /// 服务端是 macOS 屏幕共享（报 3.889）时走苹果扩展（缺省 true）；false = 按标准 3.8 连
+    pub apple: bool,
 }
 
 impl Default for Options {
@@ -43,6 +50,8 @@ impl Default for Options {
             security: None,
             timeout: Duration::from_secs(10),
             shared: true,
+            compress: true,
+            apple: true,
         }
     }
 }
@@ -67,6 +76,29 @@ pub struct ServerInfo {
     /// 服务端原生像素格式：位数 / 色深
     pub native_bpp: u8,
     pub native_depth: u8,
+    /// 走了苹果扩展（3.889）时远端的能力
+    pub apple: Option<apple::ExtInit>,
+}
+
+impl ServerInfo {
+    /// 协议说明：`RFB 3.8` / `RFB 3.889（macOS 屏幕共享扩展）`
+    pub fn dialect(&self) -> String {
+        match self.apple {
+            Some(_) => "RFB 3.889（macOS 屏幕共享扩展）".into(),
+            None => format!("RFB {}.{}", self.protocol.0, self.protocol.1),
+        }
+    }
+}
+
+/// 编码名（统计 / 诊断）
+pub fn encoding_name(enc: i32) -> String {
+    match enc {
+        ENC_RAW => "Raw".into(),
+        ENC_COPYRECT => "CopyRect".into(),
+        decode::ENC_ZLIB => "zlib".into(),
+        decode::ENC_ZRLE => "ZRLE".into(),
+        other => format!("{other}"),
+    }
 }
 
 /// 帧缓冲的一份拷贝（RGB，每像素 3 字节，行优先）
@@ -103,9 +135,21 @@ struct State {
     /// 每像素 4 字节：B G R X（我们要求的像素格式在小端下的字节序）
     pixels: Vec<u8>,
     seq: u64,
+    /// 带画面的更新次数（只有元数据的更新不算）
+    pictures: u64,
     last_change: Instant,
-    /// 服务端剪贴板（Latin-1 解码）
+    /// 服务端剪贴板（标准协议，Latin-1 解码）
     cut_text: Option<String>,
+    /// 苹果扩展：远端剪贴板变化的次数
+    pasteboard_changes: u64,
+    /// 苹果扩展：最近一次取剪贴板的回复（请求号, 文本或错误）
+    pasteboard: Option<(u32, std::result::Result<Option<String>, String>)>,
+    /// 苹果扩展：远端当前输入法、焦点是否在密码框、收到输入法通知的次数
+    input_source: Option<String>,
+    secure_input: bool,
+    input_source_seq: u64,
+    /// 各编码收到的矩形数（统计）
+    rects: std::collections::BTreeMap<i32, u64>,
     bells: u64,
     /// 连接断开的原因（读线程退出时写）
     closed: Option<String>,
@@ -132,6 +176,8 @@ pub struct Client {
     reader: Option<JoinHandle<()>>,
     /// 最近一次发出的指针位置与按键（移动时保持按键状态，拖拽用）
     pointer: Mutex<(u16, u16, u8)>,
+    /// 取剪贴板的请求号
+    fetch_id: std::sync::atomic::AtomicU32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -217,8 +263,8 @@ pub fn parse_addr(addr: &str) -> Result<(String, u16)> {
 // 握手
 // ---------------------------------------------------------------------------------------------
 
-/// 读服务端版本，决定客户端应答的版本
-fn negotiate_version(s: &mut TcpStream) -> Result<(String, (u8, u8))> {
+/// 读服务端版本，决定客户端应答的版本；返回（服务端版本, 协议版本, 是否走苹果扩展）
+fn negotiate_version(s: &mut TcpStream, apple: bool) -> Result<(String, (u8, u8), bool)> {
     let b = read_n(s, 12).context("读取服务端版本失败（端口上不是 VNC 服务？）")?;
     let text = String::from_utf8_lossy(&b).to_string();
     if !text.starts_with("RFB ") || b[7] != b'.' || b[11] != b'\n' {
@@ -238,14 +284,20 @@ fn negotiate_version(s: &mut TcpStream) -> Result<(String, (u8, u8))> {
         7 => (3, 7),
         _ => (3, 8),
     };
-    s.write_all(format!("RFB 003.00{}\n", proto.1).as_bytes())?;
-    Ok((text[4..11].to_string(), proto))
+    let apple = apple && minor == apple::VERSION_MINOR;
+    if apple {
+        s.write_all(b"RFB 003.889\n")?;
+    } else {
+        s.write_all(format!("RFB 003.00{}\n", proto.1).as_bytes())?;
+    }
+    Ok((text[4..11].to_string(), proto, apple))
 }
 
 /// 认证：返回服务端提供的类型与实际使用的类型
 fn authenticate(
     s: &mut TcpStream,
     proto: (u8, u8),
+    apple: bool,
     opts: &Options,
 ) -> Result<(Vec<SecurityType>, SecurityType)> {
     let offered: Vec<SecurityType> = if proto.1 >= 7 {
@@ -304,7 +356,8 @@ fn authenticate(
             "读取认证结果失败（服务端断开了连接：账号密码不对，或者这个账号没有屏幕共享权限）",
         )?;
         if r != 0 {
-            let reason = if proto.1 >= 8 {
+            // 3.889 失败时只有结果字，没有原因文字
+            let reason = if proto.1 >= 8 && !apple {
                 read_reason(s)
             } else {
                 String::new()
@@ -356,11 +409,11 @@ impl Client {
         s.set_read_timeout(Some(opts.timeout))?;
         s.set_write_timeout(Some(opts.timeout))?;
 
-        let (server_version, proto) = negotiate_version(&mut s)?;
-        let (offered, security) = authenticate(&mut s, proto, opts)?;
+        let (server_version, proto, is_apple) = negotiate_version(&mut s, opts.apple)?;
+        let (offered, security) = authenticate(&mut s, proto, is_apple, opts)?;
 
-        // ClientInit / ServerInit
-        s.write_all(&[opts.shared as u8])?;
+        // ClientInit / ServerInit（苹果扩展：0x80 要扩展 ServerInit）
+        s.write_all(&[opts.shared as u8 | if is_apple { 0x80 } else { 0 }])?;
         let width = read_u16(&mut s)?;
         let height = read_u16(&mut s)?;
         let pf = read_n(&mut s, 16)?;
@@ -368,12 +421,33 @@ impl Client {
         if name_len > 1 << 16 {
             bail!("服务端初始化消息不对（桌面名称长度 {name_len}）");
         }
-        let name = String::from_utf8_lossy(&read_n(&mut s, name_len)?).to_string();
+        let raw_name = read_n(&mut s, name_len)?;
+        let (name, ext) = if is_apple {
+            let e = apple::ExtInit::parse(&raw_name);
+            (e.name.clone(), Some(e))
+        } else {
+            (String::from_utf8_lossy(&raw_name).to_string(), None)
+        };
 
+        let mut msg = vec![];
+        if is_apple {
+            // 开场三条，顺序不能换：之后远端才会发剪贴板变化通知
+            msg.extend(apple::viewer_info());
+            msg.extend(apple::set_mode_control());
+            msg.extend(apple::auto_pasteboard(true));
+        }
         // SetPixelFormat + SetEncodings + 第一次全量请求
-        let mut msg = vec![0u8, 0, 0, 0];
+        msg.extend_from_slice(&[0u8, 0, 0, 0]);
         msg.extend_from_slice(&PIXEL_FORMAT);
-        let encs = [ENC_RAW, ENC_COPYRECT, ENC_DESKTOPSIZE, ENC_LASTRECT];
+        let mut encs = vec![];
+        if opts.compress {
+            // macOS 只用列表里第一个出现的 zlib / ZRLE。真机实测（1080p、照片壁纸）：ZRLE 整屏 3.9MB，zlib 4.8MB，Raw 8.3MB
+            encs.extend([decode::ENC_ZRLE, decode::ENC_ZLIB]);
+        }
+        encs.extend([ENC_COPYRECT, ENC_RAW, ENC_DESKTOPSIZE, ENC_LASTRECT]);
+        if is_apple {
+            encs.push(apple::ENC_KEYBOARD_SOURCE);
+        }
         msg.extend_from_slice(&[2, 0]);
         msg.extend_from_slice(&(encs.len() as u16).to_be_bytes());
         for e in encs {
@@ -393,6 +467,7 @@ impl Client {
             height,
             native_bpp: pf[0],
             native_depth: pf[1],
+            apple: ext,
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -400,8 +475,15 @@ impl Client {
                 height,
                 pixels: vec![0u8; width as usize * height as usize * 4],
                 seq: 0,
+                pictures: 0,
                 last_change: Instant::now(),
                 cut_text: None,
+                pasteboard_changes: 0,
+                pasteboard: None,
+                input_source: None,
+                secure_input: false,
+                input_source_seq: 0,
+                rects: Default::default(),
                 bells: 0,
                 closed: None,
                 bytes: 0,
@@ -418,7 +500,7 @@ impl Client {
             std::thread::Builder::new()
                 .name("rkvm-reader".into())
                 .spawn(move || {
-                    let err = read_loop(reader_stream, &shared, &writer)
+                    let err = read_loop(reader_stream, &shared, &writer, is_apple)
                         .err()
                         .map(|e| format!("{e:#}"))
                         .unwrap_or_else(|| "连接已关闭".into());
@@ -432,10 +514,15 @@ impl Client {
             writer,
             reader: Some(reader),
             pointer: Mutex::new((0, 0, 0)),
+            fetch_id: std::sync::atomic::AtomicU32::new(1),
         };
-        client
-            .wait_update(0, opts.timeout)
-            .context("等待第一帧画面超时")?;
+        // 等第一帧画面（macOS 先发输入法之类的元数据，画面要晚一点）
+        if client
+            .wait_for(opts.timeout, |st| (st.pictures > 0).then_some(()))?
+            .is_none()
+        {
+            bail!("等待第一帧画面超时（{} ms）", opts.timeout.as_millis());
+        }
         Ok(client)
     }
 
@@ -568,11 +655,50 @@ impl Client {
         self.shared.lock().bytes
     }
 
+    /// 各编码收到的矩形数（统计 / 诊断）
+    pub fn rect_counts(&self) -> std::collections::BTreeMap<i32, u64> {
+        self.shared.lock().rects.clone()
+    }
+
+    /// 等到 `f` 返回 Some；超时返回 None，连接断开返回 Err
+    fn wait_for<T>(
+        &self,
+        timeout: Duration,
+        mut f: impl FnMut(&State) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.shared.lock();
+        loop {
+            if let Some(v) = f(&st) {
+                return Ok(Some(v));
+            }
+            if let Some(e) = &st.closed {
+                bail!("与 {} 的连接已断开：{e}", self.info.addr);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            st = self
+                .shared
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     fn send(&self, bytes: &[u8]) -> Result<()> {
         self.check_open()?;
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.write_all(bytes)
             .with_context(|| format!("发送到 {} 失败", self.info.addr))
+    }
+
+    /// 发原始字节（实验 / 诊断用）
+    #[doc(hidden)]
+    pub fn send_raw(&self, bytes: &[u8]) -> Result<()> {
+        self.send(bytes)
     }
 
     /// 请求一次全量刷新（画面疑似不同步时用）
@@ -611,11 +737,30 @@ impl Client {
     }
 
     /// 逐字符打字。
-    /// - ASCII 发普通 keysym：会经过远端的输入法（和物理键盘一样），远端要处于英文输入状态
+    /// - ASCII 发普通 keysym：会经过远端的输入法（和物理键盘一样）；苹果扩展下自动切英文（见下），其他服务端要处于英文输入状态
     /// - 其他字符（中文、é…）发 Unicode keysym（0x01000000 + 码点）：macOS 屏幕共享直接把字符送进去，不经过输入法
     /// - mac 不显式按 Shift：服务端按 keysym 自己处理大写和符号；显式按 Shift 会让拼音输入法切换中英文（真机验证）。
     ///   pc 类服务端（x11vnc / TigerVNC…）不一定这样处理，按 US 键盘显式按 Shift
+    ///
+    /// 苹果扩展下自动处理输入法：要打 ASCII 而远端当前是拼音这类输入法时，先用系统快捷键（⌃Space / ⌃⌥Space）
+    /// 切到英文键盘布局，打完再切回原来的输入法；每一步都等远端的输入法通知确认
     pub fn type_text(&self, text: &str, kb: keysym::Keyboard, delay: Duration) -> Result<()> {
+        let restore = if text.chars().any(|c| (' '..='~').contains(&c)) {
+            self.ensure_keylayout()?
+        } else {
+            None
+        };
+        let r = self.type_chars(text, kb, delay);
+        if let Some(prev) = restore {
+            let back = self.switch_input_source(&prev);
+            if r.is_ok() {
+                back.with_context(|| format!("打完字切回原来的输入法 {prev} 失败"))?;
+            }
+        }
+        r
+    }
+
+    fn type_chars(&self, text: &str, kb: keysym::Keyboard, delay: Duration) -> Result<()> {
         for c in text.chars() {
             let sym = keysym::of_char(c);
             if kb == keysym::Keyboard::Pc && keysym::needs_shift(c) {
@@ -630,6 +775,85 @@ impl Client {
         Ok(())
     }
 
+    // ---- 输入法（苹果扩展）----
+
+    /// 远端当前输入法（如 `com.apple.keylayout.ABC`、`com.apple.inputmethod.SCIM.ITABC`）与焦点是否在密码框；
+    /// 不是苹果扩展、或远端还没报过时为 None
+    pub fn input_source(&self) -> Option<(String, bool)> {
+        let st = self.shared.lock();
+        st.input_source.clone().map(|s| (s, st.secure_input))
+    }
+
+    /// 按一次切换输入法的快捷键，等远端报告新的输入法；远端没有反应（快捷键没开）返回 None
+    fn press_input_switch(&self, keys: &[u32]) -> Result<Option<String>> {
+        let seq = self.shared.lock().input_source_seq;
+        self.chord(keys)?;
+        self.wait_for(Duration::from_millis(1500), |st| {
+            (st.input_source_seq > seq).then(|| st.input_source.clone().unwrap_or_default())
+        })
+    }
+
+    /// 用系统快捷键切换输入法，直到远端报告的输入法满足 `want`：先按 ⌃Space（上一个），不行再按 ⌃⌥Space（下一个）轮一圈。
+    /// 苹果扩展专用（要靠远端的输入法通知确认）；返回 Err 时说明原因
+    fn cycle_input_source(&self, what: &str, want: &dyn Fn(&str) -> bool) -> Result<()> {
+        if self.info.apple.is_none() {
+            bail!("只有 macOS 屏幕共享（苹果扩展）能确认输入法");
+        }
+        let cur = self.input_source().map(|c| c.0).unwrap_or_default();
+        if want(&cur) {
+            return Ok(());
+        }
+        const PREV: [u32; 2] = [keysym::CONTROL_L, 0x20];
+        const NEXT: [u32; 3] = [keysym::CONTROL_L, keysym::META_L, 0x20];
+        let Some(got) = self.press_input_switch(&PREV)? else {
+            bail!("远端输入法是 {cur}，按 ⌃Space 没有切换：在远端「系统设置 → 键盘 → 键盘快捷键 → 输入法」打开「选择上一个输入法」，或者让这台机器只留英文键盘（ABC / US）");
+        };
+        if want(&got) {
+            return Ok(());
+        }
+        let mut seen = vec![cur, got];
+        for _ in 0..8 {
+            match self.press_input_switch(&NEXT)? {
+                Some(s) if want(&s) => return Ok(()),
+                // 轮回到开始轮换的那个 = 转了一圈
+                Some(s) if s == seen[1] => break,
+                Some(s) => {
+                    if !seen.contains(&s) {
+                        seen.push(s)
+                    }
+                }
+                None => break,
+            }
+        }
+        bail!(
+            "远端输入法里没有找到{what}（轮到过：{}）：在远端「系统设置 → 键盘 → 输入法」加上，并打开「键盘快捷键 → 输入法」里的两个快捷键",
+            seen.join("、")
+        )
+    }
+
+    /// 切换远端输入法到 `id`（如 `com.apple.keylayout.ABC`）：按系统快捷键轮换，靠远端的输入法通知确认
+    pub fn switch_input_source(&self, id: &str) -> Result<()> {
+        self.cycle_input_source(id, &|s| s == id)
+    }
+
+    /// 远端当前是输入法（会截住 ASCII）时切到英文键盘布局；返回切换前的输入法（要切回去），不用切换返回 None
+    fn ensure_keylayout(&self) -> Result<Option<String>> {
+        if self.info.apple.is_none() {
+            return Ok(None);
+        }
+        let cur = match self.input_source() {
+            Some((cur, _)) if apple::is_input_method(&cur) => cur,
+            _ => return Ok(None),
+        };
+        self.cycle_input_source("英文键盘布局（ABC / US…）", &|s| {
+            !apple::is_input_method(s)
+        })
+        .with_context(|| {
+            format!("远端当前输入法是 {cur}，英文字符会被它截住，自动切换到英文键盘失败")
+        })?;
+        Ok(Some(cur))
+    }
+
     // ---- 鼠标 ----
 
     /// 指针事件：位置 + 当前按下的按键掩码
@@ -637,7 +861,12 @@ impl Client {
         let (w, h) = self.size();
         let (x, y) = (x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)));
         *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, buttons);
-        let mut m = vec![5u8, buttons];
+        let wire = if self.info.apple.is_some() {
+            apple::swap_buttons(buttons)
+        } else {
+            buttons
+        };
+        let mut m = vec![5u8, wire];
         m.extend_from_slice(&x.to_be_bytes());
         m.extend_from_slice(&y.to_be_bytes());
         self.send(&m)
@@ -695,11 +924,57 @@ impl Client {
         Ok(())
     }
 
+    /// 能否按点数滚动（苹果扩展且远端接受滚轮事件消息）
+    pub fn scrolls_by_points(&self) -> bool {
+        self.info.apple.as_ref().is_some_and(|e| e.scrolls())
+    }
+
+    /// 在 (x, y) 处按点数滚动：`dx` / `dy` 右 / 下为正（内容往上走 = 看下面的内容）。只有苹果扩展支持
+    pub fn scroll_points(&self, x: u16, y: u16, dx: i32, dy: i32) -> Result<()> {
+        if !self.scrolls_by_points() {
+            bail!("远端不支持按点数滚动（只有 macOS 屏幕共享支持），用滚轮按键");
+        }
+        self.pointer(x, y, 0)?;
+        std::thread::sleep(Duration::from_millis(30));
+        let (x, y, _) = *self.pointer.lock().unwrap_or_else(|e| e.into_inner());
+        self.send(&apple::scroll_wheel(dx, dy, x, y))
+    }
+
     // ---- 剪贴板 ----
 
-    /// 设置远端剪贴板（标准协议只能传 Latin-1；含其他字符时返回 Err）。
-    /// 注意：macOS 屏幕共享不处理标准剪贴板消息，也不支持扩展剪贴板（真机验证），对它发了没有效果
+    /// 读远端剪贴板里的文本。
+    /// - 苹果扩展：向远端要一次（UTF-8，中文也行）；剪贴板里没有文本（比如只有图片）返回 None
+    /// - 标准协议：返回远端最近推过来的（Latin-1），没推过为 None
+    pub fn clipboard(&self, timeout: Duration) -> Result<Option<String>> {
+        if self.info.apple.is_none() {
+            return Ok(self.server_cut_text());
+        }
+        let id = self
+            .fetch_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.send(&apple::fetch(id))?;
+        match self.wait_for(timeout, |st| match &st.pasteboard {
+            Some((got, r)) if *got == id => Some(r.clone()),
+            _ => None,
+        })? {
+            Some(Ok(text)) => Ok(text),
+            Some(Err(e)) => bail!("读远端剪贴板失败：{e}"),
+            None => bail!("{} ms 内远端没有回复剪贴板内容", timeout.as_millis()),
+        }
+    }
+
+    /// 远端剪贴板变化的次数（苹果扩展；远端复制了东西就 +1）
+    pub fn clipboard_changes(&self) -> u64 {
+        self.shared.lock().pasteboard_changes
+    }
+
+    /// 设置远端剪贴板。
+    /// - 苹果扩展：UTF-8，任意文字
+    /// - 标准协议：只能传 Latin-1，含其他字符时返回 Err
     pub fn set_clipboard(&self, text: &str) -> Result<()> {
+        if self.info.apple.is_some() {
+            return self.send(&apple::set_pasteboard(text)?);
+        }
         if let Some(c) = text.chars().find(|c| *c as u32 > 0xff) {
             bail!("VNC 标准剪贴板只支持 Latin-1 字符，「{c}」发不过去");
         }
@@ -750,7 +1025,13 @@ impl<R: Read> Read for Counting<R> {
 }
 
 /// 读线程：处理服务端消息，每处理完一次画面更新就再要一次增量更新
-fn read_loop(stream: TcpStream, shared: &Shared, writer: &Mutex<TcpStream>) -> Result<()> {
+fn read_loop(
+    stream: TcpStream,
+    shared: &Shared,
+    writer: &Mutex<TcpStream>,
+    is_apple: bool,
+) -> Result<()> {
+    let mut dec = decode::Decoders::default();
     let mut r = Counting {
         inner: std::io::BufReader::with_capacity(1 << 20, stream),
         n: 0,
@@ -780,12 +1061,13 @@ fn read_loop(stream: TcpStream, shared: &Shared, writer: &Mutex<TcpStream>) -> R
                     let st = shared.lock();
                     (st.width, st.height)
                 };
-                let changed = read_update(&mut r, shared)?;
+                let changed = read_update(&mut r, shared, &mut dec)?;
                 {
                     let mut st = shared.lock();
                     st.seq += 1;
                     if changed {
                         st.last_change = Instant::now();
+                        st.pictures += 1;
                     }
                     st.bytes = r.n;
                 }
@@ -829,13 +1111,54 @@ fn read_loop(stream: TcpStream, shared: &Shared, writer: &Mutex<TcpStream>) -> R
                     shared.cv.notify_all();
                 }
             }
+            t if is_apple && t == apple::MSG_MISC_STATUS => {
+                read_n(&mut r, 1)?;
+                let n = read_u16(&mut r)? as usize;
+                let body = read_n(&mut r, n)?;
+                if body.len() >= 4
+                    && u16::from_be_bytes([body[2], body[3]]) == apple::STATUS_PASTEBOARD_CHANGED
+                {
+                    shared.lock().pasteboard_changes += 1;
+                    shared.cv.notify_all();
+                }
+            }
+            t if is_apple && t == apple::MSG_PASTEBOARD => {
+                let raw: [u8; 15] = read_n(&mut r, 15)?.try_into().expect("15 字节");
+                let h = apple::PasteboardHeader::parse(&raw)?;
+                let data = read_n(&mut r, h.compressed)?;
+                let text = apple::pasteboard_text(&h, &data).map_err(|e| format!("{e:#}"));
+                shared.lock().pasteboard = Some((h.id, text));
+                shared.cv.notify_all();
+            }
             other => bail!("收到不认识的服务端消息类型 {other}（协议不同步）"),
         }
     }
 }
 
 /// 一次 FramebufferUpdate；返回画面是否有变化（没有矩形的空更新为 false）
-fn read_update<R: Read>(r: &mut R, shared: &Shared) -> Result<bool> {
+/// 矩形是否在画面内（读数据之前先校验：服务端给的尺寸不可信，不能按它直接分配，65535² 会申请约 17GB）
+fn check_rect(shared: &Shared, x: usize, y: usize, w: usize, h: usize) -> Result<()> {
+    let (fw, fh) = {
+        let st = shared.lock();
+        (st.width as usize, st.height as usize)
+    };
+    if x + w > fw || y + h > fh {
+        bail!("服务端发来的矩形超出画面：{x},{y} {w}×{h}（画面 {fw}×{fh}）");
+    }
+    Ok(())
+}
+
+/// 把 w×h×4 字节的 BGRX 拷进帧缓冲（调用前已 check_rect；画面尺寸只会被读线程自己改，仍然有效）
+fn blit(shared: &Shared, x: usize, y: usize, w: usize, h: usize, data: &[u8]) {
+    let mut st = shared.lock();
+    let fw = st.width as usize;
+    for row in 0..h {
+        let dst = ((y + row) * fw + x) * 4;
+        st.pixels[dst..dst + w * 4].copy_from_slice(&data[row * w * 4..(row + 1) * w * 4]);
+    }
+}
+
+fn read_update<R: Read>(r: &mut R, shared: &Shared, dec: &mut decode::Decoders) -> Result<bool> {
     read_n(r, 1)?;
     let count = read_u16(r)?;
     let mut changed = false;
@@ -847,25 +1170,36 @@ fn read_update<R: Read>(r: &mut R, shared: &Shared) -> Result<bool> {
         let w = read_u16(r)? as usize;
         let h = read_u16(r)? as usize;
         let enc = read_i32(r)?;
+        *shared.lock().rects.entry(enc).or_default() += 1;
         match enc {
             ENC_RAW => {
-                // 先按当前画面尺寸校验，再分配缓冲读数据：服务端给的尺寸不可信，不能按它直接分配（65535² 会申请约 17GB）
-                let (fw, fh) = {
-                    let st = shared.lock();
-                    (st.width as usize, st.height as usize)
-                };
-                if x + w > fw || y + h > fh {
-                    bail!("服务端发来的矩形超出画面：{x},{y} {w}×{h}（画面 {fw}×{fh}）");
-                }
-                // 读网络时不占锁；画面尺寸只会被读线程自己（DesktopSize）改，读完再上锁拷贝时仍然有效
+                check_rect(shared, x, y, w, h)?;
+                // 读网络时不占锁
                 let data = read_n(r, w * h * 4)?;
-                let mut st = shared.lock();
-                for row in 0..h {
-                    let dst = ((y + row) * fw + x) * 4;
-                    st.pixels[dst..dst + w * 4]
-                        .copy_from_slice(&data[row * w * 4..(row + 1) * w * 4]);
-                }
+                blit(shared, x, y, w, h, &data);
                 changed = true;
+            }
+            decode::ENC_ZLIB | decode::ENC_ZRLE => {
+                check_rect(shared, x, y, w, h)?;
+                let n = decode::check_len(read_u32(r)?)?;
+                let data = read_n(r, n)?;
+                let px = if enc == decode::ENC_ZLIB {
+                    dec.zlib(&data, w, h)?
+                } else {
+                    dec.zrle(&data, w, h)?
+                };
+                blit(shared, x, y, w, h, &px);
+                changed = true;
+            }
+            apple::ENC_KEYBOARD_SOURCE => {
+                let n = read_u16(r)? as usize;
+                let body = read_n(r, n)?;
+                if let Ok((src, secure)) = apple::parse_keyboard_source(&body) {
+                    let mut st = shared.lock();
+                    st.input_source = Some(src);
+                    st.secure_input = secure;
+                    st.input_source_seq += 1;
+                }
             }
             ENC_COPYRECT => {
                 let sx = read_u16(r)? as usize;
@@ -898,7 +1232,7 @@ fn read_update<R: Read>(r: &mut R, shared: &Shared) -> Result<bool> {
                 drop(st);
             }
             ENC_LASTRECT => break,
-            other => bail!("服务端用了没有声明的编码 {other}（只支持 Raw / CopyRect）"),
+            other => bail!("服务端用了没有声明的编码 {other}（协议不同步）"),
         }
     }
     Ok(changed)

@@ -4,9 +4,12 @@
 //! 坐标系 = 远端帧缓冲像素（截图 1:1，`Shot.scale = 1`），没有点 / 像素换算。
 //! 「界面稳定」不靠反复截图比对：服务端每次推送变化区域，连续一段时间没有推送就是稳定了。
 //!
-//! 文字输入只用 VNC 协议本身（不调用任何外部程序）：ASCII 发普通 keysym（和物理键盘一样经过远端输入法，
-//! 远端要处于英文输入状态）；中文等其他字符发 Unicode keysym，macOS 屏幕共享直接送字符、不经过输入法。
-//! macOS 屏幕共享不处理 VNC 剪贴板消息（标准与扩展都不支持，真机验证），所以不走剪贴板。
+//! 只用 VNC 协议本身，不调用任何外部程序：
+//! - 文字输入发 keysym：中文等非 ASCII 发 Unicode keysym，macOS 直接送字符、不经过输入法；
+//!   ASCII 和物理键盘一样经过远端输入法。macOS 上 rkvm 能看到远端当前输入法，是拼音这类输入法时
+//!   自动按 ⌃Space 切到英文键盘、打完切回（见 `rkvm::Client::type_text`）
+//! - macOS 屏幕共享走苹果扩展（3.889）：剪贴板可读可写（UTF-8）、按点数滚动
+//! - 画面用 ZRLE / zlib 无损压缩
 use super::proxy::ProxyPolicy;
 use super::ui::{Actionable, Artifact, Element, PageInfo, Shot, UiDriver};
 use crate::config::ui::{VncAuth, VncHost, VncKeyboard};
@@ -120,7 +123,7 @@ impl Target {
                 VncAuth::None => SecurityType::None,
             }),
             timeout,
-            shared: true,
+            ..Default::default()
         })
     }
 }
@@ -238,7 +241,8 @@ impl Remote {
                 Some(VncKeyboard::Mac) => Keyboard::Mac,
                 Some(VncKeyboard::Pc) => Keyboard::Pc,
                 // macOS 屏幕共享报 3.889，或者用了 ARD 认证
-                None if c.info().server_version == "003.889"
+                None if c.info().apple.is_some()
+                    || c.info().server_version == "003.889"
                     || c.info().security == SecurityType::Ard =>
                 {
                     Keyboard::Mac
@@ -293,7 +297,8 @@ impl Remote {
     }
 }
 
-/// swipe / 命令行 scroll 的缺省格数：macOS 屏幕共享一格约 1 像素，滚 300 格（约 230 像素，用时约 2 秒）；pc 类服务端 5 格
+/// 命令行 scroll 用滚轮按键时的缺省格数：macOS 屏幕共享一格约 1 像素，滚 300 格（约 230 像素，用时约 2 秒）；pc 类服务端 5 格。
+/// macOS 走苹果扩展时按点数滚，不用这个
 pub fn default_notches(kb: Keyboard) -> u32 {
     match kb {
         Keyboard::Mac => 300,
@@ -385,19 +390,23 @@ impl UiDriver for Remote {
     }
 
     /// 滚动：在最近一次操作的位置（没有就是屏幕中央）滚一段。方向写手指移动的方向（与 Android 一致：up = 内容往下翻）。
-    /// 每格滚多远由远端决定：macOS 屏幕共享一格只有约 1 像素（真机实测 200 格 ≈ 155 像素），pc 类服务端一格通常是几行
+    /// macOS 屏幕共享（苹果扩展）按点数滚屏幕的三分之一；其他服务端发滚轮按键，每格多远由远端决定（pc 类通常是几行）
     fn swipe(&mut self, direction: &str) -> Result<()> {
-        let btn = match direction.to_ascii_lowercase().as_str() {
-            "up" => button::WHEEL_DOWN,
-            "down" => button::WHEEL_UP,
-            "left" => button::WHEEL_RIGHT,
-            "right" => button::WHEEL_LEFT,
+        let (btn, sx, sy) = match direction.to_ascii_lowercase().as_str() {
+            "up" => (button::WHEEL_DOWN, 0, 1),
+            "down" => (button::WHEEL_UP, 0, -1),
+            "left" => (button::WHEEL_RIGHT, 1, 0),
+            "right" => (button::WHEEL_LEFT, -1, 0),
             other => {
                 bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}")
             }
         };
         let (w, h) = self.c()?.size();
         let (x, y) = self.last_point.unwrap_or((w / 2, h / 2));
+        if self.c()?.scrolls_by_points() {
+            let (dx, dy) = (sx * w as i32 / 3, sy * h as i32 / 3);
+            return self.act()?.scroll_points(x, y, dx, dy);
+        }
         let notches = default_notches(self.keyboard);
         self.act()?.scroll(x, y, btn, notches)
     }
@@ -453,6 +462,20 @@ impl UiDriver for Remote {
         Ok(None)
     }
 
+    /// 远端剪贴板里的文本（macOS 屏幕共享：苹果扩展，UTF-8；其他服务端：最近推过来的，只有 Latin-1）
+    fn clipboard(&mut self) -> Result<String> {
+        let timeout = self.timeout.min(Duration::from_secs(10));
+        match self.c()?.clipboard(timeout)? {
+            Some(t) => Ok(t),
+            None if self.c()?.info().apple.is_some() => {
+                bail!("远端剪贴板里没有文本（可能是图片或文件）")
+            }
+            None => {
+                bail!("远端没有推送过剪贴板（这台 VNC 服务端不支持读剪贴板，或者还没复制过东西）")
+            }
+        }
+    }
+
     fn failure_scene(&mut self, dir: &Path) -> Vec<Artifact> {
         let mut out = vec![];
         if let Ok(png) = self.png() {
@@ -478,7 +501,7 @@ impl UiDriver for Remote {
         };
         let i = c.info();
         let (w, h) = c.size();
-        vec![
+        let mut env = vec![
             (
                 "远端".into(),
                 format!("{}（{}，{}）", self.target.name, i.addr, self.via),
@@ -488,11 +511,11 @@ impl UiDriver for Remote {
             (
                 "协议".into(),
                 format!(
-                    "RFB {}（按 {}.{} 通信）· {}",
+                    "服务端 RFB {} → {} · {} · 画面 {}",
                     i.server_version,
-                    i.protocol.0,
-                    i.protocol.1,
-                    i.security.label()
+                    i.dialect(),
+                    i.security.label(),
+                    encodings_used(c)
                 ),
             ),
             (
@@ -503,11 +526,30 @@ impl UiDriver for Remote {
                     "pc".into()
                 },
             ),
-        ]
+        ];
+        if let Some((src, _)) = c.input_source() {
+            env.push(("输入法".into(), src));
+        }
+        env
     }
 
     fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
+    }
+}
+
+/// 收到过的画面编码（「ZRLE」「Raw、CopyRect」；还没收到为「-」）
+fn encodings_used(c: &Client) -> String {
+    let names: Vec<String> = c
+        .rect_counts()
+        .keys()
+        .filter(|e| matches!(**e, 0 | 1 | 6 | 16))
+        .map(|e| rkvm::encoding_name(*e))
+        .collect();
+    if names.is_empty() {
+        "-".into()
+    } else {
+        names.join("、")
     }
 }
 
@@ -518,6 +560,11 @@ pub struct Probe {
     /// 直连 / 经代理 …
     pub via: String,
     pub connect_ms: u64,
+    /// 首屏收到的字节数与用到的编码
+    pub bytes: u64,
+    pub encodings: String,
+    /// 远端当前输入法（macOS）
+    pub input_source: Option<String>,
     pub png: Vec<u8>,
 }
 
@@ -530,12 +577,15 @@ pub fn probe(target: &Target, proxy: &ProxyPolicy, timeout: Duration) -> Result<
         let _ = c.wait_quiet(Duration::from_millis(300), Duration::from_secs(3));
     }
     let png = r.png()?;
-    let info = r.client.as_ref().map(|c| c.info().clone()).expect("已连接");
+    let c = r.client.as_ref().expect("已连接");
     Ok(Probe {
-        info,
+        info: c.info().clone(),
         keyboard: r.keyboard,
         via: r.via.clone(),
         connect_ms,
+        bytes: c.bytes_received(),
+        encodings: encodings_used(c),
+        input_source: c.input_source().map(|s| s.0),
         png,
     })
 }
@@ -753,6 +803,54 @@ mod driver_tests {
         let env = r.environment();
         assert!(
             env.iter().any(|(k, v)| k == "远端" && v.contains("经代理")),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn mac_extensions_clipboard_swipe_and_input_source() {
+        let m = MockServer::start(rkvm::mock::MockConfig {
+            pasteboard: "订单号 A-1024".into(),
+            ..rkvm::mock::mac()
+        });
+        let t = Target {
+            name: "mac".into(),
+            address: m.addr.clone(),
+            ..Default::default()
+        };
+        let mut r = Remote::new(t, Duration::from_secs(3));
+        r.attach().unwrap();
+        // 3.889 自动按 mac 键盘
+        assert_eq!(r.keyboard(), Keyboard::Mac);
+        assert_eq!(r.clipboard().unwrap(), "订单号 A-1024");
+        // swipe 按点数滚屏幕的三分之一（64×48 → 16 点），在屏幕中央
+        r.swipe("up").unwrap();
+        let want = rkvm::mock::Event::Scroll {
+            dx: 0,
+            dy: 16,
+            x: 32,
+            y: 24,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !m.events().contains(&want) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(m.events().contains(&want), "{:?}", m.events());
+        // 拼音输入法下打英文：自动切换并切回
+        r.type_text("ok").unwrap();
+        assert_eq!(
+            m.input_source().as_deref(),
+            Some("com.apple.inputmethod.SCIM.ITABC")
+        );
+        let env = r.environment();
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "协议" && v.contains("3.889") && v.contains("ZRLE")),
+            "{env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "输入法" && v.contains("ITABC")),
             "{env:?}"
         );
     }

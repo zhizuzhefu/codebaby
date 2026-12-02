@@ -628,9 +628,11 @@ pub enum VncAct {
     },
     Type(String),
     Press(String),
-    /// 滚动：手指方向 up / down / left / right，格数（None = 按远端键盘类型的缺省值）
+    /// 滚动：手指方向 up / down / left / right。
+    /// macOS 屏幕共享按距离（点）滚，缺省屏幕的三分之一；其他服务端按滚轮格数，缺省 5 格。写了 notches 就一律发滚轮格
     Scroll {
         direction: String,
+        distance: Option<u32>,
         notches: Option<u32>,
         at: Option<(u16, u16)>,
     },
@@ -639,6 +641,41 @@ pub enum VncAct {
         from: (u16, u16),
         to: (u16, u16),
     },
+}
+
+/// 读远端剪贴板文本；`set` 有值时先写入再读回确认
+pub fn vnc_clipboard(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+    set: Option<&str>,
+) -> Result<String> {
+    use crate::engine::ui::UiDriver;
+    let t = vnc_target(root, env, host)?;
+    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
+        .with_proxy(vnc_proxy(root, env)?);
+    r.attach()?;
+    if let Some(text) = set {
+        r.connect()?.set_clipboard(text)?;
+        // 远端写剪贴板要一点时间，读回来确认
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let got = r.clipboard();
+            if got.as_deref().ok() == Some(text) {
+                return Ok(text.to_string());
+            }
+            if std::time::Instant::now() >= deadline {
+                return got.and_then(|g| {
+                    anyhow::bail!(
+                        "写入后读回的剪贴板与写入的不一致（读回 {} 个字符）",
+                        g.chars().count()
+                    )
+                });
+            }
+        }
+    }
+    r.clipboard()
 }
 
 /// 执行一步，等画面稳定后截图；返回 (说明, 截图路径)
@@ -732,34 +769,45 @@ pub fn vnc_act(
         }
         VncAct::Scroll {
             direction,
+            distance,
             notches,
             at,
         } => {
-            let btn = match direction.as_str() {
-                "up" => rkvm::button::WHEEL_DOWN,
-                "down" => rkvm::button::WHEEL_UP,
-                "left" => rkvm::button::WHEEL_RIGHT,
-                "right" => rkvm::button::WHEEL_LEFT,
+            let (btn, sx, sy) = match direction.as_str() {
+                "up" => (rkvm::button::WHEEL_DOWN, 0, 1),
+                "down" => (rkvm::button::WHEEL_UP, 0, -1),
+                "left" => (rkvm::button::WHEEL_RIGHT, 1, 0),
+                "right" => (rkvm::button::WHEEL_LEFT, -1, 0),
                 other => anyhow::bail!(
                     "滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"
                 ),
             };
-            let n = notches
-                .unwrap_or_else(|| crate::engine::rkvm::default_notches(r.keyboard()))
-                .max(1);
+            let kb = r.keyboard();
             let c = r.connect()?;
             let (w, h) = c.size();
             let (x, y) = at.unwrap_or((w / 2, h / 2));
-            c.scroll(x, y, btn, n)?;
-            format!(
-                "在 ({x}, {y}) 向{}滚动 {n} 格",
-                match direction.as_str() {
-                    "up" => "上",
-                    "down" => "下",
-                    "left" => "左",
-                    _ => "右",
+            let dir = match direction.as_str() {
+                "up" => "上",
+                "down" => "下",
+                "left" => "左",
+                _ => "右",
+            };
+            if notches.is_none() && c.scrolls_by_points() {
+                let d = distance
+                    .unwrap_or(if sx != 0 { w as u32 / 3 } else { h as u32 / 3 })
+                    .max(1) as i32;
+                c.scroll_points(x, y, sx * d, sy * d)?;
+                format!("在 ({x}, {y}) 手指向{dir}滚动 {d} 点")
+            } else {
+                if distance.is_some() {
+                    anyhow::bail!("这台远端不支持按距离滚动（只有 macOS 屏幕共享支持）：改用 --notches 写滚轮格数");
                 }
-            )
+                let n = notches
+                    .unwrap_or_else(|| crate::engine::rkvm::default_notches(kb))
+                    .max(1);
+                c.scroll(x, y, btn, n)?;
+                format!("在 ({x}, {y}) 手指向{dir}滚动 {n} 格")
+            }
         }
         VncAct::Drag { from, to } => {
             r.connect()?.drag(from, to, rkvm::button::LEFT, 12)?;

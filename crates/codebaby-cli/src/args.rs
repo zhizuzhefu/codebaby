@@ -475,7 +475,7 @@ pub(crate) enum VncCmd {
         #[arg(short, long)]
         env: Option<String>,
     },
-    /// 往远端当前焦点输入文字（ASCII 经过远端输入法，远端要处于英文输入状态；中文等字符直接送入）
+    /// 往远端当前焦点输入文字（中文等字符直接送入；macOS 上远端是拼音这类输入法时，自动按 ⌃Space 切到英文键盘打英文，打完切回）
     Type {
         host: String,
         text: String,
@@ -489,15 +489,27 @@ pub(crate) enum VncCmd {
         #[arg(short, long)]
         env: Option<String>,
     },
-    /// 滚轮：方向写手指移动的方向（up = 内容往下翻）
+    /// 滚动：方向写手指移动的方向（up = 内容往下翻）。macOS 按距离滚（缺省屏幕三分之一），其他按滚轮格（缺省 5 格）
     Scroll {
         host: String,
         direction: String,
-        /// 格数（缺省按远端：macOS 屏幕共享一格约 1 像素，滚 300 格；其他 5 格）
+        /// 滚动距离（点，macOS 屏幕共享）
+        #[arg(long, conflicts_with = "notches")]
+        distance: Option<u32>,
+        /// 滚轮格数（写了就一律发滚轮格；macOS 一格只有约 1 点）
         #[arg(long)]
         notches: Option<u32>,
         #[arg(long, value_parser = parse_point)]
         at: Option<(u16, u16)>,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 读远端剪贴板文本；--set 写入（macOS 屏幕共享支持中文等任意文字，其他服务端只有 Latin-1）
+    Clipboard {
+        host: String,
+        /// 写入这段文字（写完读回确认）
+        #[arg(long)]
+        set: Option<String>,
         #[arg(short, long)]
         env: Option<String>,
     },

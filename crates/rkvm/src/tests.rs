@@ -226,8 +226,13 @@ fn pixel(f: &Frame, x: u32, y: u32) -> [u8; 3] {
 
 #[test]
 fn ard_on_apple_3889_connects_and_receives_first_frame() {
+    // 这个假服务端只会标准 3.8：关掉苹果扩展，按标准协议连（苹果扩展见 apple_dialect_* 测试）
     let (addr, _rx) = serve(mock("003.889", vec![30, 33, 36, 35]), |_| {});
-    let c = Client::connect(&addr, &opts(Some("tester"), Some("s3cret"))).unwrap();
+    let o = Options {
+        apple: false,
+        ..opts(Some("tester"), Some("s3cret"))
+    };
+    let c = Client::connect(&addr, &o).unwrap();
     let i = c.info();
     assert_eq!(
         (
@@ -255,9 +260,11 @@ fn ard_on_apple_3889_connects_and_receives_first_frame() {
 #[test]
 fn ard_wrong_password_reports_reason() {
     let (addr, _rx) = serve(mock("003.889", vec![30]), |_| {});
-    let err = Client::connect(&addr, &opts(Some("tester"), Some("nope")))
-        .err()
-        .unwrap();
+    let o = Options {
+        apple: false,
+        ..opts(Some("tester"), Some("nope"))
+    };
+    let err = Client::connect(&addr, &o).err().unwrap();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("认证失败") && msg.contains("Authentication failed"),
@@ -525,4 +532,158 @@ fn addresses() {
     );
     assert_eq!(parse_addr("[::1]:5901").unwrap(), ("::1".into(), 5901));
     assert!(parse_addr("mini:x").is_err());
+}
+
+// ---- 压缩编码与 macOS 扩展（用 mock::MockServer）----
+
+fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}
+
+#[test]
+fn compressed_first_frame_and_raw_fallback() {
+    use crate::mock::{MockConfig, MockServer};
+    let m = MockServer::start(MockConfig {
+        width: 130,
+        height: 70,
+        color: [0x12, 0x34, 0x56],
+        ..Default::default()
+    });
+    // 缺省请求压缩：ZRLE 排在前面
+    let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    let f = c.frame().unwrap();
+    assert_eq!(pixel(&f, 129, 69), [0x12, 0x34, 0x56]);
+    assert!(
+        c.rect_counts().contains_key(&decode::ENC_ZRLE),
+        "{:?}",
+        c.rect_counts()
+    );
+    // 关掉压缩：只有 Raw
+    let o = Options {
+        compress: false,
+        ..opts(None, None)
+    };
+    let c = Client::connect(&m.addr, &o).unwrap();
+    assert_eq!(pixel(&c.frame().unwrap(), 0, 0), [0x12, 0x34, 0x56]);
+    assert_eq!(
+        c.rect_counts().keys().copied().collect::<Vec<_>>(),
+        vec![ENC_RAW]
+    );
+}
+
+#[test]
+fn apple_dialect_prelude_clipboard_scroll_and_buttons() {
+    use crate::mock::{self, Event, MockServer};
+    let m = MockServer::start(mock::MockConfig {
+        pasteboard: "远端复制的 text".into(),
+        ..mock::mac()
+    });
+    let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    let i = c.info();
+    assert!(i.apple.is_some() && i.name == "mock", "{i:?}");
+    assert!(i.dialect().contains("3.889"));
+    // 开场三条按顺序
+    let apple_msgs: Vec<Event> = m
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Apple(_)))
+        .collect();
+    assert_eq!(
+        apple_msgs,
+        vec![Event::Apple(0x21), Event::Apple(0x0a), Event::Apple(0x15)]
+    );
+    // 元数据先到，画面后到：connect 等的是画面
+    assert_eq!(pixel(&c.frame().unwrap(), 0, 0), [0x80, 0x80, 0x80]);
+    assert_eq!(
+        c.input_source().map(|s| s.0).as_deref(),
+        Some("com.apple.inputmethod.SCIM.ITABC")
+    );
+    // 剪贴板：读、写（UTF-8）、读回
+    assert_eq!(
+        c.clipboard(Duration::from_secs(2)).unwrap().as_deref(),
+        Some("远端复制的 text")
+    );
+    c.set_clipboard("你好 ☕\n第二行").unwrap();
+    assert!(wait_until(|| m.pasteboard() == "你好 ☕\n第二行"));
+    assert_eq!(
+        c.clipboard(Duration::from_secs(2)).unwrap().as_deref(),
+        Some("你好 ☕\n第二行")
+    );
+    // 按点数滚动
+    assert!(c.scrolls_by_points());
+    c.scroll_points(10, 20, 0, 120).unwrap();
+    assert!(wait_until(|| m.events().contains(&Event::Scroll {
+        dx: 0,
+        dy: 120,
+        x: 10,
+        y: 20
+    })));
+    // 右键：3.889 按 macOS 编号发（右 = 2）
+    c.click(5, 5, button::RIGHT, 1).unwrap();
+    assert!(wait_until(|| m.events().contains(&Event::Pointer {
+        x: 5,
+        y: 5,
+        buttons: 2
+    })));
+}
+
+#[test]
+fn ascii_under_an_input_method_switches_to_a_keyboard_layout_and_back() {
+    use crate::mock::{self, MockServer};
+    let m = MockServer::start(mock::mac());
+    let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    // 只有中文：不切换
+    c.type_text("中", keysym::Keyboard::Mac, Duration::ZERO)
+        .unwrap();
+    assert!(wait_until(|| m.keys_down() == vec![0x0100_4e2d]));
+    // 有 ASCII：⌃Space 切到 ABC → 打字 → ⌃Space 切回拼音
+    c.type_text("Hi 中", keysym::Keyboard::Mac, Duration::ZERO)
+        .unwrap();
+    let want = vec![
+        0x0100_4e2d,
+        keysym::CONTROL_L,
+        0x20,
+        'H' as u32,
+        'i' as u32,
+        ' ' as u32,
+        0x0100_4e2d,
+        keysym::CONTROL_L,
+        0x20,
+    ];
+    assert!(wait_until(|| m.keys_down() == want), "{:x?}", m.keys_down());
+    assert_eq!(
+        m.input_source().as_deref(),
+        Some("com.apple.inputmethod.SCIM.ITABC")
+    );
+    assert_eq!(
+        c.input_source().map(|s| s.0).as_deref(),
+        Some("com.apple.inputmethod.SCIM.ITABC")
+    );
+}
+
+#[test]
+fn ascii_under_an_input_method_without_a_keyboard_layout_explains() {
+    use crate::mock::{self, MockServer};
+    let m = MockServer::start(mock::MockConfig {
+        input_sources: vec!["com.apple.inputmethod.SCIM.ITABC".into()],
+        ..mock::mac()
+    });
+    let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    let e = c
+        .type_text("a", keysym::Keyboard::Mac, Duration::ZERO)
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("英文键盘") && msg.contains("系统设置"),
+        "{msg}"
+    );
+    // 没打出任何字
+    assert!(!m.keys_down().contains(&('a' as u32)));
 }

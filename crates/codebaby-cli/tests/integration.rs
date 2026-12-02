@@ -4239,6 +4239,52 @@ fn vnc_case_runs_against_mock_server() {
     );
 }
 
+/// macOS 屏幕共享（苹果扩展）：capture "clipboard" 取远端剪贴板，下一步用变量输入（拼音输入法下自动切英文）
+#[test]
+fn vnc_clipboard_capture_on_mac() {
+    use rkvm::mock::{self, MockServer};
+    let m = MockServer::start(mock::MockConfig {
+        pasteboard: "A-1024".into(),
+        ..mock::mac()
+    });
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    std::fs::create_dir_all(d.join("envs")).unwrap();
+    std::fs::create_dir_all(d.join("collections/mac")).unwrap();
+    std::fs::write(d.join("envs/dev.json"), r#"{"vars":{}}"#).unwrap();
+    std::fs::write(
+        d.join("codebaby.json"),
+        serde_json::json!({ "version": 1, "vnc": { "hosts": { "mac": { "address": m.addr } } } })
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("collections/mac/01-copy.json"),
+        r#"{"name": "复制订单号", "vnc": {"host": "mac", "steps": [{"press": "Meta+c", "capture": {"order": "clipboard"}}, {"type": "{{order}}"}]}}"#,
+    )
+    .unwrap();
+    let out = run_cli(&["validate"], d);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = run_cli(&["run", "collections/mac", "-v"], d);
+    let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    // ⌘C，⌃Space 切到英文键盘，打出剪贴板里的内容，⌃Space 切回拼音
+    let keys = m.keys_down();
+    let typed: String = keys
+        .iter()
+        .filter_map(|k| char::from_u32(*k).filter(|c| c.is_ascii_graphic()))
+        .collect();
+    assert!(typed.ends_with("A-1024"), "{keys:x?}");
+    assert_eq!(
+        m.input_source().as_deref(),
+        Some("com.apple.inputmethod.SCIM.ITABC")
+    );
+}
+
 fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {

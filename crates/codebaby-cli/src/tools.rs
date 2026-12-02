@@ -456,12 +456,15 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
             Ok((_, p, shot)) => {
                 let i = &p.info;
                 println!("{bold}{}{reset} {dim}{}{reset}", if i.name.is_empty() { "（无桌面名称）" } else { &i.name }, i.addr);
-                println!("  服务端   RFB {}（按 {}.{} 通信）", i.server_version, i.protocol.0, i.protocol.1);
+                println!("  服务端   RFB {} → {}", i.server_version, i.dialect());
                 println!("  认证     {}{dim}（服务端提供：{}）{reset}", i.security.label(), i.offered.iter().map(|t| t.label()).collect::<Vec<_>>().join("、"));
                 println!("  分辨率   {}×{}{dim}（原生像素 {} 位 / 色深 {}）{reset}", i.width, i.height, i.native_bpp, i.native_depth);
                 println!("  键盘     {}", if p.keyboard == codebaby_core::engine::rkvm::Keyboard::Mac { "mac（⌘ = Meta）" } else { "pc" });
                 println!("  连接方式 {}", p.via);
-                println!("  连接用时 {} ms", p.connect_ms);
+                println!("  连接用时 {} ms{dim}（首屏 {:.1} MB，画面编码 {}）{reset}", p.connect_ms, p.bytes as f64 / 1048576.0, p.encodings);
+                if let Some(src) = &p.input_source {
+                    println!("  输入法   {src}");
+                }
                 println!("{dim}截图 {}{reset}", shot.display());
                 0
             }
@@ -475,7 +478,21 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
         VncCmd::Move { host, text, nth, at, env } => act(host, env, VncAct::Move { text, nth, at }),
         VncCmd::Type { host, text, env } => act(host, env, VncAct::Type(text)),
         VncCmd::Press { host, key, env } => act(host, env, VncAct::Press(key)),
-        VncCmd::Scroll { host, direction, notches, at, env } => act(host, env, VncAct::Scroll { direction, notches, at }),
+        VncCmd::Scroll { host, direction, distance, notches, at, env } => act(host, env, VncAct::Scroll { direction, distance, notches, at }),
+        VncCmd::Clipboard { host, set, env } => match protocols::vnc_clipboard(root.as_deref(), &env_of(env), &host, set.as_deref()) {
+            Ok(text) => {
+                if set.is_some() {
+                    println!("✔ 已写入远端剪贴板（{} 个字符，已读回确认）", text.chars().count());
+                } else {
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                }
+                0
+            }
+            Err(e) => err(format!("{e:#}")),
+        },
         VncCmd::Drag { host, from, to, env } => act(host, env, VncAct::Drag { from, to }),
     }
 }

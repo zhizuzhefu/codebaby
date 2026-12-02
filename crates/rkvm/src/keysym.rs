@@ -13,7 +13,7 @@ pub const RETURN: u32 = 0xff0d;
 /// 远端是哪类键盘：决定 `Meta`（⌘）发哪个 keysym
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Keyboard {
-    /// macOS 屏幕共享：⌘ = Super_L（真机验证过：⌘Space / ⌘N / ⌘V / ⌘Q 都生效）
+    /// macOS 屏幕共享：⌘ = Super_L（真机验证过：⌘Space / ⌘N / ⌘V / ⌘Q 都生效），⌥ = Meta_L
     #[default]
     Mac,
     /// Linux / Windows：Meta = Super_L（Win 键），常用快捷键用 Control
@@ -59,11 +59,12 @@ pub fn of_name(name: &str, kb: Keyboard) -> Result<u32> {
         "arrowdown" | "down" => 0xff54,
         "shift" => SHIFT_L,
         "control" | "ctrl" => CONTROL_L,
-        "alt" | "option" | "opt" => ALT_L,
-        "meta" | "command" | "cmd" | "super" | "win" => match kb {
-            Keyboard::Mac => SUPER_L,
-            Keyboard::Pc => SUPER_L,
+        // macOS 屏幕共享按自己的表映射修饰键：Meta_L → Option，Alt_L / Super_L → Command
+        "alt" | "option" | "opt" => match kb {
+            Keyboard::Mac => META_L,
+            Keyboard::Pc => ALT_L,
         },
+        "meta" | "command" | "cmd" | "super" | "win" => SUPER_L,
         _ if low.len() >= 2 && low.starts_with('f') && low[1..].parse::<u32>().is_ok_and(|v| (1..=12).contains(&v)) => 0xffbe + low[1..].parse::<u32>().unwrap() - 1,
         _ if n.chars().count() == 1 => of_char(n.chars().next().unwrap()),
         "" => bail!("按键名不能为空"),
@@ -122,6 +123,11 @@ mod tests {
             vec![SUPER_L, '+' as u32]
         );
         assert_eq!(combo("F5", Keyboard::Mac).unwrap(), vec![0xffc2]);
+        assert_eq!(
+            combo("Option+a", Keyboard::Mac).unwrap(),
+            vec![META_L, 'a' as u32]
+        );
+        assert_eq!(combo("Alt+Tab", Keyboard::Pc).unwrap(), vec![ALT_L, 0xff09]);
         assert!(combo("Hyper", Keyboard::Mac).is_err());
     }
 
