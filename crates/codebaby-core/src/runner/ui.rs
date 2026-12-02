@@ -525,11 +525,15 @@ fn check_once(
     Ok((problems.is_empty(), problems.join("；"), rects))
 }
 
-/// untilMore 用的可见命中个数：含 hasText，不含 nth
+/// untilMore 用的可见命中个数：含 hasText，不含 nth。角色查找不走点击那道 200 上限。
 fn visible_hits(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<usize> {
     let mut find = loc.clone();
     find.has_text = None;
-    let els = find_all(d, &find)?;
+    let els = if find.is_ocr() {
+        find_all(d, &find)?
+    } else {
+        d.find_for_count(&find)?
+    };
     let vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
     Ok(match &loc.has_text {
         Some(t) => vis

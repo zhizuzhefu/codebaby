@@ -482,11 +482,11 @@ impl<'b> WebPage<'b> {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// 无障碍树里按角色 / 名称（或表单标签）找节点
-    fn find_ax(&mut self, loc: &Locator) -> Result<Vec<String>> {
+    /// 无障碍树里按角色 / 名称（或表单标签）找节点。`limit` 只限制点击用的前若干个；计数传 None。
+    fn find_ax(&mut self, loc: &Locator, limit: Option<usize>) -> Result<Vec<String>> {
         let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let ids = ax_backend_ids(&nodes, loc).map_err(anyhow::Error::msg)?;
+        let ids = collect_ax_ids(&nodes, loc, limit).map_err(anyhow::Error::msg)?;
         self.backends_to_objects(&ids)
     }
 
@@ -642,51 +642,52 @@ impl<'b> WebPage<'b> {
         } else {
             "y"
         };
-        let moved = self.call(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": list_id,
-                "functionDeclaration": SCROLL_BY_JS,
-                "arguments": [{"value": ix}, {"value": dx}, {"value": dy}, {"value": axis}],
-                "returnByValue": true,
-            }),
-        )?;
-        if let Some(e) = moved.get("exceptionDetails") {
-            bail!("页面脚本出错：{}", exception_text(e));
-        }
-        let moved = moved["result"].get("value").cloned().unwrap_or(Value::Null);
-        if let Some(err) = moved["err"].as_str() {
-            bail!("{err}");
-        }
-        let before = tick_of(&moved["before"])?;
+        let placed = self.scroll_call(&list_id, SCROLL_PLACE_JS, vec![json!(ix), json!(axis)])?;
+        let before = tick_of(&placed["before"])?;
         let (x, y) = self.clamp_viewport(
-            moved["x"].as_f64().unwrap_or(1.0),
-            moved["y"].as_f64().unwrap_or(1.0),
+            placed["x"].as_f64().unwrap_or(1.0),
+            placed["y"].as_f64().unwrap_or(1.0),
         );
+        // 滚轮先发完整的一截，让虚拟列表收到 wheel。scrollBy 只补没吃掉的差值。
         self.call(
             "Input.dispatchMouseEvent",
             json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
         )?;
-        let after_v = self.call(
+        let mid = self.scroll_call(&list_id, SCROLL_READ_JS, vec![json!(ix), json!(axis)])?;
+        let mid_tick = tick_of(&mid)?;
+        let want = if axis == "x" { dx } else { dy };
+        let gap = scroll_remainder(want, mid_tick.offset - before.offset);
+        if gap != 0.0 {
+            let (bx, by) = if axis == "x" { (gap, 0.0) } else { (0.0, gap) };
+            let _ = self.scroll_call(
+                &list_id,
+                SCROLL_BY_JS,
+                vec![json!(ix), json!(bx), json!(by), json!(axis)],
+            )?;
+        }
+        let after = self.scroll_call(&list_id, SCROLL_READ_JS, vec![json!(ix), json!(axis)])?;
+        Ok((before, tick_of(&after)?))
+    }
+
+    fn scroll_call(&mut self, list_id: &str, decl: &str, args: Vec<Value>) -> Result<Value> {
+        let arguments: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
+        let r = self.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": list_id,
-                "functionDeclaration": SCROLL_READ_JS,
-                "arguments": [{"value": ix}, {"value": axis}],
+                "functionDeclaration": decl,
+                "arguments": arguments,
                 "returnByValue": true,
             }),
         )?;
-        if let Some(e) = after_v.get("exceptionDetails") {
+        if let Some(e) = r.get("exceptionDetails") {
             bail!("页面脚本出错：{}", exception_text(e));
         }
-        let after_v = after_v["result"]
-            .get("value")
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Some(err) = after_v["err"].as_str() {
+        let v = r["result"].get("value").cloned().unwrap_or(Value::Null);
+        if let Some(err) = v["err"].as_str() {
             bail!("{err}");
         }
-        Ok((before, tick_of(&after_v)?))
+        Ok(v)
     }
 
     fn clamp_viewport(&self, x: f64, y: f64) -> (f64, f64) {
@@ -700,6 +701,80 @@ impl<'b> WebPage<'b> {
             "Runtime.releaseObjectGroup",
             json!({ "objectGroup": SCROLL_GROUP }),
         );
+    }
+
+    /// `role_limit`：点击只解析前 200 个角色命中；untilMore 计数传 None，第 201 个也算。
+    fn gather(&mut self, loc: &Locator, role_limit: Option<usize>) -> Result<Vec<Element>> {
+        self.process();
+        let _ = self.call(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": GROUP }),
+        );
+        self.found = None;
+        let arr = if loc.role.is_some() || loc.label.is_some() {
+            let objs = self.find_ax(loc, role_limit)?;
+            if objs.is_empty() {
+                return Ok(vec![]);
+            }
+            let args: Vec<Value> = objs.iter().map(|o| json!({ "objectId": o })).collect();
+            let r = self.call(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": objs[0], "functionDeclaration": "function(){ return Array.from(arguments); }", "arguments": args, "objectGroup": GROUP }),
+            )?;
+            r["result"]["objectId"].as_str().map(String::from)
+        } else if loc.within.is_some() {
+            self.find_dom_within(loc)?
+        } else {
+            let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
+            let r = self.call("Runtime.evaluate", json!({ "expression": find_js_expr(&a.to_string(), "document"), "objectGroup": GROUP, "returnByValue": false }))?;
+            if let Some(e) = r.get("exceptionDetails") {
+                let text = exception_text(e);
+                if loc.css.is_some() {
+                    bail!(
+                        "CSS 选择器 `{}` 写法有误：{text}",
+                        loc.css.as_deref().unwrap_or_default()
+                    );
+                }
+                bail!("查找元素出错：{text}");
+            }
+            r["result"]["objectId"].as_str().map(String::from)
+        };
+        let Some(arr) = arr else { return Ok(vec![]) };
+        self.found = Some(arr);
+        let infos = self.on_found(INFO_JS, vec![], false)?;
+        let mut out = vec![];
+        for (i, v) in infos
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if v.is_null() {
+                continue;
+            }
+            let f = |k: &str| v[k].as_f64().unwrap_or(0.0);
+            out.push(Element {
+                handle: i,
+                rect: Rect {
+                    x: f("x"),
+                    y: f("y"),
+                    w: f("w"),
+                    h: f("h"),
+                },
+                visible: v["visible"].as_bool().unwrap_or(false),
+                enabled: v["enabled"].as_bool().unwrap_or(true),
+                checked: v["checked"].as_bool(),
+                editable: v["editable"].as_bool().unwrap_or(false),
+                readonly: v["readonly"].as_bool().unwrap_or(false),
+                text: v["text"].as_str().unwrap_or_default().to_string(),
+                value: v["value"].as_str().map(String::from),
+                tag: v["tag"].as_str().unwrap_or_default().to_string(),
+                secret: v["secret"].as_bool().unwrap_or(false),
+                ..Default::default()
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -870,9 +945,22 @@ fn within_nodes(flat: &[FlatAx], target: &[bool]) -> Vec<super::ui::WithinNode> 
 }
 
 /// 与 find_ax 相同的过滤。不写 within 时按节点数组原顺序；写了则只留容器子树里的目标。
+/// `limit` 是点击交回的个数上限；`None` 表示 untilMore 计数，不截断。
 fn ax_backend_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
+    collect_ax_ids(nodes, loc, Some(200))
+}
+
+fn until_more_ax_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
+    collect_ax_ids(nodes, loc, None)
+}
+
+fn collect_ax_ids(
+    nodes: &[Value],
+    loc: &Locator,
+    limit: Option<usize>,
+) -> Result<Vec<i64>, String> {
     if loc.within.is_none() {
-        return Ok(legacy_ax_ids(nodes, loc));
+        return Ok(legacy_ax_ids_limited(nodes, loc, limit));
     }
     let flat = flatten_ax(nodes);
     let target: Vec<bool> = flat.iter().map(|n| ax_role_target(n, loc)).collect();
@@ -936,8 +1024,15 @@ fn find_js_arg(loc: &Locator) -> Value {
 }
 
 fn legacy_ax_ids(nodes: &[Value], loc: &Locator) -> Vec<i64> {
+    legacy_ax_ids_limited(nodes, loc, Some(200))
+}
+
+fn legacy_ax_ids_limited(nodes: &[Value], loc: &Locator, limit: Option<usize>) -> Vec<i64> {
     let mut ids: Vec<i64> = vec![];
     for n in nodes {
+        if limit.is_some_and(|n| ids.len() >= n) {
+            break;
+        }
         if n["ignored"].as_bool().unwrap_or(false) {
             continue;
         }
@@ -948,9 +1043,6 @@ fn legacy_ax_ids(nodes: &[Value], loc: &Locator) -> Vec<i64> {
         let name = n["name"]["value"].as_str().unwrap_or_default();
         if ax_node_matches(role, name, loc) && !ids.contains(&backend) {
             ids.push(backend);
-        }
-        if ids.len() >= 200 {
-            break;
         }
     }
     ids
@@ -1196,76 +1288,11 @@ impl UiDriver for WebPage<'_> {
     }
 
     fn find(&mut self, loc: &Locator) -> Result<Vec<Element>> {
-        self.process();
-        let _ = self.call(
-            "Runtime.releaseObjectGroup",
-            json!({ "objectGroup": GROUP }),
-        );
-        self.found = None;
-        let arr = if loc.role.is_some() || loc.label.is_some() {
-            let objs = self.find_ax(loc)?;
-            if objs.is_empty() {
-                return Ok(vec![]);
-            }
-            let args: Vec<Value> = objs.iter().map(|o| json!({ "objectId": o })).collect();
-            let r = self.call(
-                "Runtime.callFunctionOn",
-                json!({ "objectId": objs[0], "functionDeclaration": "function(){ return Array.from(arguments); }", "arguments": args, "objectGroup": GROUP }),
-            )?;
-            r["result"]["objectId"].as_str().map(String::from)
-        } else if loc.within.is_some() {
-            self.find_dom_within(loc)?
-        } else {
-            let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
-            let r = self.call("Runtime.evaluate", json!({ "expression": find_js_expr(&a.to_string(), "document"), "objectGroup": GROUP, "returnByValue": false }))?;
-            if let Some(e) = r.get("exceptionDetails") {
-                let text = exception_text(e);
-                if loc.css.is_some() {
-                    bail!(
-                        "CSS 选择器 `{}` 写法有误：{text}",
-                        loc.css.as_deref().unwrap_or_default()
-                    );
-                }
-                bail!("查找元素出错：{text}");
-            }
-            r["result"]["objectId"].as_str().map(String::from)
-        };
-        let Some(arr) = arr else { return Ok(vec![]) };
-        self.found = Some(arr);
-        let infos = self.on_found(INFO_JS, vec![], false)?;
-        let mut out = vec![];
-        for (i, v) in infos
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            if v.is_null() {
-                continue;
-            }
-            let f = |k: &str| v[k].as_f64().unwrap_or(0.0);
-            out.push(Element {
-                handle: i,
-                rect: Rect {
-                    x: f("x"),
-                    y: f("y"),
-                    w: f("w"),
-                    h: f("h"),
-                },
-                visible: v["visible"].as_bool().unwrap_or(false),
-                enabled: v["enabled"].as_bool().unwrap_or(true),
-                checked: v["checked"].as_bool(),
-                editable: v["editable"].as_bool().unwrap_or(false),
-                readonly: v["readonly"].as_bool().unwrap_or(false),
-                text: v["text"].as_str().unwrap_or_default().to_string(),
-                value: v["value"].as_str().map(String::from),
-                tag: v["tag"].as_str().unwrap_or_default().to_string(),
-                secret: v["secret"].as_bool().unwrap_or(false),
-                ..Default::default()
-            });
-        }
-        Ok(out)
+        self.gather(loc, Some(200))
+    }
+
+    fn find_for_count(&mut self, loc: &Locator) -> Result<Vec<Element>> {
+        self.gather(loc, None)
     }
 
     fn page(&mut self) -> Result<PageInfo> {
@@ -1739,6 +1766,25 @@ const SCROLL_METRICS_JS: &str = r#"function(){
   });
 }"#;
 
+/// 只读滚动前的轴和容器中心，先不 scrollBy。
+const SCROLL_PLACE_JS: &str = r#"function(i, axis){
+  const el = this[i];
+  if (!el) return { err: '滚动容器已经不在了' };
+  const before = axis === 'x'
+    ? { offset: el.scrollLeft, extent: el.scrollWidth }
+    : { offset: el.scrollTop, extent: el.scrollHeight };
+  const r = el.getBoundingClientRect();
+  const x1 = Math.max(r.left, 1), y1 = Math.max(r.top, 1);
+  const x2 = Math.min(r.right, innerWidth - 1), y2 = Math.min(r.bottom, innerHeight - 1);
+  let x, y;
+  if (x2 > x1 && y2 > y1) { x = (x1 + x2) / 2; y = (y1 + y2) / 2; }
+  else {
+    x = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 1);
+    y = Math.min(Math.max(r.top + r.height / 2, 1), innerHeight - 1);
+  }
+  return { before, x, y };
+}"#;
+
 const SCROLL_BY_JS: &str = r#"function(i, dx, dy, axis){
   const el = this[i];
   if (!el) return { err: '滚动容器已经不在了' };
@@ -1791,6 +1837,16 @@ pub fn scroll_delta(direction: &str, client: f64) -> Result<(f64, f64)> {
         "left" => Ok((mag, 0.0)),
         "right" => Ok((-mag, 0.0)),
         other => bail!("scroll 写 up / down / left / right（手指移动的方向），不认识 {other}"),
+    }
+}
+
+/// 滚轮已经让该轴走过 `wheeled`。还要 `scrollBy` 的量，使净变化等于 `want`（差不到 0.5px 就不再补）。
+pub fn scroll_remainder(want: f64, wheeled: f64) -> f64 {
+    let gap = want - wheeled;
+    if gap.abs() < 0.5 {
+        0.0
+    } else {
+        gap
     }
 }
 
@@ -2310,5 +2366,67 @@ mod tests {
 
         let n = chase(false, || false, stuck_pair, 4).unwrap();
         assert_eq!(n, 1, "只写方向时卡在底部也成功");
+    }
+
+    #[test]
+    fn scroll_remainder_fills_only_the_gap() {
+        // 滚轮已经吃掉这一截：不要再 scrollBy 同样的量
+        assert!(scroll_remainder(70.0, 70.0).abs() < 0.5);
+        assert!(scroll_remainder(-70.0, -70.0).abs() < 0.5);
+        // 差不到 0.5px 也不补
+        assert!(scroll_remainder(70.0, 70.4).abs() < 0.5);
+        // 滚轮被拦住：补满这一截
+        assert!((scroll_remainder(70.0, 0.0) - 70.0).abs() < 1e-9);
+        assert!((scroll_remainder(-40.0, 0.0) - (-40.0)).abs() < 1e-9);
+        // 只补没吃掉的差值，不是两段相加
+        assert!((scroll_remainder(70.0, 30.0) - 40.0).abs() < 1e-9);
+        assert!((scroll_remainder(70.0, 140.0) - (-70.0)).abs() < 1e-9);
+    }
+
+    fn ax_role_rows(n: usize) -> Vec<Value> {
+        let mut child_ids = vec![];
+        let mut nodes = vec![json!({
+            "nodeId": "root",
+            "role": { "value": "RootWebArea" },
+            "name": { "value": "" },
+            "childIds": [],
+            "backendDOMNodeId": 1
+        })];
+        for i in 0..n {
+            let id = format!("r{i}");
+            child_ids.push(id.clone());
+            nodes.push(json!({
+                "nodeId": id,
+                "role": { "value": "row" },
+                "name": { "value": format!("行{i}") },
+                "childIds": [],
+                "backendDOMNodeId": (i as i64) + 2
+            }));
+        }
+        nodes[0]["childIds"] = Value::Array(child_ids.into_iter().map(Value::String).collect());
+        // 被忽略的行不算可见命中
+        nodes.push(json!({
+            "nodeId": "ign",
+            "ignored": true,
+            "role": { "value": "row" },
+            "name": { "value": "忽略" },
+            "childIds": [],
+            "backendDOMNodeId": 9999
+        }));
+        nodes
+    }
+
+    #[test]
+    fn until_more_role_count_includes_the_201st() {
+        let loc = serde_json::from_str::<Locator>(r#"{"role":"row"}"#).unwrap();
+        let at_200 = until_more_ax_ids(&ax_role_rows(200), &loc).unwrap();
+        let at_201 = until_more_ax_ids(&ax_role_rows(201), &loc).unwrap();
+        assert_eq!(at_200.len(), 200, "200 个可见行就是 200");
+        assert_eq!(at_201.len(), 201, "第 201 个可见行也要让个数变大");
+        assert_eq!(
+            legacy_ax_ids(&ax_role_rows(201), &loc).len(),
+            200,
+            "点击结果仍只交回前 200 个"
+        );
     }
 }

@@ -88,6 +88,10 @@ pub trait UiDriver {
     fn kind(&self) -> UiKind;
     /// 按定位找出全部匹配的元素（含不可见的，由调用方筛选）；写法有误等无法恢复的错误返回 Err
     fn find(&mut self, loc: &Locator) -> Result<Vec<Element>>;
+    /// untilMore 计数用的命中。缺省同 find；Web 的角色查找不截断在 200。
+    fn find_for_count(&mut self, loc: &Locator) -> Result<Vec<Element>> {
+        self.find(loc)
+    }
     fn page(&mut self) -> Result<PageInfo>;
     /// 点击前的准备：滚动到可见、确认位置稳定、没有被遮挡
     fn actionable(&mut self, el: &Element) -> Result<Actionable>;
