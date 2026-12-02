@@ -143,6 +143,33 @@
         }
       }
     },
+    "vnc": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "远程桌面（VNC）用例的设置：远端主机的地址、账号、键盘",
+      "properties": {
+        "hosts": {
+          "type": "object",
+          "description": "远端主机：名字 → 连接方式。用例里 vnc.host 写这里的名字",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["address"],
+            "properties": {
+              "address": { "type": "string", "description": "主机[:端口]（缺省端口 5900；主机:1 这样小于 100 的按显示号 = 5901）" },
+              "usernameEnv": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "description": "账号所在的环境变量名（如 VNC_MINI_USERNAME）。codebaby 不保存账号密码：在 ~/.zshenv 里 export VNC_MINI_USERNAME=…，这里只写变量名。macOS 屏幕共享（ARD）= mac 的登录账号" },
+              "passwordEnv": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "description": "密码所在的环境变量名（如 VNC_MINI_PASSWORD）：ARD = mac 登录密码，VNC 密码认证 = VNC 密码" },
+              "auth": { "enum": ["ard", "vnc", "none"], "description": "认证方式（缺省按账号密码自动选择：有账号 → ard，只有密码 → vnc，都没有 → none）" },
+              "keyboard": { "enum": ["mac", "pc"], "description": "远端键盘：mac（⌘ 快捷键，粘贴 Meta+v）/ pc（粘贴 Control+v）；缺省按服务端判断（macOS 屏幕共享 = mac）" }
+            }
+          }
+        },
+        "screenshots": {
+          "enum": ["steps", "failure"],
+          "description": "截图：steps（每一步，缺省）/ failure（只截失败、结束画面与 screenshot 步骤）"
+        }
+      }
+    },
     "desktop": {
       "type": "object",
       "additionalProperties": false,

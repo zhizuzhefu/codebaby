@@ -165,6 +165,7 @@ fn check_ui(root: &Path, cases: &[discover::DiscoveredCase], proxy: &crate::engi
     if desktop > 0 {
         checks.extend(check_desktop(&project.desktop, desktop));
     }
+    checks.extend(check_vnc(cases, &project, proxy));
     checks.extend(check_ocr(cases, &project));
 }
 
@@ -173,7 +174,13 @@ fn check_ocr(cases: &[discover::DiscoveredCase], project: &Project) -> Vec<Check
     use crate::config::{TestCase, UiAction, UiStep};
     let loaded: Vec<TestCase> = cases.iter().filter_map(|c| load_strict::<TestCase>(&c.path).ok()).collect();
     let steps_of = |c: &TestCase| -> Vec<UiStep> {
-        c.web.as_ref().map(|s| s.steps.clone()).or_else(|| c.android.as_ref().map(|s| s.steps.clone())).or_else(|| c.desktop.as_ref().map(|s| s.steps.clone())).unwrap_or_default()
+        c.web
+            .as_ref()
+            .map(|s| s.steps.clone())
+            .or_else(|| c.android.as_ref().map(|s| s.steps.clone()))
+            .or_else(|| c.desktop.as_ref().map(|s| s.steps.clone()))
+            .or_else(|| c.vnc.as_ref().map(|s| s.steps.clone()))
+            .unwrap_or_default()
     };
     let step_ocr = |s: &UiStep| s.all_locators().iter().any(|l| l.is_ocr());
     let using: Vec<&TestCase> = loaded.iter().filter(|c| crate::config::flatten_steps(&steps_of(c)).into_iter().any(step_ocr)).collect();
@@ -230,6 +237,44 @@ fn check_desktop(cfg: &crate::config::ui::DesktopConfig, n: usize) -> Vec<Check>
             }
         }
         Err(e) => out.push(Check { level: CheckLevel::Warn, message: format!("读取 agent-desktop 权限失败：{e:#}") }),
+    }
+    out
+}
+
+/// 远程桌面：用例用到的每台远端都连一次（握手 + 认证 + 第一帧），报出分辨率与认证方式
+fn check_vnc(cases: &[discover::DiscoveredCase], project: &Project, proxy: &crate::engine::proxy::ProxyPolicy) -> Vec<Check> {
+    use crate::config::TestCase;
+    use crate::engine::rkvm;
+    let mut hosts: Vec<(String, usize)> = vec![];
+    for c in cases.iter().filter_map(|c| load_strict::<TestCase>(&c.path).ok()) {
+        if let Some(v) = &c.vnc {
+            match hosts.iter_mut().find(|(h, _)| *h == v.host) {
+                Some((_, n)) => *n += 1,
+                None => hosts.push((v.host.clone(), 1)),
+            }
+        }
+    }
+    let vars = crate::vars::Vars::new();
+    let mut out = vec![];
+    for (host, n) in hosts {
+        if host.contains("{{") && !host.contains("{{%") {
+            out.push(Check { level: CheckLevel::Warn, message: format!("远程桌面 {host} 含变量，运行时才知道连哪台，跳过检查（{n} 个用例）") });
+            continue;
+        }
+        let target = match rkvm::Target::resolve(&vars.render(&host), &project.vnc.hosts, &|s| vars.render(s)) {
+            Ok(t) => t,
+            Err(e) => {
+                out.push(Check { level: CheckLevel::Error, message: format!("{n} 个远程桌面用例无法运行：{e:#}") });
+                continue;
+            }
+        };
+        match rkvm::probe(&target, proxy, std::time::Duration::from_secs(10)) {
+            Ok(p) => out.push(Check {
+                level: CheckLevel::Ok,
+                message: format!("远程桌面 {}（{}，{}）：{}，{}×{}，{}，连接 {} ms（{n} 个用例）", target.name, p.info.addr, p.via, if p.info.name.is_empty() { "-".into() } else { p.info.name.clone() }, p.info.width, p.info.height, p.info.security.label(), p.connect_ms),
+            }),
+            Err(e) => out.push(Check { level: CheckLevel::Error, message: format!("{n} 个远程桌面用例无法运行：{e:#}") }),
+        }
     }
     out
 }

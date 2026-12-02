@@ -53,6 +53,7 @@ impl CaseEditor {
         let hint = match self.protocol {
             Protocol::Android => "com.example.shop（应用包名）",
             Protocol::Desktop => "TextEdit 或 com.apple.TextEdit（应用名称 / bundle ID）",
+            Protocol::Vnc => "mini（codebaby.json vnc.hosts 里的名字）或 主机[:端口]",
             _ => "{{webBase}}/login（要打开的页面）",
         };
         self.ui_target.update(cx, |st, cx| st.set_placeholder(hint, window, cx));
@@ -86,7 +87,7 @@ impl CaseEditor {
             }
             Protocol::Ws => fill(&self.ws_url, "{{wsBase}}/", window, cx),
             Protocol::Web => fill(&self.ui_target, "{{webBase}}/", window, cx),
-            Protocol::Android | Protocol::Desktop => {
+            Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                 // 地址 ↔ 包名 / 应用名不通用：从 Web 切过来时清空
                 if self.ui_target.read(cx).value().contains("://") || self.ui_target.read(cx).value().contains("{{") {
                     self.ui_target.update(cx, |st, cx| st.set_value(String::new(), window, cx));
@@ -543,6 +544,6 @@ pub(super) fn default_status(p: Protocol) -> &'static str {
         Protocol::Grpc => "OK",
         Protocol::Ws => "101",
         Protocol::Web => "200",
-        Protocol::Android | Protocol::Desktop => "",
+        Protocol::Android | Protocol::Desktop | Protocol::Vnc => "",
     }
 }

@@ -22,3 +22,5 @@ clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
+# 模拟 VNC 服务端：远程桌面驱动 / 用例的端到端测试
+rkvm = { workspace = true, features = ["mock"] }

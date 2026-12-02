@@ -41,6 +41,8 @@ enum Open {
     Launch(bool),
     /// 接管设备当前的界面（Android attach）：不启动、不关闭
     Attach,
+    /// 连上远程桌面（VNC）：参数是报告里显示的远端
+    Connect(String),
 }
 
 /// 一步的执行结果
@@ -676,6 +678,60 @@ impl Runner {
         Some(Exchanged { resp, outcomes })
     }
 
+    /// 远程桌面（VNC）：解析远端 → 连接 → 逐步执行（按屏幕文字定位，键鼠操作）
+    pub(super) fn exchange_vnc(
+        &mut self,
+        dc: &discover::DiscoveredCase,
+        case: &TestCase,
+        row: Option<&crate::config::DataRow>,
+        vars: &Vars,
+        result: &mut CaseResult,
+        opts: &RunOptions,
+    ) -> Option<Exchanged> {
+        use crate::engine::rkvm;
+        let spec = case.vnc.as_ref().expect("远程桌面用例");
+        result.method = "VNC".into();
+        let host = vars.render(&spec.host);
+        let cfg = self.ctx.project.vnc.clone();
+        let target = match rkvm::Target::resolve(&host, &cfg.hosts, &|s| vars.render(s)) {
+            Ok(t) => t,
+            Err(e) => {
+                result.error = Some(format!("{e:#}"));
+                return None;
+            }
+        };
+        result.url = if target.address == host { host.clone() } else { format!("{host} · {}", target.address) };
+        if opts.dry_run {
+            result.body_preview = Some(super::clip_preview(&describe_case(&spec.steps, &spec.on_fail, vars, UiKind::Vnc)));
+            self.redact_result(result);
+            return None;
+        }
+        let leftovers: Vec<String> = vec![target.address.clone()];
+        if let Some(e) = leftover_error(&leftovers) {
+            result.error = Some(e);
+            return None;
+        }
+        let started = Instant::now();
+        let connect_timeout = Duration::from_millis(self.ctx.project.timeout_ms.max(10_000));
+        let mut remote = rkvm::Remote::new(target, connect_timeout).with_proxy(self.ctx.proxy.clone());
+        let (dir, display) = self.evidence_dir(dc, &result.name, opts);
+        let policy = cfg.screenshots.unwrap_or_default();
+        let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
+        let (outcomes, evidence) = self.ui_steps(&mut remote, dc, row, &crate::config::with_regions(&spec.steps, &case.regions), &crate::config::with_regions(&spec.on_fail, &case.regions), Open::Connect(host), step_timeout, &dir, display, policy, opts);
+        let info = remote.page().unwrap_or_default();
+        let resp = RespData {
+            status: 0,
+            time_ms: started.elapsed().as_millis() as u64,
+            size: 0,
+            headers: vec![],
+            body: serde_json::json!({ "host": info.location, "desktop": info.title }).to_string(),
+            protocol: Protocol::Vnc,
+            frames: vec![],
+            evidence: Some(evidence),
+        };
+        Some(Exchanged { resp, outcomes })
+    }
+
     /// 步骤循环（各驱动共用）
     #[allow(clippy::too_many_arguments)]
     fn ui_steps(
@@ -721,6 +777,7 @@ impl Runner {
         let (open_title, open_res) = match &open {
             Open::Goto(u) => (format!("打开 {u}"), d.goto(u)),
             Open::Attach => ("接管当前界面（不启动应用）".to_string(), d.attach()),
+            Open::Connect(host) => (format!("连接远程桌面 {host}"), d.attach()),
             Open::Launch(clear) => {
                 let title = match (kind, *clear) {
                     (UiKind::Desktop, true) => "重新启动应用",
@@ -1261,9 +1318,9 @@ impl Runner {
                 CaptureSource::Builtin(b) => {
                     let p = d.page().map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?;
                     match b.as_str() {
-                        "url" | "package" | "app" => p.location,
-                        "title" | "activity" | "window" => p.title,
-                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title，Android 写 activity，Mac 桌面写 window，或写一个元素定位）"))),
+                        "url" | "package" | "app" | "host" => p.location,
+                        "title" | "activity" | "window" | "desktop" => p.title,
+                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title，Android 写 activity，Mac 桌面写 window，远程桌面写 desktop / host，或写一个元素定位）"))),
                     }
                 }
                 CaptureSource::Element(loc) => {

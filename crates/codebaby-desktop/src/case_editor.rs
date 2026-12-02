@@ -802,7 +802,7 @@ impl CaseEditor {
                 Protocol::Http => this.child(self.render_request_parts(cx).into_any_element()),
                 Protocol::Grpc => this.child(self.render_grpc_parts(cx)),
                 Protocol::Ws => this.child(self.render_ws_parts(cx)),
-                Protocol::Web | Protocol::Android | Protocol::Desktop => this.child(self.render_ui_parts(cx)),
+                Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => this.child(self.render_ui_parts(cx)),
             })
     }
 
@@ -821,7 +821,7 @@ impl CaseEditor {
                 .child(self.render_method_picker(cx))
                 .into_any_element(),
             Protocol::Ws => bar.child(div().flex_1().min_w_0().child(Input::new(&self.ws_url).small())).into_any_element(),
-            Protocol::Web | Protocol::Android | Protocol::Desktop => bar
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => bar
                 .child(div().flex_1().min_w_0().child(Input::new(&self.ui_target).small()))
                 .child(self.render_snapshot_button(cx))
                 .child(self.render_ocr_button(cx))
@@ -835,7 +835,7 @@ impl CaseEditor {
             Protocol::Http => self.url.read(cx).value().to_string(),
             Protocol::Grpc => self.grpc_target.read(cx).value().to_string(),
             Protocol::Ws => self.ws_url.read(cx).value().to_string(),
-            Protocol::Web | Protocol::Android | Protocol::Desktop => self.ui_target.read(cx).value().to_string(),
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => self.ui_target.read(cx).value().to_string(),
         }
     }
 
@@ -850,7 +850,7 @@ impl CaseEditor {
                 t.extend(self.ws_steps.iter().map(|r| r.content.read(cx).value().to_string()));
                 return t.join("\n");
             }
-            Protocol::Web | Protocol::Android | Protocol::Desktop => {
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                 let t: Vec<String> = self.current_ui_steps(cx).into_iter().flat_map(|s| [s.target, s.value, s.capture]).collect();
                 return t.join("\n");
             }
@@ -1145,6 +1145,7 @@ impl CaseEditor {
             Protocol::Web => ("页面状态", "打开的页面的 HTTP 状态，通常 200；留空则不检查", "结束时的页面", "{url, title}：如 url 写 { \"contains\": \"/orders\" }；界面上的断言写在「请求」页的步骤里", "页面响应头", "最后一次整页加载的响应头"),
             Protocol::Android => ("状态", "Android 没有状态码，留空", "结束时的界面", "{package, activity}：如 activity 写 { \"contains\": \"MainActivity\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Android 没有响应头"),
             Protocol::Desktop => ("状态", "Mac 桌面应用没有状态码，留空", "结束时的窗口", "{app, window}：如 window 写 { \"contains\": \"Untitled\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Mac 桌面应用没有响应头"),
+            Protocol::Vnc => ("状态", "远程桌面没有状态码，留空", "结束时的远端", "{host, desktop}：界面上的断言写在「请求」页的步骤里（按屏幕文字 ocr 定位）", "响应头", "远程桌面没有响应头"),
         };
         v_flex()
             .id("case-expect")
@@ -1238,7 +1239,7 @@ impl CaseEditor {
                     .gap_3()
                     .child(v_flex().w(px(200.)).gap_1().child(label(match self.protocol {
                         Protocol::Ws => "连接与每次等待的超时 timeoutMs",
-                        Protocol::Web | Protocol::Android | Protocol::Desktop => "每步超时 timeout（如 15s）",
+                        Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => "每步超时 timeout（如 15s）",
                         _ => "超时 timeoutMs",
                     })).child(Input::new(&self.timeout).small()))
                     .when(self.protocol == Protocol::Http, |this| this.child(v_flex().w(px(200.)).gap_1().child(label("传输层重试 retry")).child(Input::new(&self.retry).small()))),

@@ -6,7 +6,7 @@
 
 | 概念 | 是什么 | 在哪 |
 |------|--------|------|
-| 用例 | 一个请求 + 它应得的响应 | `collections/**/NN-名称.json`（名称可用中文），文件名序 = 执行序；其他协议把 `request` 换成 `grpc` / `ws` / `web` / `android` / `desktop` |
+| 用例 | 一个请求 + 它应得的响应 | `collections/**/NN-名称.json`（名称可用中文），文件名序 = 执行序；其他协议把 `request` 换成 `grpc` / `ws` / `web` / `android` / `desktop` / `vnc` |
 | 集合 | 一个目录；公共请求头、标签 | 目录里的 `collection.json`（可选） |
 | 环境 | 一组变量：`baseUrl`、账号 | `envs/<环境>.json`；`baseUrl` 只写到端口，`/api/…` 写在用例 URL |
 | 断言 | 响应应该是什么样 | 用例的 `expect` |
@@ -104,4 +104,4 @@ codebaby verify -e dev            # 0 必验通过 / 1 用例失败 / 2 验收�
 
 ## 主题（`codebaby guide <主题>`）
 
-`expect` 断言 · `capture` 捕获与串联 · `vars` 变量进阶 · `flow` 流程 · `auth` 鉴权登录 · `e2e` 多步 · `mixed` 多端混合 · `data` 数据驱动 · `setup` 造数清数 · `env` 环境 · `grpc` gRPC · `ws` WebSocket · `web` 网页 · `android` 安卓 · `desktop` Mac 桌面 · `ocr` 文字识别 · `control` 循环通知 · `proxy` 代理 · `scripts` 脚本 · `cli` 命令 · `ref` 全部字段 · `all` 全部
+`expect` 断言 · `capture` 捕获与串联 · `vars` 变量进阶 · `flow` 流程 · `auth` 鉴权登录 · `e2e` 多步 · `mixed` 多端混合 · `data` 数据驱动 · `setup` 造数清数 · `env` 环境 · `grpc` gRPC · `ws` WebSocket · `web` 网页 · `android` 安卓 · `desktop` Mac 桌面 · `vnc` 远程桌面 · `ocr` 文字识别 · `control` 循环通知 · `proxy` 代理 · `scripts` 脚本 · `cli` 命令 · `ref` 全部字段 · `all` 全部

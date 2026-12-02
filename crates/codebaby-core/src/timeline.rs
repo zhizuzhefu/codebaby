@@ -58,6 +58,7 @@ pub fn side_label(p: Protocol) -> &'static str {
         Protocol::Web => "Web",
         Protocol::Android => "Android",
         Protocol::Desktop => "Mac 桌面",
+        Protocol::Vnc => "远程桌面",
     }
 }
 

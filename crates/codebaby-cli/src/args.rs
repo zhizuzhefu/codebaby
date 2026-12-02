@@ -90,6 +90,12 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: DesktopCmd,
     },
+    /// 远程桌面（VNC）：probe 连接探测；snapshot 整屏截图 + 屏幕文字与可粘贴的 ocr 定位；
+    /// click / move / type / press / scroll / drag 单步操作远端（软件 KVM，每步之后截图）
+    Vnc {
+        #[command(subcommand)]
+        action: VncCmd,
+    },
     /// 关于：版本、官网、源码、文档与反馈地址
     About,
     /// 检查并升级到最新版本（下载 GitHub Release 的安装包，校验 SHA256 后替换自身）
@@ -421,6 +427,101 @@ pub(crate) enum DesktopCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum VncCmd {
+    /// 连接远端：握手、认证、取第一帧，报告版本 / 认证方式 / 分辨率，并截一张整屏图
+    Probe {
+        /// codebaby.json vnc.hosts 里的名字，或 主机[:端口]
+        host: String,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 整屏截图，识别屏幕文字，列出可直接粘贴进步骤的 ocr 定位
+    Snapshot {
+        host: String,
+        /// 只截图，不识别文字
+        #[arg(long)]
+        no_ocr: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 点击屏幕文字（--text）或坐标（--at x,y，帧缓冲像素）
+    Click {
+        host: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// 文字出现多处时取第几个（从 0 开始，按阅读顺序）
+        #[arg(long)]
+        nth: Option<usize>,
+        #[arg(long, value_parser = parse_point)]
+        at: Option<(u16, u16)>,
+        /// 右键
+        #[arg(long)]
+        right: bool,
+        /// 双击
+        #[arg(long)]
+        double: bool,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 移动鼠标到屏幕文字或坐标（悬停）
+    Move {
+        host: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        nth: Option<usize>,
+        #[arg(long, value_parser = parse_point)]
+        at: Option<(u16, u16)>,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 往远端当前焦点输入文字（ASCII 经过远端输入法，远端要处于英文输入状态；中文等字符直接送入）
+    Type {
+        host: String,
+        text: String,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 按键 / 快捷键：Enter / Escape / Tab / Meta+f / Control+a …
+    Press {
+        host: String,
+        key: String,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 滚轮：方向写手指移动的方向（up = 内容往下翻）
+    Scroll {
+        host: String,
+        direction: String,
+        /// 格数（缺省按远端：macOS 屏幕共享一格约 1 像素，滚 300 格；其他 5 格）
+        #[arg(long)]
+        notches: Option<u32>,
+        #[arg(long, value_parser = parse_point)]
+        at: Option<(u16, u16)>,
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+    /// 按住左键从一点拖到另一点
+    Drag {
+        host: String,
+        #[arg(long, value_parser = parse_point)]
+        from: (u16, u16),
+        #[arg(long, value_parser = parse_point)]
+        to: (u16, u16),
+        #[arg(short, long)]
+        env: Option<String>,
+    },
+}
+
+/// `x,y` → 坐标
+fn parse_point(s: &str) -> Result<(u16, u16), String> {
+    let (x, y) = s.split_once(',').ok_or_else(|| "坐标写 x,y（帧缓冲像素）".to_string())?;
+    Ok((x.trim().parse().map_err(|_| format!("x 不是数字：{x}"))?, y.trim().parse().map_err(|_| format!("y 不是数字：{y}"))?))
+}
+
+#[derive(Subcommand)]
 pub(crate) enum AndroidCmd {
     /// 列出已连接的设备（adb devices）
     Devices,
@@ -478,6 +579,9 @@ pub(crate) struct NewCaseArgs {
     /// 新建 Mac 桌面应用用例：应用名称（如 TextEdit）或 bundle ID
     #[arg(long, value_name = "APP", conflicts_with_all = ["method", "url", "curl", "grpc", "ws", "web", "android"])]
     pub(crate) desktop: Option<String>,
+    /// 新建远程桌面（VNC）用例：codebaby.json vnc.hosts 里的名字，或 主机[:端口]
+    #[arg(long, value_name = "HOST", conflicts_with_all = ["method", "url", "curl", "grpc", "ws", "web", "android", "desktop"])]
+    pub(crate) vnc: Option<String>,
     /// 改写 baseUrl 时参考的环境（缺省 defaultEnv）
     #[arg(short, long)]
     pub(crate) env: Option<String>,

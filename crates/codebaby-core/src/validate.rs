@@ -489,7 +489,7 @@ fn check_protocol(case: &TestCase, dc: &DiscoveredCase, file: &str, issues: &mut
                 Err(e) => push("grpc-proto", format!("{e:#}")),
             }
         }
-        Protocol::Web | Protocol::Android | Protocol::Desktop => check_ui(case, &mut push),
+        Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => check_ui(case, &mut push),
         Protocol::Ws => {
             let w = case.ws.as_ref().unwrap();
             if !has_var(&w.url) {
@@ -537,6 +537,13 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
     }
     let has_var = |t: &str| t.contains("{{");
     let (kind, steps, on_fail) = match (&case.web, &case.android, &case.desktop) {
+        _ if case.vnc.is_some() => {
+            let v = case.vnc.as_ref().unwrap();
+            if v.host.trim().is_empty() {
+                push("vnc-host", "vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]".into());
+            }
+            (UiKind::Vnc, &v.steps, &v.on_fail)
+        }
         (Some(w), _, _) => {
             let u = w.url.trim();
             if u.is_empty() {
@@ -583,6 +590,7 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
         UiKind::Web => "role+name / label / text / placeholder / testId / css",
         UiKind::Android => "id / text / desc / label / role",
         UiKind::Desktop => "role+name / label / text / id / desc",
+        UiKind::Vnc => "ocr（屏幕上看到的文字）",
     };
     // 屏幕文字识别（ocr）相关的写法检查：普通步骤的定位与 capture 里的定位共用
     let lint_ocr = |l: &Locator, at: &str, push: &mut dyn FnMut(&'static str, String)| {
@@ -655,6 +663,24 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             UiKind::Android => [("css", l.css.is_some()), ("testId", l.test_id.is_some()), ("placeholder", l.placeholder.is_some()), ("url", l.url.is_some()), ("title", l.title.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
             UiKind::Web => [("id", l.id.is_some()), ("desc", l.desc.is_some()), ("activity", l.activity.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
             UiKind::Desktop => [("css", l.css.is_some()), ("testId", l.test_id.is_some()), ("url", l.url.is_some()), ("activity", l.activity.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
+            // 远程桌面没有界面结构：只能按屏幕文字找
+            UiKind::Vnc => [
+                ("role", l.role.is_some()),
+                ("name", l.name.is_some()),
+                ("label", l.label.is_some()),
+                ("text", l.text.is_some()),
+                ("placeholder", l.placeholder.is_some()),
+                ("testId", l.test_id.is_some()),
+                ("css", l.css.is_some()),
+                ("id", l.id.is_some()),
+                ("desc", l.desc.is_some()),
+                ("url", l.url.is_some()),
+                ("activity", l.activity.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(k, _)| k)
+            .collect(),
         };
         if !wrong.is_empty() {
             push("ui-locator", format!("{at}：{} 用例不能写 {}（{} 用 {locator_hint}）", side, wrong.join("、"), side));
@@ -666,7 +692,7 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             .collect();
         if condition {
             if !l.has_target() && l.url.is_none() && l.title.is_none() && l.activity.is_none() {
-                push("ui-locator", format!("{at}：写要等待 / 验证的元素（role+name / label / text …）或页面条件（{}）", match kind { UiKind::Android => "activity", UiKind::Web => "url / title", UiKind::Desktop => "title（窗口标题）" }));
+                push("ui-locator", format!("{at}：写要等待 / 验证的元素（role+name / label / text …）或页面条件（{}）", match kind { UiKind::Android => "activity", UiKind::Web => "url / title", UiKind::Desktop => "title（窗口标题）", UiKind::Vnc => "title（桌面名称）" }));
             }
             if !l.has_target() && (l.state.is_some() || l.count.is_some() || l.value.is_some() || l.has_text.is_some()) {
                 push("ui-locator", format!("{at}：state / count / value / hasText 是对元素的要求，要同时写元素定位"));
@@ -796,6 +822,7 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 UiKind::Android => crate::engine::android::keycode(k).map(|_| ()),
                 UiKind::Web => crate::engine::web::key_event(k).map(|_| ()),
                 UiKind::Desktop => crate::engine::desktop::combo(k).map(|_| ()),
+                UiKind::Vnc => rkvm::keysym::combo(k, rkvm::keysym::Keyboard::Mac).map(|_| ()),
             };
             if let Err(e) = ok {
                 push("ui-step", format!("{at}：{e:#}"));
@@ -818,12 +845,14 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                         UiKind::Android => b == "activity",
                         UiKind::Web => b == "url" || b == "title",
                         UiKind::Desktop => b == "window" || b == "title" || b == "app",
+                        UiKind::Vnc => b == "desktop" || b == "host",
                     };
                     if !ok {
                         push("capture-source", format!("{at} capture.{name}：{}", match kind {
                             UiKind::Android => "写 \"activity\" 或一个元素定位（{\"id\": \"order_no\"}）",
                             UiKind::Web => "写 \"url\" / \"title\" 或一个元素定位（{\"testId\": \"order-no\"}）",
                             UiKind::Desktop => "写 \"window\" / \"app\" 或一个元素定位（{\"role\": \"statictext\", \"text\": \"订单号\"}）",
+                            UiKind::Vnc => "写 \"desktop\"（桌面名称）/ \"host\" 或一个屏幕文字定位（{\"ocr\": \"*\", \"row\": \"订单号\"}）",
                         }));
                     }
                 }

@@ -30,6 +30,7 @@ pub const TOPICS: &[(&str, &[&str], &str, &str)] = &[
     ("web", &["界面", "浏览器", "页面"], "Web 界面验收", include_str!("../../../docs/guide/web.md")),
     ("android", &["安卓", "app", "手机"], "Android 界面验收", include_str!("../../../docs/guide/android.md")),
     ("desktop", &["mac", "桌面", "macos", "agent-desktop"], "Mac 桌面应用验收", include_str!("../../../docs/guide/desktop.md")),
+    ("vnc", &["远程桌面", "远程", "rfb", "kvm", "rkvm", "屏幕共享"], "远程桌面（VNC）验收", include_str!("../../../docs/guide/vnc.md")),
     ("ocr", &["文字识别", "屏幕文字", "识别"], "屏幕文字识别（OCR）", include_str!("../../../docs/guide/ocr.md")),
     ("control", &["循环", "监控", "回调", "条件", "随机等待", "repeat", "notify", "通知"], "循环、条件、随机等待与通知", include_str!("../../../docs/guide/control.md")),
     ("proxy", &["代理", "socks", "socks5"], "代理", include_str!("../../../docs/guide/proxy.md")),

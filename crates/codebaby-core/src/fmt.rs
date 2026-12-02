@@ -2,7 +2,7 @@
 
 /// 字段规范排序与空字段清理
 pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
-    let order = ["name", "tags", "skip", "expectStatus", "request", "grpc", "ws", "regions", "web", "android", "desktop", "expect", "capture", "cases", "pre", "post", "tests"];
+    let order = ["name", "tags", "skip", "expectStatus", "request", "grpc", "ws", "regions", "web", "android", "desktop", "vnc", "expect", "capture", "cases", "pre", "post", "tests"];
     let mut out = serde_json::Map::new();
     if let Some(obj) = d.as_object() {
         for key in order {
@@ -63,6 +63,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
         ("web", &["url", "viewport", "timeout", "timeoutMs", "steps", "onFail"][..]),
         ("android", &["app", "activity", "apk", "clearData", "attach", "timeout", "timeoutMs", "steps", "onFail"][..]),
         ("desktop", &["app", "window", "restart", "timeout", "timeoutMs", "steps", "onFail"][..]),
+        ("vnc", &["host", "timeout", "timeoutMs", "steps", "onFail"][..]),
     ] {
         if let Some(v) = out.get_mut(key) {
             *v = reorder(v, fields);
@@ -74,7 +75,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
         }
     }
     // 界面用例：别名统一成一种规范写法，步骤里动作在前、参数其次、capture / timeout / optional 在后
-    for key in ["web", "android", "desktop"] {
+    for key in ["web", "android", "desktop", "vnc"] {
         if let Some(spec) = out.get_mut(key) {
             canonical_ui_spec(spec, key);
         }
@@ -88,7 +89,7 @@ const UI_STEP: [&str; 25] = [
     "value", "clearData", "capture", "timeout",
 ];
 
-/// 界面用例（web / android / desktop）的规范写法，同一件事只留一种：
+/// 界面用例（web / android / desktop / vnc）的规范写法，同一件事只留一种：
 /// - 点击：Web / Mac 桌面写 `click`，Android 写 `tap`
 /// - 时长写人话：`timeout`（不写 timeoutMs）、`repeat.for`（不写 forMs）、`wait: "2.5s"` / `"3s-8s"`（不写毫秒数 / `{min, max}`）
 fn canonical_ui_spec(spec: &mut serde_json::Value, kind: &str) {
@@ -102,6 +103,7 @@ fn canonical_ui_spec(spec: &mut serde_json::Value, kind: &str) {
     let fields: &[&str] = match kind {
         "web" => &["url", "viewport", "timeout", "steps", "onFail"],
         "android" => &["app", "activity", "apk", "clearData", "attach", "timeout", "steps", "onFail"],
+        "vnc" => &["host", "timeout", "steps", "onFail"],
         _ => &["app", "window", "restart", "timeout", "steps", "onFail"],
     };
     *spec = reorder(spec, fields);
@@ -196,7 +198,7 @@ fn reorder(v: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
 }
 
 /// 规范化后的文件文本（2 空格缩进 + 末尾换行）。
-/// 界面用例（web / android / desktop）与 `regions` 里放得下的小对象 / 数组保持一行：一步一行才读得动，
+/// 界面用例（web / android / desktop / vnc）与 `regions` 里放得下的小对象 / 数组保持一行：一步一行才读得动，
 /// 不然每个定位、每个 env 都被拆成好几行，几十行的监控用例会膨胀成几百行。接口 / gRPC / WebSocket 用例与标准美化输出一致
 pub fn canonical_case_text(d: &serde_json::Value) -> String {
     render_case_text(&canonical_case(d))
@@ -244,7 +246,7 @@ fn write_node(v: &serde_json::Value, indent: usize, zone: bool, prefix: usize, o
             for (i, (k, x)) in m.iter().enumerate() {
                 let key = quoted(k);
                 out.push_str(&format!("{pad}  {key}: "));
-                let child_zone = zone || (indent == 0 && matches!(k.as_str(), "web" | "android" | "desktop" | "regions"));
+                let child_zone = zone || (indent == 0 && matches!(k.as_str(), "web" | "android" | "desktop" | "vnc" | "regions"));
                 write_node(x, indent + 1, child_zone, key.chars().count() + 2, out);
                 out.push_str(if i + 1 < m.len() { ",\n" } else { "\n" });
             }
@@ -387,7 +389,7 @@ pub fn format_paths(paths: &[std::path::PathBuf], check: bool, fix: bool) -> any
             let ordered = canonical_case(d);
             let after = serde_json::to_string_pretty(&ordered).unwrap_or_default();
             // 界面用例的版式也是规范的一部分（小对象一行）：内容没变、只是排版不同（如别的工具写成逐行缩进）也改回来
-            let layout_only = before == after && ["web", "android", "desktop"].iter().any(|k| ordered.get(*k).is_some()) && std::fs::read_to_string(&f).is_ok_and(|t| t != render_case_text(&ordered));
+            let layout_only = before == after && ["web", "android", "desktop", "vnc"].iter().any(|k| ordered.get(*k).is_some()) && std::fs::read_to_string(&f).is_ok_and(|t| t != render_case_text(&ordered));
             if before != after || layout_only {
                 if !check {
                     crate::fsx::write(&f, render_case_text(&ordered))?;
@@ -460,7 +462,7 @@ pub fn canonical_env_text(d: &serde_json::Value) -> String {
 
 /// codebaby.json 规范文本
 pub fn canonical_project_text(d: &serde_json::Value) -> String {
-    let mut v = ordered(d, &["version", "defaultEnv", "vars", "timeoutMs", "cookies", "proxy", "grpc", "web", "android", "desktop", "workflows"]);
+    let mut v = ordered(d, &["version", "defaultEnv", "vars", "timeoutMs", "cookies", "proxy", "grpc", "web", "android", "desktop", "vnc", "workflows"]);
     if let Some(o) = v.as_object_mut() {
         o.entry("version").or_insert(serde_json::json!(1));
     }

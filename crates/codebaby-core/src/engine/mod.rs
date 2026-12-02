@@ -8,6 +8,7 @@ pub mod ocr_match;
 #[cfg(target_os = "macos")]
 mod ocr_vision;
 pub mod proxy;
+pub mod rkvm;
 pub mod tls;
 pub mod ui;
 pub mod web;

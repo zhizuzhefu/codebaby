@@ -303,6 +303,18 @@ pub fn new_desktop_case(dir: &Path, name: &str, app: &str) -> Result<PathBuf> {
     write_case(dir, name, &doc)
 }
 
+/// 新建远程桌面用例：连上远端即通过（自动留下连接后的整屏截图），操作步骤在 vnc.steps 里补
+pub fn new_vnc_case(dir: &Path, name: &str, host: &str) -> Result<PathBuf> {
+    if host.trim().is_empty() {
+        bail!("写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]");
+    }
+    let doc = serde_json::json!({
+        "name": name.trim(),
+        "vnc": { "host": host.trim(), "steps": [] },
+    });
+    write_case(dir, name, &doc)
+}
+
 fn write_case(dir: &Path, name: &str, doc: &serde_json::Value) -> Result<PathBuf> {
     if name.trim().is_empty() {
         bail!("用例名不能为空");

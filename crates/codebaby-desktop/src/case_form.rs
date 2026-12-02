@@ -440,6 +440,8 @@ impl CaseForm {
             Protocol::Android
         } else if d.get("desktop").is_some_and(Value::is_object) {
             Protocol::Desktop
+        } else if d.get("vnc").is_some_and(Value::is_object) {
+            Protocol::Vnc
         } else {
             Protocol::Http
         };
@@ -466,7 +468,12 @@ impl CaseForm {
         let kind = ui_kind(protocol);
         let ui_key = format!("/{}", kind.key());
         let ui = UiForm {
-            target: text(d.pointer(if kind == UiKind::Web { "/web/url" } else if kind == UiKind::Android { "/android/app" } else { "/desktop/app" })),
+            target: text(d.pointer(match kind {
+                UiKind::Web => "/web/url",
+                UiKind::Android => "/android/app",
+                UiKind::Desktop => "/desktop/app",
+                UiKind::Vnc => "/vnc/host",
+            })),
             window: text(d.pointer("/desktop/window")),
             restart: d.pointer("/desktop/restart").and_then(Value::as_bool).unwrap_or(false),
             activity: text(d.pointer("/android/activity")),
@@ -616,7 +623,7 @@ impl CaseForm {
             Protocol::Http => self.write_http(req, was)?,
             Protocol::Grpc => self.write_grpc(req, was)?,
             Protocol::Ws => self.write_ws(req, was)?,
-            Protocol::Web | Protocol::Android | Protocol::Desktop => self.write_ui(req, was)?,
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => self.write_ui(req, was)?,
         }
         let number = |t: &str| -> Result<Option<Value>, String> {
             let t = t.trim();
@@ -626,7 +633,7 @@ impl CaseForm {
             t.parse::<u64>().map(|n| Some(json!(n))).map_err(|_| format!("「{t}」不是非负整数"))
         };
         if self.timeout != was.timeout {
-            if matches!(self.protocol, Protocol::Web | Protocol::Android | Protocol::Desktop) {
+            if matches!(self.protocol, Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc) {
                 // 界面用例：写人话的 timeout（输入数字当毫秒，换成 15s 这样的写法），并去掉旧的 timeoutMs
                 let t = self.timeout.trim();
                 let text = if t.is_empty() {
@@ -749,7 +756,11 @@ impl CaseForm {
     fn write_ui(&self, req: &mut Map<String, Value>, was: &CaseForm) -> Result<(), String> {
         let kind = ui_kind(self.protocol);
         let (s, w) = (&self.ui, &was.ui);
-        let key = if kind == UiKind::Web { "url" } else { "app" };
+        let key = match kind {
+            UiKind::Web => "url",
+            UiKind::Vnc => "host",
+            UiKind::Android | UiKind::Desktop => "app",
+        };
         if s.target != w.target || !req.contains_key(key) {
             let t = s.target.trim();
             let t = if t.is_empty() && kind == UiKind::Web { "{{webBase}}/" } else { t };
@@ -802,7 +813,7 @@ pub fn status_value(t: &str, protocol: Protocol) -> Result<Option<Value>, String
         return Ok(Some(Value::String(t.into())));
     }
     let parts: Vec<&str> = t.split([',', ' ', '，']).map(str::trim).filter(|x| !x.is_empty()).collect();
-    if matches!(protocol, Protocol::Android | Protocol::Desktop) {
+    if matches!(protocol, Protocol::Android | Protocol::Desktop | Protocol::Vnc) {
         return Err(format!("{} 用例没有状态码：清空它，用步骤里的断言验证界面", protocol.label()));
     }
     if protocol == Protocol::Grpc {

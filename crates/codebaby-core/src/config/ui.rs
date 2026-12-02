@@ -82,12 +82,30 @@ pub struct DesktopSpec {
     pub timeout_ms: Option<u64>,
 }
 
+/// 远程桌面（VNC / RFB）上的一个用例：连上 `host` 的屏幕，按屏幕上看到的文字（OCR）定位，用键鼠操作。
+/// 能连任何开了 VNC 的机器：macOS 屏幕共享、Linux（x11vnc / TigerVNC）、Windows（TightVNC / UltraVNC）、虚拟机控制台
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VncSpec {
+    /// 远端：codebaby.json `vnc.hosts` 里起的名字（推荐，账号密码写在那里），或直接写 `主机[:端口]`
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<UiStep>,
+    /// 用例失败时发的通知（只能写 `notify`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_fail: Vec<UiStep>,
+    /// 每一步等待的默认超时毫秒（缺省 10000）
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    pub timeout_ms: Option<u64>,
+}
+
 /// 界面驱动的种类：步骤循环按它决定轮询节奏、可用动作与文案
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiKind {
     Web,
     Android,
     Desktop,
+    Vnc,
 }
 
 impl UiKind {
@@ -97,6 +115,7 @@ impl UiKind {
             UiKind::Web => "Web",
             UiKind::Android => "Android",
             UiKind::Desktop => "Mac 桌面",
+            UiKind::Vnc => "远程桌面（VNC）",
         }
     }
 
@@ -106,6 +125,7 @@ impl UiKind {
             UiKind::Web => "web",
             UiKind::Android => "android",
             UiKind::Desktop => "desktop",
+            UiKind::Vnc => "vnc",
         }
     }
 
@@ -120,6 +140,7 @@ impl UiKind {
             UiKind::Web => &UiAction::WEB,
             UiKind::Android => &UiAction::ANDROID,
             UiKind::Desktop => &UiAction::DESKTOP,
+            UiKind::Vnc => &UiAction::VNC,
         }
     }
 }
@@ -781,6 +802,24 @@ impl UiAction {
         UiAction::Notify,
         UiAction::Break,
     ];
+    /// 远程桌面：只有屏幕和键鼠，没有应用 / 页面的概念（不能 launch / goto / back / select）
+    pub const VNC: [UiAction; 15] = [
+        UiAction::Click,
+        UiAction::Fill,
+        UiAction::Type,
+        UiAction::Press,
+        UiAction::Hover,
+        UiAction::LongPress,
+        UiAction::Swipe,
+        UiAction::WaitFor,
+        UiAction::Expect,
+        UiAction::Screenshot,
+        UiAction::Wait,
+        UiAction::Repeat,
+        UiAction::If,
+        UiAction::Notify,
+        UiAction::Break,
+    ];
     pub const ANDROID: [UiAction; 17] = [
         UiAction::Click,
         UiAction::Fill,
@@ -1190,6 +1229,53 @@ pub struct DesktopConfig {
     pub headed: Option<bool>,
 }
 
+/// 项目级远程桌面配置（codebaby.json 的 `vnc`）
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VncConfig {
+    /// 远端主机：名字 → 连接方式。用例里 `vnc.host` 写这里的名字
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, VncHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshots: Option<ScreenshotPolicy>,
+}
+
+/// 一台远端主机
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VncHost {
+    /// `主机[:端口]`（缺省端口 5900；`主机:1` 这样小于 100 的按显示号 = 5901）
+    pub address: String,
+    /// 账号所在的环境变量名（如 `VNC_MINI_USERNAME`）。codebaby 不保存账号密码：
+    /// 在 shell 配置（~/.zshenv）里 `export VNC_MINI_USERNAME=…`，这里只写变量名。macOS 屏幕共享（ARD）= mac 的登录账号
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
+    /// 密码所在的环境变量名（如 `VNC_MINI_PASSWORD`）：ARD = mac 登录密码，VNC 密码认证 = VNC 密码
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    /// 认证方式：ard / vnc / none（缺省按账号密码自动选择）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<VncAuth>,
+    /// 远端键盘：mac（⌘ 快捷键，粘贴 = Meta+v）/ pc（粘贴 = Control+v）。缺省按服务端判断（macOS 屏幕共享 = mac）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<VncKeyboard>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VncAuth {
+    Ard,
+    Vnc,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VncKeyboard {
+    Mac,
+    Pc,
+}
+
 /// 项目级屏幕文字识别（OCR）配置（codebaby.json 的 `ocr`）
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -1397,7 +1483,7 @@ mod tests {
         let two: UiStep = serde_json::from_str(r#"{"notify": "x", "wait": 1}"#).unwrap();
         assert_eq!(two.action(), None);
         // 三端都能用
-        for kind in [UiKind::Web, UiKind::Android, UiKind::Desktop] {
+        for kind in [UiKind::Web, UiKind::Android, UiKind::Desktop, UiKind::Vnc] {
             assert!([UiAction::Repeat, UiAction::If, UiAction::Notify].iter().all(|a| a.supported(kind)), "{kind:?}");
         }
         // 写回时字段名不变（if / else 是保留字，序列化要还原）

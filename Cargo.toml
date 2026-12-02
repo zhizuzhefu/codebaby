@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/codebaby-core", "crates/codebaby-cli", "crates/codebaby-desktop"]
+members = ["crates/rkvm", "crates/codebaby-core", "crates/codebaby-cli", "crates/codebaby-desktop"]
 # 默认只构建无界面的 core + cli：CI / 服务器 / AI 沙箱无需 GPU 与窗口系统
-default-members = ["crates/codebaby-core", "crates/codebaby-cli"]
+default-members = ["crates/rkvm", "crates/codebaby-core", "crates/codebaby-cli"]
 
 [workspace.package]
 version = "0.5.3"
@@ -12,6 +12,7 @@ repository = "https://github.com/zhizuzhefu/codebaby"
 
 [workspace.dependencies]
 codebaby-core = { path = "crates/codebaby-core" }
+rkvm = { path = "crates/rkvm" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

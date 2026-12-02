@@ -1,5 +1,5 @@
 //! 协议：一个用例的「请求」部分六选一 —— `request`（HTTP）/ `grpc` / `ws`（WebSocket）/
-//! `web`（浏览器）/ `android`（手机应用）/ `desktop`（Mac 桌面应用），后三者见 [`super::ui`]。
+//! `web`（浏览器）/ `android`（手机应用）/ `desktop`（Mac 桌面应用）/ `vnc`（远程桌面），后四者见 [`super::ui`]。
 //! 其余部分（expect / capture / 变量 / 集合 / 流程 / 报告）与 HTTP 完全一致：
 //! - gRPC：`expect.status` 是 gRPC 状态（`"OK"` / `"NOT_FOUND"` 或数字），`headers` 是响应元数据，
 //!   `body` 是响应消息（服务端流 / 双向流时是消息数组）
@@ -19,6 +19,7 @@ pub enum Protocol {
     Web,
     Android,
     Desktop,
+    Vnc,
 }
 
 impl Protocol {
@@ -35,6 +36,7 @@ impl Protocol {
             Protocol::Web => "Web",
             Protocol::Android => "Android",
             Protocol::Desktop => "Mac 桌面",
+            Protocol::Vnc => "远程桌面（VNC）",
         }
     }
 
@@ -47,6 +49,7 @@ impl Protocol {
             Protocol::Web => "web",
             Protocol::Android => "android",
             Protocol::Desktop => "desktop",
+            Protocol::Vnc => "vnc",
         }
     }
 
@@ -62,11 +65,12 @@ impl Protocol {
             Protocol::Web => Some(UiKind::Web),
             Protocol::Android => Some(UiKind::Android),
             Protocol::Desktop => Some(UiKind::Desktop),
+            Protocol::Vnc => Some(UiKind::Vnc),
             _ => None,
         }
     }
 
-    pub const ALL: [Protocol; 6] = [Protocol::Http, Protocol::Grpc, Protocol::Ws, Protocol::Web, Protocol::Android, Protocol::Desktop];
+    pub const ALL: [Protocol; 7] = [Protocol::Http, Protocol::Grpc, Protocol::Ws, Protocol::Web, Protocol::Android, Protocol::Desktop, Protocol::Vnc];
 }
 
 /// gRPC 调用

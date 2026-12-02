@@ -36,6 +36,9 @@ pub struct Project {
     /// Mac 桌面应用验收：agent-desktop、截图策略
     #[serde(default, skip_serializing_if = "is_default")]
     pub desktop: super::ui::DesktopConfig,
+    /// 远程桌面（VNC）：远端主机的地址、账号、键盘
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub vnc: super::ui::VncConfig,
     /// 屏幕文字识别（OCR）：识别语言
     #[serde(default, skip_serializing_if = "is_default")]
     pub ocr: super::ui::OcrConfig,
@@ -160,6 +163,7 @@ impl Default for Project {
             web: Default::default(),
             android: Default::default(),
             desktop: Default::default(),
+            vnc: Default::default(),
             ocr: Default::default(),
             notify: NotifyConfig::default(),
             proxy: None,

@@ -600,7 +600,7 @@ fn guide_examples_validate_and_dry_run() {
                     let v = parse(body);
                     // guide 只展示规范写法：界面用例部分经 fmt 规范化后不变（Android 写 tap、Web / Mac 写 click、时长写人话）
                     let canon = codebaby_core::fmt::canonical_case(&v);
-                    for key in ["web", "android", "desktop"] {
+                    for key in ["web", "android", "desktop", "vnc"] {
                         assert_eq!(canon[key], v[key], "{name}.md 的示例不是规范写法（codebaby fmt 会改成左边那样）：\n{body}");
                     }
                     std::fs::write(col.join(format!("{n:02}-example.json")), body).unwrap();
@@ -1564,7 +1564,7 @@ fn grpc_and_ws_cases_validate_dry_run_and_fmt() {
     has("07-bad-step.json", "ws-step", "第 1 步写了多个动作（send、wait）");
     has("07-bad-step.json", "ws-step", "第 2 步：capture 只能写在 receive / waitFor 步骤上");
     has("07-bad-step.json", "ws-step", "第 3 步没有动作");
-    has("08-both.json", "protocol", "request / grpc / ws / web / android / desktop 只能写一个");
+    has("08-both.json", "protocol", "request / grpc / ws / web / android / desktop / vnc 只能写一个");
     has("09-ws-url.json", "ws-url", "缺少协议");
 }
 
@@ -2517,4 +2517,50 @@ fn fmt_restores_the_compact_layout_of_ui_cases_without_touching_api_cases() {
     let again = run_cli(&["fmt", "--check"], d);
     assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stdout));
     assert_eq!(std::fs::read_to_string(d.join("collections/a/02-接口.json")).unwrap().replace(" ", ""), api.replace(" ", ""));
+}
+
+/// 远程桌面用例端到端：真实二进制连模拟 VNC 服务端，跑步骤、留截图证据；失败时保存整屏现场
+#[test]
+fn vnc_case_runs_against_mock_server() {
+    use rkvm::mock::{MockConfig, MockServer};
+    let m = MockServer::start(MockConfig { width: 80, height: 60, ..Default::default() });
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    std::fs::create_dir_all(d.join("envs")).unwrap();
+    std::fs::create_dir_all(d.join("collections/remote")).unwrap();
+    std::fs::write(d.join("envs/dev.json"), r#"{"vars":{}}"#).unwrap();
+    std::fs::write(d.join("codebaby.json"), serde_json::json!({ "version": 1, "vnc": { "hosts": { "box": { "address": m.addr, "keyboard": "pc" } } } }).to_string()).unwrap();
+    std::fs::write(
+        d.join("collections/remote/01-ok.json"),
+        r#"{"name": "远端输入", "vnc": {"host": "box", "steps": [{"press": "Enter"}, {"type": "hi 中"}, {"expect": {"title": "mock"}}, {"screenshot": "结束"}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("collections/remote/02-fail.json"), r#"{"name": "远端失败", "vnc": {"host": "box", "timeout": "1s", "steps": [{"expect": {"title": "不存在的桌面"}}]}}"#).unwrap();
+
+    let out = run_cli(&["validate"], d);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = run_cli(&["run", "collections/remote", "-v"], d);
+    let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("✔ 远端输入") && text.contains("✘ 远端失败"), "{text}");
+    assert!(text.contains("连接远程桌面 box") && text.contains("screen.png"), "{text}");
+    // 键盘事件确实到了远端：Enter、h、i、空格、中（Unicode keysym）
+    let keys = m.keys_down();
+    assert_eq!(&keys[..5], &[0xff0d, 'h' as u32, 'i' as u32, ' ' as u32, 0x0100_4e2d], "{keys:x?}");
+    // 每一步的截图证据
+    let shots: Vec<_> = walk_files(&d.join(".codebaby/runs")).into_iter().filter(|p| p.extension().is_some_and(|e| e == "jpg")).collect();
+    assert!(shots.iter().any(|p| p.to_string_lossy().contains("结束")), "{shots:?}");
+}
+
+fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }

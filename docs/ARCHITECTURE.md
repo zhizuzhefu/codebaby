@@ -112,7 +112,7 @@ TestCase ──load──► 合并变量作用域 ──pre 脚本──► Res
 | `config` | Project/Env/Collection/TestCase 模型与加载（serde 严格模式，未知字段报错） | 新配置字段由 Schema 同步约束 |
 | `vars` | 四层作用域栈、`{{}}` 替换 | 新变量来源（如 keychain） |
 | `engine::Transport` | `execute(ResolvedRequest) -> Response` | 替换为 libcurl FFI / 内置 HTTP（二期协议扩展） |
-| `engine::ui::UiDriver` | 界面驱动：find / actionable / click / fill / … / screenshot / failure_scene | Web = `engine::web`（CDP，`engine::cdp` 同步客户端 + 浏览器进程）；Android = `engine::android`（adb + uiautomator）；Mac 桌面 = `engine::desktop`（agent-desktop 无障碍树）；新平台实现同一 trait，并在 `UiKind` 加一项 |
+| `engine::ui::UiDriver` | 界面驱动：find / actionable / click / fill / … / screenshot / failure_scene | Web = `engine::web`（CDP，`engine::cdp` 同步客户端 + 浏览器进程）；Android = `engine::android`（adb + uiautomator）；Mac 桌面 = `engine::desktop`（agent-desktop 无障碍树）；远程桌面 = `engine::rkvm`（VNC / RFB，协议客户端是独立 crate `rkvm`：只有屏幕和键鼠，按 OCR 定位，经项目代理规则连接，不调用外部程序）；新平台实现同一 trait，并在 `UiKind` 加一项 |
 | `engine::ocr` / `ocr_match` | 屏幕文字识别：`Engine` trait（macOS = Vision，进程内调用）+ 按画面哈希的识别缓存；匹配（归一化 / 容错 / 区域 / 同一横排）与换算成通用 `Element`（`visual`）。驱动无关，作用在 `UiDriver::screenshot` 上，三端共用 | 新平台实现 `Engine` |
 | `runner::ui` | 界面步骤循环（自动等待、断言、捕获、截图标注、失败现场），各驱动共用；`ocr` 定位在这里分流到 `ocr_match::find` | 新动作 / 新定位 |
 | `script::ScriptHost` | `run_pre / run_post / eval_tests / compile_check` | 替换 JS 引擎；表达式方言 |
@@ -170,5 +170,5 @@ AI 依据报错自修复 → 循环直到通过
 
 ## 10. 支持矩阵
 
-- 协议：http/https、gRPC、WebSocket；界面：Web（Chrome / Edge / Chromium，本机或远程）、Android（adb，本机 / 网络设备 / 远程 adb server）、Mac 桌面应用（agent-desktop，仅 macOS）
+- 协议：http/https、gRPC、WebSocket；界面：Web（Chrome / Edge / Chromium，本机或远程）、Android（adb，本机 / 网络设备 / 远程 adb server）、Mac 桌面应用（agent-desktop，仅 macOS）、远程桌面（任意 VNC 服务端：macOS 屏幕共享 ARD 认证 / VNC 密码 / 无认证）
 - 平台：桌面端 macOS；命令行 macOS（Apple 芯片 / Intel）。发布只提供 macOS 版；代码本身不依赖 macOS 专有 API，其他平台可自行从源码构建

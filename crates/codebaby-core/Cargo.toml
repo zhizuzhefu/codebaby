@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# 远程桌面（VNC / RFB）协议客户端
+rkvm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
@@ -71,3 +73,5 @@ block2 = "0.6"
 
 [dev-dependencies]
 tempfile = "3"
+# 模拟 VNC 服务端：远程桌面驱动 / 用例的端到端测试
+rkvm = { workspace = true, features = ["mock"] }

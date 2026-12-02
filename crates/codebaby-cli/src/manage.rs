@@ -64,6 +64,7 @@ pub(crate) fn cmd_new(what: NewCmd) -> u8 {
         NewCmd::Case(NewCaseArgs { dir, name: Some(name), web: Some(url), .. }) => scaffold::new_web_case(&PathBuf::from(dir), &name, &url),
         NewCmd::Case(NewCaseArgs { dir, name: Some(name), android: Some(app), .. }) => scaffold::new_android_case(&PathBuf::from(dir), &name, &app),
         NewCmd::Case(NewCaseArgs { dir, name: Some(name), desktop: Some(app), .. }) => scaffold::new_desktop_case(&PathBuf::from(dir), &name, &app),
+        NewCmd::Case(NewCaseArgs { dir, name: Some(name), vnc: Some(host), .. }) => scaffold::new_vnc_case(&PathBuf::from(dir), &name, &host),
         NewCmd::Case(NewCaseArgs { dir, name: Some(name), method, url, .. }) => scaffold::new_case(&PathBuf::from(dir), &name, &method, &url),
         NewCmd::Collection(NewCollectionArgs { parent, name }) => scaffold::new_collection(&PathBuf::from(parent), &name),
         NewCmd::Env(NewEnvArgs { name, from }) => match session::project_root(std::path::Path::new(".")) {

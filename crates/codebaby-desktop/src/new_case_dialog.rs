@@ -30,6 +30,8 @@ pub enum NewCaseMode {
     Web,
     Android,
     Desktop,
+    /// 远程桌面（VNC）
+    Vnc,
 }
 
 type OnCreated = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
@@ -48,6 +50,9 @@ pub struct NewCaseForm {
     web_url: Entity<InputState>,
     app: Entity<InputState>,
     mac_app: Entity<InputState>,
+    vnc_host: Entity<InputState>,
+    /// codebaby.json 里已配置的远端名字（提示用）
+    vnc_hosts: Vec<String>,
     curl: Entity<EditorState>,
     /// 剪贴板里有 curl 命令：HTTP 模式下提示一键使用
     clipboard_curl: Option<String>,
@@ -93,6 +98,15 @@ impl NewCaseForm {
         let web_url = cx.new(|cx| InputState::new(window, cx).placeholder("{{webBase}}/login").default_value("{{webBase}}/"));
         let app = cx.new(|cx| InputState::new(window, cx).placeholder("com.example.shop"));
         let mac_app = cx.new(|cx| InputState::new(window, cx).placeholder("TextEdit 或 com.apple.TextEdit"));
+        // 远端：只配了一台时直接填上它的名字
+        let vnc_hosts: Vec<String> = codebaby_core::runner::discover::find_project_root(&dir)
+            .and_then(|r| codebaby_core::runner::discover::project_file(&r))
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str::<codebaby_core::config::Project>(&t).ok())
+            .map(|p| p.vnc.hosts.keys().cloned().collect())
+            .unwrap_or_default();
+        let only = if vnc_hosts.len() == 1 { vnc_hosts[0].clone() } else { String::new() };
+        let vnc_host = cx.new(|cx| InputState::new(window, cx).placeholder("mini（codebaby.json vnc.hosts 里的名字）或 主机:端口").default_value(only));
         let curl = cx.new(|cx| {
             EditorState::new(window, cx)
                 .soft_wrap(true)
@@ -105,7 +119,7 @@ impl NewCaseForm {
         }
         // 单行输入回车即创建；名称变化时刷新底部的文件预览
         let mut subs = vec![];
-        for input in [&name, &url, &grpc_target, &ws_url, &web_url, &app, &mac_app] {
+        for input in [&name, &url, &grpc_target, &ws_url, &web_url, &app, &mac_app, &vnc_host] {
             subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
                 InputEvent::Change => {
@@ -128,6 +142,8 @@ impl NewCaseForm {
             web_url,
             app,
             mac_app,
+            vnc_host,
+            vnc_hosts,
             curl,
             clipboard_curl,
             error: None,
@@ -196,6 +212,7 @@ impl NewCaseForm {
             NewCaseMode::Web => scaffold::new_web_case(dir, &name, &Self::value(&self.web_url, cx)),
             NewCaseMode::Android => scaffold::new_android_case(dir, &name, &Self::value(&self.app, cx)),
             NewCaseMode::Desktop => scaffold::new_desktop_case(dir, &name, &Self::value(&self.mac_app, cx)),
+            NewCaseMode::Vnc => scaffold::new_vnc_case(dir, &name, &Self::value(&self.vnc_host, cx)),
         };
         match created {
             Ok(path) => {
@@ -232,6 +249,7 @@ impl NewCaseForm {
             NewCaseMode::Web => 3,
             NewCaseMode::Android => 4,
             NewCaseMode::Desktop => 5,
+            NewCaseMode::Vnc => 6,
         };
         ButtonGroup::new("new-case-protocol")
             .outline()
@@ -241,6 +259,7 @@ impl NewCaseForm {
             .child(Button::new("nc-web").label("Web").selected(current == 3))
             .child(Button::new("nc-android").label("Android").selected(current == 4))
             .child(Button::new("nc-desktop").label("Mac 桌面").selected(current == 5))
+            .child(Button::new("nc-vnc").label("远程桌面").selected(current == 6))
             .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
                 let mode = match clicks.first() {
                     Some(1) => NewCaseMode::Grpc,
@@ -248,6 +267,7 @@ impl NewCaseForm {
                     Some(3) => NewCaseMode::Web,
                     Some(4) => NewCaseMode::Android,
                     Some(5) => NewCaseMode::Desktop,
+                    Some(6) => NewCaseMode::Vnc,
                     _ if this.mode == NewCaseMode::Curl => NewCaseMode::Curl,
                     _ => NewCaseMode::Http,
                 };
@@ -321,6 +341,16 @@ impl NewCaseForm {
                 div().into_any_element(),
                 Input::new(&self.mac_app),
                 Some("通过 agent-desktop 操作 Mac 应用（需先 npm install -g agent-desktop，并给运行 codebaby 的程序开启辅助功能权限）。创建后在「步骤」里添加 点击 / 填写 / 断言，每一步自动截图留证".into()),
+                cx,
+            ),
+            NewCaseMode::Vnc => field_with_action(
+                "远端",
+                div().into_any_element(),
+                Input::new(&self.vnc_host),
+                Some(format!(
+                    "经 VNC 连上远端屏幕（macOS 屏幕共享 / x11vnc / TightVNC…），按屏幕上看到的文字定位、用键鼠操作，每一步自动截图留证。{}账号密码只写环境变量名，codebaby 不保存（codebaby guide vnc）",
+                    if self.vnc_hosts.is_empty() { "先在 codebaby.json 的 vnc.hosts 里配置远端；".to_string() } else { format!("已配置：{}。", self.vnc_hosts.join(" / ")) }
+                )),
                 cx,
             ),
         }

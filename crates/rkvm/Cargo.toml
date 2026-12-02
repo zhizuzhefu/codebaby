@@ -1,0 +1,21 @@
+[package]
+name = "rkvm"
+description = "极简 RFB（VNC）客户端：RFB 3.3 / 3.7 / 3.8（含 macOS 的 3.889）握手，None / VNC / ARD 认证，Raw / CopyRect 编码，键鼠与剪贴板；同步 API，不依赖异步运行时"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# ARD 认证：Diffie-Hellman（大数模幂）+ MD5 派生密钥 + AES-128-ECB 加密账号密码
+num-bigint = "0.4"
+md-5 = "0.10"
+aes = "0.8"
+# VNC 密码认证：DES-ECB 加密挑战
+des = "0.8"
+getrandom = "0.2"
+
+[features]
+# 测试用的模拟 VNC 服务端（rkvm::mock），给上层做端到端测试
+mock = []

@@ -330,3 +330,149 @@ pub fn desktop_snapshot(root: Option<&Path>, app: &str, window: Option<&str>, oc
     let shot = snapshot_shot(root, &project, &mut a, ocr, &mut elements)?;
     Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
 }
+
+// ---------------------------------------------------------------------------------------------
+// 远程桌面（VNC）：探测 / 快照 / 单步操作（CLI `vnc probe|snapshot|click|type|press|scroll` 共用）
+// ---------------------------------------------------------------------------------------------
+
+/// 解析远端：codebaby.json `vnc.hosts` 里的名字或 `主机[:端口]`；账号密码里的变量按项目 + 环境替换
+pub fn vnc_target(root: Option<&Path>, env: &str, host: &str) -> Result<crate::engine::rkvm::Target> {
+    let project = root.map(project).unwrap_or_default();
+    let plain = crate::vars::Vars::new();
+    let r = |s: &str| match root {
+        Some(r) => render(r, env, s).unwrap_or_else(|_| plain.render(s)),
+        None => plain.render(s),
+    };
+    let t = crate::engine::rkvm::Target::resolve(&r(host), &project.vnc.hosts, &r)?;
+    if let Some(lo) = crate::runner::scan_leftover_placeholders(&t.address).into_iter().next() {
+        anyhow::bail!("远程桌面 {host} 的地址里变量 {lo} 没有值");
+    }
+    Ok(t)
+}
+
+/// 项目的代理规则（不在项目里时跟随系统），VNC 与 HTTP / 浏览器 / adb 走同一条
+fn vnc_proxy(root: Option<&Path>, env: &str) -> Result<crate::engine::proxy::ProxyPolicy> {
+    match root {
+        Some(r) => proxy(r, env),
+        None => default_proxy(None),
+    }
+}
+
+/// 连上并报告服务端信息，截一张整屏图存到临时目录
+pub fn vnc_probe(root: Option<&Path>, env: &str, host: &str) -> Result<(crate::engine::rkvm::Target, crate::engine::rkvm::Probe, std::path::PathBuf)> {
+    let t = vnc_target(root, env, host)?;
+    let p = crate::engine::rkvm::probe(&t, &vnc_proxy(root, env)?, std::time::Duration::from_secs(15))?;
+    let dir = snapshot_dir(root);
+    let _ = std::fs::create_dir_all(&dir);
+    let f = dir.join(format!("vnc-{}.png", crate::history::now_ms()));
+    crate::fsx::write(&f, &p.png)?;
+    Ok((t, p, f))
+}
+
+/// 远端屏幕快照：整屏截图 + （ocr 时）识别到的文字与可直接粘贴的 `ocr` 定位
+pub fn vnc_snapshot(root: Option<&Path>, env: &str, host: &str, ocr: bool) -> Result<UiSnapshot> {
+    use crate::engine::ui::UiDriver;
+    let project = root.map(project).unwrap_or_default();
+    let t = vnc_target(root, env, host)?;
+    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15)).with_proxy(vnc_proxy(root, env)?);
+    r.attach()?;
+    r.settle(std::time::Duration::from_secs(3));
+    let info = r.page()?;
+    let mut elements = vec![];
+    let shot = snapshot_shot(root, &project, &mut r, ocr, &mut elements)?;
+    Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
+}
+
+/// 单步操作远端（软件 KVM）：点击屏幕文字或坐标、输入、按键、滚动
+#[derive(Debug, Clone)]
+pub enum VncAct {
+    /// 点击：屏幕文字（OCR，可加 nth）或坐标（帧缓冲像素）；button 1 左 / 3 右，count 2 = 双击
+    Click { text: Option<String>, nth: Option<usize>, at: Option<(u16, u16)>, button: u8, count: u32 },
+    /// 移动鼠标（悬停）
+    Move { text: Option<String>, nth: Option<usize>, at: Option<(u16, u16)> },
+    Type(String),
+    Press(String),
+    /// 滚动：手指方向 up / down / left / right，格数（None = 按远端键盘类型的缺省值）
+    Scroll { direction: String, notches: Option<u32>, at: Option<(u16, u16)> },
+    /// 从 from 拖到 to（帧缓冲像素）
+    Drag { from: (u16, u16), to: (u16, u16) },
+}
+
+/// 执行一步，等画面稳定后截图；返回 (说明, 截图路径)
+pub fn vnc_act(root: Option<&Path>, env: &str, host: &str, act: VncAct) -> Result<(String, std::path::PathBuf)> {
+    use crate::engine::ui::UiDriver;
+    let project = root.map(project).unwrap_or_default();
+    crate::engine::ocr::set_languages(project.ocr.languages.clone());
+    let t = vnc_target(root, env, host)?;
+    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15)).with_proxy(vnc_proxy(root, env)?);
+    r.attach()?;
+    // 按文字找：截图识别，取第 nth 个
+    let locate = |r: &mut crate::engine::rkvm::Remote, text: &str, nth: Option<usize>| -> Result<(u16, u16, String)> {
+        let loc = crate::config::Locator { ocr: Some(text.to_string()), ..Default::default() };
+        let found = crate::engine::ocr_match::find(r, &loc)?;
+        let note = crate::engine::ocr_match::take_note().unwrap_or_default();
+        let visible: Vec<_> = found.into_iter().filter(|e| e.visible).collect();
+        let el = match (visible.len(), nth) {
+            (0, _) => anyhow::bail!("屏幕上没找到「{text}」：{note}"),
+            (_, Some(i)) => visible.get(i).cloned().ok_or_else(|| anyhow::anyhow!("「{text}」只找到 {} 处，没有第 {i} 个（从 0 开始）", visible.len()))?,
+            (1, None) => visible[0].clone(),
+            (n, None) => anyhow::bail!("「{text}」找到 {n} 处：加 --nth 指定第几个（从 0 开始，按阅读顺序）"),
+        };
+        let (x, y) = el.rect.center();
+        Ok((x.round() as u16, y.round() as u16, el.tag))
+    };
+    let target_of = |r: &mut crate::engine::rkvm::Remote, text: &Option<String>, nth: Option<usize>, at: Option<(u16, u16)>| -> Result<(u16, u16, String)> {
+        match (text, at) {
+            (Some(t), _) => locate(r, t, nth),
+            (None, Some((x, y))) => Ok((x, y, format!("({x}, {y})"))),
+            (None, None) => anyhow::bail!("写要操作的屏幕文字（--text）或坐标（--at x,y）"),
+        }
+    };
+    let what = match act {
+        VncAct::Click { text, nth, at, button, count } => {
+            let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
+            let btn = if button == 3 { rkvm::button::RIGHT } else if button == 2 { rkvm::button::MIDDLE } else { rkvm::button::LEFT };
+            r.connect()?.click(x, y, btn, count)?;
+            format!("{}{} {tag} @ ({x}, {y})", if button == 3 { "右键" } else { "" }, if count >= 2 { "双击" } else { "点击" })
+        }
+        VncAct::Move { text, nth, at } => {
+            let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
+            r.connect()?.pointer(x, y, 0)?;
+            format!("移动到 {tag} @ ({x}, {y})")
+        }
+        VncAct::Type(text) => {
+            r.type_text(&text)?;
+            format!("输入 {} 个字符", text.chars().count())
+        }
+        VncAct::Press(key) => {
+            r.press(&key)?;
+            format!("按键 {key}")
+        }
+        VncAct::Scroll { direction, notches, at } => {
+            let btn = match direction.as_str() {
+                "up" => rkvm::button::WHEEL_DOWN,
+                "down" => rkvm::button::WHEEL_UP,
+                "left" => rkvm::button::WHEEL_RIGHT,
+                "right" => rkvm::button::WHEEL_LEFT,
+                other => anyhow::bail!("滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"),
+            };
+            let n = notches.unwrap_or_else(|| crate::engine::rkvm::default_notches(r.keyboard())).max(1);
+            let c = r.connect()?;
+            let (w, h) = c.size();
+            let (x, y) = at.unwrap_or((w / 2, h / 2));
+            c.scroll(x, y, btn, n)?;
+            format!("在 ({x}, {y}) 向{}滚动 {n} 格", match direction.as_str() { "up" => "上", "down" => "下", "left" => "左", _ => "右" })
+        }
+        VncAct::Drag { from, to } => {
+            r.connect()?.drag(from, to, rkvm::button::LEFT, 12)?;
+            format!("从 ({}, {}) 拖到 ({}, {})", from.0, from.1, to.0, to.1)
+        }
+    };
+    r.settle(std::time::Duration::from_secs(3));
+    let png = r.png()?;
+    let dir = snapshot_dir(root);
+    let _ = std::fs::create_dir_all(&dir);
+    let f = dir.join(format!("vnc-{}.png", crate::history::now_ms()));
+    crate::fsx::write(&f, &png)?;
+    Ok((what, f))
+}

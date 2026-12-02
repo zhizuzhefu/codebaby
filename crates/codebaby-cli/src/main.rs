@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         Cmd::Web { action } => cmd_web(action),
         Cmd::Android { action } => cmd_android(action),
         Cmd::Desktop { action } => cmd_desktop(action),
+        Cmd::Vnc { action } => cmd_vnc(action),
         Cmd::Proxy { action } => cmd_proxy(action),
         Cmd::About => {
             println!("{}", codebaby_core::about::text());
@@ -399,6 +400,7 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
             Protocol::Web => ("页面响应头", "结束时的页面"),
             Protocol::Android => ("", "结束时的界面"),
             Protocol::Desktop => ("", "结束时的窗口"),
+            Protocol::Vnc => ("", "结束时的远端"),
         };
         // 界面用例：步骤时间线（每一步的截图）+ 运行环境 + 失败现场
         if let Some(ev) = &resp.evidence {

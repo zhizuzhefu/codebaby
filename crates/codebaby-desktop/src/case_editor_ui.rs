@@ -203,6 +203,8 @@ impl CaseEditor {
                 UiKind::Android => codebaby_core::protocols::android_snapshot(root.as_deref(), ocr),
                 UiKind::Desktop => codebaby_core::protocols::desktop_snapshot(root.as_deref(), url.trim(), Some(window_title.as_str()).filter(|w| !w.is_empty()), ocr),
                 UiKind::Web => codebaby_core::protocols::web_snapshot(root.as_deref(), &env, &url, false, ocr),
+                // 远程桌面没有界面结构：只能识别屏幕文字
+                UiKind::Vnc => codebaby_core::protocols::vnc_snapshot(root.as_deref(), &env, url.trim(), true),
             };
             snap.map(|s| s.elements).map_err(|e| format!("{e:#}"))
         });
@@ -233,6 +235,7 @@ impl CaseEditor {
             UiKind::Android => "读取设备当前界面的元素与推荐定位，步骤里点「元素」即可选用（等价命令：codebaby android snapshot）",
             UiKind::Desktop => "读取这个应用（需已在运行）窗口里的元素与推荐定位，步骤里点「元素」即可选用（等价命令：codebaby desktop snapshot <应用>）",
             UiKind::Web => "打开这个页面，读取按钮 / 链接 / 输入框与推荐定位，步骤里点「元素」即可选用（等价命令：codebaby web snapshot <地址>）",
+            UiKind::Vnc => "连上远端，截整屏并识别屏幕上的文字，给每一行一个 ocr 定位，步骤里点「元素」即可选用（等价命令：codebaby vnc snapshot <远端>）",
         };
         Button::new("ui-snapshot")
             .small()
@@ -251,6 +254,7 @@ impl CaseEditor {
             UiKind::Android => "codebaby android snapshot --ocr",
             UiKind::Desktop => "codebaby desktop snapshot <应用> --ocr",
             UiKind::Web => "codebaby web snapshot <地址> --ocr",
+            UiKind::Vnc => "codebaby vnc snapshot <远端>",
         };
         Button::new("ui-snapshot-ocr")
             .small()
@@ -443,6 +447,7 @@ impl CaseEditor {
             UiKind::Android => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Swipe, UiAction::Back, UiAction::Press, UiAction::Screenshot],
             UiKind::Desktop => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Select, UiAction::Type, UiAction::Press, UiAction::Screenshot],
             UiKind::Web => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Select, UiAction::Press, UiAction::Goto, UiAction::Screenshot],
+            UiKind::Vnc => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Type, UiAction::Press, UiAction::Swipe, UiAction::Screenshot],
         };
         v_flex()
             .gap_2()
@@ -454,6 +459,7 @@ impl CaseEditor {
                         UiKind::Android => "启动应用后按顺序执行；每一步自动等待目标出现、自动截图留证；任一步失败即停止并保存现场",
                         UiKind::Desktop => "启动（或接管）应用后按顺序执行；每一步自动等待目标出现、可操作，自动截图留证；任一步失败即停止并保存现场",
                         UiKind::Web => "打开页面后按顺序执行；每一步自动等待目标出现、可点击，自动截图留证；任一步失败即停止并保存现场",
+                        UiKind::Vnc => "连上远端后按顺序执行；按屏幕上看到的文字（ocr）定位，键鼠操作，每一步自动截图留证；任一步失败即停止并保存现场",
                     })),
             )
             .child(if self.ui_steps.is_empty() {
@@ -470,6 +476,7 @@ impl CaseEditor {
                     .text_color(muted)
                     .child(match kind {
                         UiKind::Web => "没有步骤：只验证页面能打开（留下打开后的截图）",
+                        UiKind::Vnc => "没有步骤：只验证能连上远端（留下整屏截图）",
                         _ => "没有步骤：只验证应用能启动（留下启动后的截图）",
                     })
                     .into_any_element()
