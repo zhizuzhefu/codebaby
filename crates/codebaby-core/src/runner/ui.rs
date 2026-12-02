@@ -472,7 +472,10 @@ fn check_once(
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("http") {
+                // 不是 http(s)、或多个 iframe：不会自己变好。还没找到 iframe 则继续等
+                let not_http = msg.contains("不是 http");
+                let bad_iframe = msg.contains("iframe") && !msg.contains("没有找到 iframe");
+                if not_http || bad_iframe {
                     return Err(anyhow::anyhow!(msg));
                 }
                 problems.push(msg);
@@ -2616,7 +2619,16 @@ mod tests {
         d.clip = Err("当前页面不是 http(s)，不能读剪贴板".into());
         let err = check_once(&mut d, &same).unwrap_err();
         assert!(format!("{err:#}").contains("http"), "{err:#}");
+        d.clip = Err("找到 2 个 iframe 符合「pay」：把 frame 写得更具体".into());
+        let err = check_once(&mut d, &same).unwrap_err();
+        assert!(format!("{err:#}").contains("iframe"), "{err:#}");
+        d.clip = Err("没有找到 iframe「pay」".into());
+        let (ok, why, _) = check_once(&mut d, &same).unwrap();
+        assert!(!ok && why.contains("没有找到 iframe"), "{why}");
         d.clip = Err("读不到剪贴板：denied".into());
+        let (ok, why, _) = check_once(&mut d, &same).unwrap();
+        assert!(!ok && why.contains("读不到剪贴板"), "{why}");
+        d.clip = Err("读不到剪贴板：NotAllowedError at https://teacher.example".into());
         let (ok, why, _) = check_once(&mut d, &same).unwrap();
         assert!(!ok && why.contains("读不到剪贴板"), "{why}");
     }

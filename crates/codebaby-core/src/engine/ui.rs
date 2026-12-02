@@ -518,8 +518,12 @@ pub fn clipboard_origin(url: &str) -> Option<String> {
     } else {
         return None;
     };
-    let rest = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
-    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // 先切出 authority，再去掉 userinfo。查询 / 片段里的 @ 不是账号
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
     if hostport.is_empty() || hostport.starts_with(':') {
         return None;
     }
@@ -644,6 +648,10 @@ mod tests {
         assert_eq!(super::clipboard_origin("about:blank"), None);
         assert_eq!(super::clipboard_origin("file://"), None);
         assert_eq!(super::clipboard_origin("file:///tmp/a.html"), None);
+        assert_eq!(
+            super::clipboard_origin("https://teacher.example/path?email=a@b.com").as_deref(),
+            Some("https://teacher.example")
+        );
     }
 
     fn row_nodes() -> Vec<WithinNode> {
