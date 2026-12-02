@@ -505,11 +505,14 @@ impl<'b> WebPage<'b> {
         Ok(objs)
     }
 
-    /// text / placeholder / testId / css：在 within 选中的容器元素上查找
+    /// text / placeholder / testId / css：在 within 选中的容器元素上查找。
+    /// 目标是整页 `FIND_JS` 的命中，不是无障碍角色。
     fn find_dom_within(&mut self, loc: &Locator) -> Result<Option<String>> {
         let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let Some(backend) = ax_scope_backend(&nodes, loc).map_err(anyhow::Error::msg)? else {
+        let hits = self.find_js_hit_backends(loc)?;
+        let Some(backend) = ax_scope_backend(&nodes, loc, &hits).map_err(anyhow::Error::msg)?
+        else {
             return Ok(None);
         };
         let resolved = self.call(
@@ -522,20 +525,64 @@ impl<'b> WebPage<'b> {
                 loc.within.as_deref().unwrap_or_default()
             );
         };
-        let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
         let decl = format!("function(a){{ return ({FIND_JS})(a, this); }}");
         let r = self.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": oid,
                 "functionDeclaration": decl,
-                "arguments": [{"value": a}],
+                "arguments": [{"value": find_js_arg(loc)}],
                 "objectGroup": GROUP,
                 "returnByValue": false
             }),
         )?;
+        self.find_js_array(&r, loc)
+    }
+
+    /// 整页 FIND_JS 命中元素的 backendDOMNodeId（用来判断容器子树里有没有真目标）
+    fn find_js_hit_backends(&mut self, loc: &Locator) -> Result<Vec<i64>> {
+        let expr = find_js_expr(&find_js_arg(loc).to_string(), "document");
+        let r = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "objectGroup": GROUP, "returnByValue": false }),
+        )?;
+        let Some(arr) = self.find_js_array(&r, loc)? else {
+            return Ok(vec![]);
+        };
+        let props = self.call(
+            "Runtime.getProperties",
+            json!({ "objectId": arr, "ownProperties": true }),
+        )?;
+        let mut ids = vec![];
+        for p in props["result"].as_array().into_iter().flatten() {
+            if p["name"].as_str().unwrap_or("").parse::<usize>().is_err() {
+                continue;
+            }
+            let Some(oid) = p["value"]["objectId"].as_str() else {
+                continue;
+            };
+            if ids.len() >= 200 {
+                break;
+            }
+            let d = self.call("DOM.describeNode", json!({ "objectId": oid }))?;
+            if let Some(b) = d["node"]["backendNodeId"].as_i64() {
+                if !ids.contains(&b) {
+                    ids.push(b);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn find_js_array(&self, r: &Value, loc: &Locator) -> Result<Option<String>> {
         if let Some(e) = r.get("exceptionDetails") {
             let text = exception_text(e);
+            if text.contains("对不上页面元素") {
+                bail!(
+                    "包含「{}」的行对不上页面元素",
+                    loc.within.as_deref().unwrap_or_default()
+                );
+            }
             if loc.css.is_some() {
                 bail!(
                     "CSS 选择器 `{}` 写法有误：{text}",
@@ -543,6 +590,12 @@ impl<'b> WebPage<'b> {
                 );
             }
             bail!("查找元素出错：{text}");
+        }
+        if r["result"]["subtype"].as_str() == Some("null") {
+            bail!(
+                "包含「{}」的行对不上页面元素",
+                loc.within.as_deref().unwrap_or_default()
+            );
         }
         Ok(r["result"]["objectId"].as_str().map(String::from))
     }
@@ -702,25 +755,6 @@ fn ax_role_target(n: &FlatAx, loc: &Locator) -> bool {
     !n.ignored && n.backend.is_some() && ax_node_matches(&n.role, &n.name, loc)
 }
 
-fn ax_dom_target(n: &FlatAx, loc: &Locator) -> bool {
-    if n.ignored || n.backend.is_none() {
-        return false;
-    }
-    let exact = loc.exact.unwrap_or(false);
-    if let Some(t) = &loc.text {
-        return super::ui::text_matches(&n.name, t, exact);
-    }
-    if let Some(p) = &loc.placeholder {
-        return super::ui::text_matches(&n.name, p, exact);
-    }
-    // testId / css 在无障碍树上对不上具体属性：文字节点不当目标，避免容器缩成那段文字本身
-    let textish = matches!(
-        n.role.to_ascii_lowercase().as_str(),
-        "statictext" | "inlinetextbox" | "linebreak"
-    );
-    (loc.test_id.is_some() || loc.css.is_some()) && !textish
-}
-
 fn within_nodes(flat: &[FlatAx], target: &[bool]) -> Vec<super::ui::WithinNode> {
     flat.iter()
         .zip(target.iter())
@@ -764,20 +798,39 @@ fn ax_backend_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-/// text / placeholder / testId / css 的容器对应的 backendDOMNodeId。没有容器返回 Ok(None)。
-fn ax_scope_backend(nodes: &[Value], loc: &Locator) -> Result<Option<i64>, String> {
+/// text / placeholder / testId / css 的容器。`hits` 是整页 FIND_JS 命中的 backendDOMNodeId。
+/// 没有真实命中返回 Ok(None)。最小容器都没有 backend 才报「对不上页面元素」；有的先跳过再数个数。
+fn ax_scope_backend(nodes: &[Value], loc: &Locator, hits: &[i64]) -> Result<Option<i64>, String> {
+    use std::collections::HashSet;
     let within = loc.within.as_deref().unwrap_or("");
     let flat = flatten_ax(nodes);
-    let target: Vec<bool> = flat.iter().map(|n| ax_dom_target(n, loc)).collect();
+    let hitset: HashSet<i64> = hits.iter().copied().collect();
+    let target: Vec<bool> = flat
+        .iter()
+        .map(|n| !n.ignored && n.backend.is_some_and(|b| hitset.contains(&b)))
+        .collect();
     let shaped = within_nodes(&flat, &target);
-    let containers = super::ui::minimal_containers(&shaped, within, loc.within_nth)?;
-    let Some(&c) = containers.first() else {
-        return Ok(None);
-    };
-    match flat[c].backend {
-        Some(id) => Ok(Some(id)),
-        None => Err(format!("包含「{within}」的行对不上页面元素")),
+    let all = super::ui::minimal_container_indexes(&shaped, within);
+    let kept: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| flat[i].backend.is_some())
+        .collect();
+    if !all.is_empty() && kept.is_empty() {
+        return Err(format!("包含「{within}」的行对不上页面元素"));
     }
+    let picked = super::ui::select_within_containers(&shaped, &kept, within, loc.within_nth)?;
+    Ok(picked.first().and_then(|&i| flat[i].backend))
+}
+
+fn find_js_arg(loc: &Locator) -> Value {
+    json!({
+        "text": loc.text,
+        "placeholder": loc.placeholder,
+        "testId": loc.test_id,
+        "css": loc.css,
+        "exact": loc.exact.unwrap_or(false)
+    })
 }
 
 fn legacy_ax_ids(nodes: &[Value], loc: &Locator) -> Vec<i64> {
@@ -827,7 +880,9 @@ fn exception_text(e: &Value) -> String {
 /// 页面内的查找：文字 / 占位文字 / testId / CSS（含 Shadow DOM）。
 /// 第二个参数是查找根：不写 within 时传 document，写了则传容器元素。
 const FIND_JS: &str = r#"function(a, root){
-  const scope = root || document;
+  let scope = root || document;
+  if (scope.nodeType !== 1 && scope.nodeType !== 9) scope = scope.parentElement || null;
+  if (!scope) return null;
   const norm = s => (s == null ? '' : String(s)).replace(/\s+/g, ' ').trim();
   const has = (s, w) => norm(s).toLowerCase().includes(norm(w).toLowerCase());
   const m = (s, w) => a.exact ? norm(s) === norm(w) : has(s, w);
@@ -836,10 +891,19 @@ const FIND_JS: &str = r#"function(a, root){
     for (const el of base.querySelectorAll('*')) if (el.shadowRoot) out.push(...all(el.shadowRoot, sel));
     return out;
   };
-  if (a.css) return all(scope, a.css);
-  if (a.testId) return all(scope, '[data-testid],[data-test-id],[data-test]').filter(e =>
-    e.getAttribute('data-testid') === a.testId || e.getAttribute('data-test-id') === a.testId || e.getAttribute('data-test') === a.testId);
-  if (a.placeholder) return all(scope, '[placeholder]').filter(e => m(e.getAttribute('placeholder'), a.placeholder));
+  const withSelf = (out, ok) => {
+    if (scope.nodeType === 1 && ok(scope) && !out.includes(scope)) out.unshift(scope);
+    return out;
+  };
+  if (a.css) return withSelf(all(scope, a.css), e => e.matches(a.css));
+  if (a.testId) {
+    const hit = e => e.getAttribute('data-testid') === a.testId || e.getAttribute('data-test-id') === a.testId || e.getAttribute('data-test') === a.testId;
+    return withSelf(all(scope, '[data-testid],[data-test-id],[data-test]').filter(hit), hit);
+  }
+  if (a.placeholder) {
+    const hit = e => e.hasAttribute('placeholder') && m(e.getAttribute('placeholder'), a.placeholder);
+    return withSelf(all(scope, '[placeholder]').filter(hit), hit);
+  }
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'svg']);
   const own = el => (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) ? el.value : el.textContent;
   const out = [];
@@ -1604,13 +1668,22 @@ mod tests {
             "{err}"
         );
         assert_eq!(
-            ax_scope_backend(&nodes, &loc(r#"{"text":"催收","within":"数学周练"}"#)).unwrap(),
+            ax_scope_backend(
+                &nodes,
+                &loc(r#"{"text":"催收","within":"数学周练"}"#),
+                &[5, 6]
+            )
+            .unwrap(),
             Some(3)
         );
         let mut bare = nodes.clone();
         bare[2].as_object_mut().unwrap().remove("backendDOMNodeId");
-        let err =
-            ax_scope_backend(&bare, &loc(r#"{"text":"催收","within":"数学周练"}"#)).unwrap_err();
+        let err = ax_scope_backend(
+            &bare,
+            &loc(r#"{"text":"催收","within":"数学周练"}"#),
+            &[5, 6],
+        )
+        .unwrap_err();
         assert!(err.contains("对不上页面元素"), "{err}");
     }
 
@@ -1626,6 +1699,96 @@ mod tests {
         assert!(
             expr.contains("function(a, root)") && expr.contains("rootNode"),
             "{expr}"
+        );
+    }
+
+    fn ax_generic_row() -> Vec<Value> {
+        json!({ "nodes": [
+            { "nodeId": "row", "role": { "value": "row" }, "name": { "value": "" }, "childIds": ["wrap", "btn"], "backendDOMNodeId": 10 },
+            { "nodeId": "wrap", "role": { "value": "generic" }, "name": { "value": "" }, "childIds": ["t"], "backendDOMNodeId": 11 },
+            { "nodeId": "t", "role": { "value": "StaticText" }, "name": { "value": "数学周练" }, "childIds": [], "backendDOMNodeId": 12 },
+            { "nodeId": "btn", "role": { "value": "button" }, "name": { "value": "" }, "childIds": [], "backendDOMNodeId": 13 }
+        ]})["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn within_dom_scope_is_row_not_generic_around_text() {
+        let nodes = ax_generic_row();
+        let loc =
+            serde_json::from_str::<Locator>(r#"{"testId":"collect","within":"数学周练"}"#).unwrap();
+        // 13 是 FIND_JS 命中的按钮；11 只是包住文字的 generic，不能当目标
+        assert_eq!(ax_scope_backend(&nodes, &loc, &[13]).unwrap(), Some(10));
+    }
+
+    fn ax_two_rows_partial_backend() -> Vec<Value> {
+        json!({ "nodes": [
+            { "nodeId": "list", "role": { "value": "list" }, "name": { "value": "" }, "childIds": ["r1", "r2"], "backendDOMNodeId": 1 },
+            { "nodeId": "r1", "role": { "value": "row" }, "name": { "value": "" }, "childIds": ["t1", "b1"] },
+            { "nodeId": "t1", "role": { "value": "StaticText" }, "name": { "value": "数学周练" }, "childIds": [], "backendDOMNodeId": 21 },
+            { "nodeId": "b1", "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 22 },
+            { "nodeId": "r2", "role": { "value": "row" }, "name": { "value": "" }, "childIds": ["t2", "b2"], "backendDOMNodeId": 30 },
+            { "nodeId": "t2", "role": { "value": "StaticText" }, "name": { "value": "数学周练" }, "childIds": [], "backendDOMNodeId": 31 },
+            { "nodeId": "b2", "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 32 }
+        ]})["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn within_dom_skips_container_without_backend_before_counting() {
+        let nodes = ax_two_rows_partial_backend();
+        let loc =
+            serde_json::from_str::<Locator>(r#"{"testId":"collect","within":"数学周练"}"#).unwrap();
+        assert_eq!(
+            ax_scope_backend(&nodes, &loc, &[22, 32]).unwrap(),
+            Some(30),
+            "没有 backend 的行先跳过，剩下一个就不用 withinNth"
+        );
+        let mut both_missing = nodes.clone();
+        both_missing[4]
+            .as_object_mut()
+            .unwrap()
+            .remove("backendDOMNodeId");
+        let err = ax_scope_backend(&both_missing, &loc, &[22, 32]).unwrap_err();
+        assert!(err.contains("对不上页面元素"), "{err}");
+        assert!(
+            ax_scope_backend(&nodes, &loc, &[]).unwrap().is_none(),
+            "FIND_JS 没有命中时返回空，不报对不上"
+        );
+    }
+
+    /// 与 FIND_JS 同一条规则：元素用自己，文字节点用父元素。
+    fn promote_dom_root(
+        node_type: i64,
+        backend: i64,
+        parent_backend: Option<i64>,
+    ) -> Result<i64, String> {
+        if node_type == 1 || node_type == 9 {
+            Ok(backend)
+        } else if let Some(parent) = parent_backend {
+            Ok(parent)
+        } else {
+            Err("对不上页面元素".into())
+        }
+    }
+
+    #[test]
+    fn within_text_node_promotes_to_parent_and_root_matches_itself() {
+        assert_eq!(promote_dom_root(3, 12, Some(11)).unwrap(), 11);
+        assert_eq!(promote_dom_root(1, 13, None).unwrap(), 13);
+        let err = promote_dom_root(3, 12, None).unwrap_err();
+        assert!(err.contains("对不上页面元素"), "{err}");
+        assert!(
+            FIND_JS.contains("parentElement") && FIND_JS.contains("nodeType"),
+            "文字节点要先抬到父元素"
+        );
+        assert!(
+            FIND_JS.contains(".matches("),
+            "querySelectorAll 不含根自己，css / testId / placeholder 要把根算进去"
         );
     }
 }

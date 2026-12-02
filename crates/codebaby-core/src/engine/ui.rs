@@ -387,13 +387,9 @@ fn within_excerpt(blob: &str) -> String {
     format!("「{t}」")
 }
 
-/// 包含 `within` 且子树里有目标的最小容器。0 个返回空，不报错。
+/// 包含 `within` 且子树里有目标的最小容器，按下标升序，尚未套 `withinNth`。
 /// 匹配固定为包含（折叠空白、忽略大小写），不读取 exact。
-pub fn minimal_containers(
-    nodes: &[WithinNode],
-    within: &str,
-    within_nth: Option<usize>,
-) -> Result<Vec<usize>, String> {
+pub fn minimal_container_indexes(nodes: &[WithinNode], within: &str) -> Vec<usize> {
     let n = nodes.len();
     let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent).collect();
     let depth = depths(&parents);
@@ -417,10 +413,20 @@ pub fn minimal_containers(
             minimal.push(i);
         }
     }
+    minimal
+}
+
+/// 在已经选定的容器上下 `withinNth`。0 个返回空，不报错。
+pub fn select_within_containers(
+    nodes: &[WithinNode],
+    minimal: &[usize],
+    within: &str,
+    within_nth: Option<usize>,
+) -> Result<Vec<usize>, String> {
     let k = minimal.len();
     match within_nth {
         _ if k == 0 => Ok(vec![]),
-        None if k == 1 => Ok(minimal),
+        None if k == 1 => Ok(minimal.to_vec()),
         None => {
             let shown: Vec<String> = minimal
                 .iter()
@@ -439,6 +445,16 @@ pub fn minimal_containers(
         )),
         Some(index) => Ok(vec![minimal[index]]),
     }
+}
+
+/// 包含 `within` 且子树里有目标的最小容器。0 个返回空，不报错。
+pub fn minimal_containers(
+    nodes: &[WithinNode],
+    within: &str,
+    within_nth: Option<usize>,
+) -> Result<Vec<usize>, String> {
+    let minimal = minimal_container_indexes(nodes, within);
+    select_within_containers(nodes, &minimal, within, within_nth)
 }
 
 /// 文字匹配：缺省忽略大小写、合并空白后包含；exact 时完全相等
