@@ -617,7 +617,7 @@ fn guide_mentions_only_real_commands() {
     // 命令组的子命令清单（取自 --help 的 Commands 段）
     let subcommands = |group: &str| -> Vec<String> {
         let o = run_cli(&[group, "--help"], dir.path());
-        let help = String::from_utf8_lossy(&o.stdout).to_string();
+        let help = strip_ansi(&String::from_utf8_lossy(&o.stdout));
         help.split("Commands:")
             .nth(1)
             .map(|c| {
