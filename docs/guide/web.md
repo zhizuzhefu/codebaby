@@ -81,12 +81,14 @@ AI 改完前端，「接口都通过」不等于「用户能用」。Web 用例�
 | `{"role": "dialog"}` | 元素可见（缺省要求） |
 | `{"text": "加载中", "state": "hidden"}` | 状态：visible / hidden / enabled / disabled / checked / unchecked |
 | `{"role": "row", "count": 3}` | 可见的匹配元素恰好 3 个 |
-| `{"label": "昵称", "value": "张三"}` | 输入框的值 |
+| `{"label": "昵称", "value": "张三"}` | 输入框的值（否则元素文字）。缺省包含、忽略大小写；`exact: true` 时整段相等。比较前都折叠空白 |
+| `{"text": "草稿", "value": {"ne": "{{draft}}"}}` | 这段文字和 `{{draft}}` 不相等：折叠空白后整段比较，区分大小写，`exact` 对 `ne` 无效 |
+| `{"clipboard": "A-1"}` | 剪贴板文本（也可以 `{"clipboard": {"ne": "{{old}}"}}`，比较规则同 `value`）。页面不是 http / https 时读不到 |
 | `{"testId": "status", "hasText": "已支付"}` | 元素文字包含 |
 
 ## 捕获
 
-`capture` 写在任意一步上，本步完成后取值：`"url"` / `"title"`，或一个元素定位（缺省取文字，输入框取值；`attr` 取属性，`regex` 截取，有分组取第 1 组）。后面的步骤和用例用 `{{变量}}` 引用。
+`capture` 写在任意一步上，本步完成后取值：`"url"` / `"title"` / `"clipboard"`（页面剪贴板文本），或一个元素定位（缺省取文字，输入框取值；`attr` 取属性，`regex` 截取，有分组取第 1 组）。后面的步骤和用例用 `{{变量}}` 引用。
 
 ```json case
 {

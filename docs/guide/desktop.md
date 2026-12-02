@@ -77,7 +77,7 @@
 
 ## 条件与断言
 
-条件写法同 Web，页面条件换成 `{"title": "设置"}`（窗口标题包含）。`state` / `count` / `value` / `hasText` 同样可用。`expect.body` 是结束时的 `{"app": …, "window": …}`；Mac 桌面没有 HTTP 状态，状态列显示「完成」。`capture` 的内置来源写 `"window"`（窗口标题）/ `"app"`，或一个元素定位。
+条件写法同 Web，页面条件换成 `{"title": "设置"}`（窗口标题包含）。`state` / `count` / `value` / `hasText` 同样可用。`value` 可以写成 `{"ne": "旧文案"}`，表示折叠空白后整段不相等（区分大小写，`exact` 无效）。不能读剪贴板：不要写 `capture` 的 `"clipboard"`，也不要在定位里写 `clipboard`。`expect.body` 是结束时的 `{"app": …, "window": …}`；Mac 桌面没有 HTTP 状态，状态列显示「完成」。`capture` 的内置来源写 `"window"`（窗口标题）/ `"app"`，或一个元素定位。
 
 ## 证据
 

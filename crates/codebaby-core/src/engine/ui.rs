@@ -135,6 +135,10 @@ pub trait UiDriver {
     }
     /// 元素属性（Web：DOM 属性；Android / Mac 桌面：节点属性）
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>>;
+    /// 剪贴板文本。Web 读页面剪贴板；远程桌面的实现不在本次提交
+    fn clipboard(&mut self) -> Result<String> {
+        anyhow::bail!("这类界面不支持读剪贴板")
+    }
     /// 失败现场：页面结构 / 控制台 / 网络 / logcat 等，写进 dir，返回附件清单
     fn failure_scene(&mut self, dir: &Path) -> Vec<Artifact>;
     /// 运行环境：浏览器版本 / 视口 / 设备型号 / 系统版本 / 应用版本…
@@ -493,6 +497,43 @@ pub fn text_matches(actual: &str, want: &str, exact: bool) -> bool {
     }
 }
 
+/// 界面 `value` / `clipboard` 是否满足。`Is` 走 `text_matches`；`Ne` 只比折叠空白后的整段，区分大小写，`exact` 无效
+pub fn text_expect_matches(actual: &str, expect: &crate::config::TextExpect, exact: bool) -> bool {
+    match expect {
+        crate::config::TextExpect::Is(want) => text_matches(actual, want, exact),
+        crate::config::TextExpect::Ne(n) => {
+            let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            norm(actual) != norm(&n.ne)
+        }
+    }
+}
+
+/// 当前文档的 origin。只接受 http / https；`about:blank`、`file://` 等返回 None（读剪贴板前先看这个，不是则不要去读）
+pub fn clipboard_origin(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        ("https", &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        ("http", &url[7..])
+    } else {
+        return None;
+    };
+    let rest = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if hostport.is_empty() || hostport.starts_with(':') {
+        return None;
+    }
+    let hostport = if scheme == "https" {
+        hostport.strip_suffix(":443").unwrap_or(hostport)
+    } else {
+        hostport.strip_suffix(":80").unwrap_or(hostport)
+    };
+    if hostport.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", hostport.to_ascii_lowercase()))
+}
+
 /// 证据目录名：用例文件 + 名称，去掉路径分隔符等不安全字符
 pub fn case_dir_name(rel: &str, name: &str) -> String {
     let stem = rel
@@ -576,6 +617,33 @@ mod tests {
             case_dir_name("collections/web/登录.json", "登录"),
             "web_登录"
         );
+    }
+
+    #[test]
+    fn text_expect_matches_contains_exact_and_ne() {
+        use crate::config::{TextExpect, TextNe};
+        let is = |s: &str| TextExpect::Is(s.into());
+        let ne = |s: &str| TextExpect::Ne(TextNe { ne: s.into() });
+        assert!(text_expect_matches("Ab", &is("a"), false));
+        assert!(!text_expect_matches("Ab", &is("a"), true));
+        assert!(!text_expect_matches("Ab", &ne("Ab"), true));
+        assert!(text_expect_matches("ab", &ne("Ab"), true));
+        assert!(text_expect_matches("ab", &ne("Ab"), false));
+        assert!(!text_expect_matches("a  b", &ne("a b"), false));
+        let l: crate::config::Locator =
+            serde_json::from_str(r#"{"label":"昵称","value":"张三"}"#).unwrap();
+        assert!(matches!(l.value, Some(TextExpect::Is(ref s)) if s == "张三"));
+    }
+
+    #[test]
+    fn clipboard_origin() {
+        assert_eq!(
+            super::clipboard_origin("https://x/y").as_deref(),
+            Some("https://x")
+        );
+        assert_eq!(super::clipboard_origin("about:blank"), None);
+        assert_eq!(super::clipboard_origin("file://"), None);
+        assert_eq!(super::clipboard_origin("file:///tmp/a.html"), None);
     }
 
     fn row_nodes() -> Vec<WithinNode> {

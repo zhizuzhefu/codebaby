@@ -100,7 +100,7 @@
 
 ## 条件与断言
 
-条件写法同 Web，页面条件换成 `{"activity": "MainActivity"}`（当前界面包含）。`expect.body` 是结束时的 `{"package": …, "activity": …}`；Android 没有 HTTP 状态，状态列显示「完成」。
+条件写法同 Web，页面条件换成 `{"activity": "MainActivity"}`（当前界面包含）。`value` 可以写成 `{"ne": "旧文案"}`，表示折叠空白后整段不相等（区分大小写，`exact` 无效）。不能读剪贴板：不要写 `capture` 的 `"clipboard"`，也不要在定位里写 `clipboard`。`expect.body` 是结束时的 `{"package": …, "activity": …}`；Android 没有 HTTP 状态，状态列显示「完成」。
 
 ## 证据
 

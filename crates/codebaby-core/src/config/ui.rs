@@ -181,6 +181,31 @@ impl Default for Viewport {
     }
 }
 
+/// 等待 / 断言里的一段文字：字符串，或 `{ "ne": "…" }`（不等于）
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum TextExpect {
+    Is(String),
+    Ne(TextNe),
+}
+
+/// `{ "ne": "…" }`：折叠空白后整段不相等。旁边不能再写别的键
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextNe {
+    pub ne: String,
+}
+
+impl TextExpect {
+    /// 要比较的那段文字（变量扫描、替换用）
+    pub fn pattern(&self) -> &str {
+        match self {
+            TextExpect::Is(s) => s,
+            TextExpect::Ne(n) => &n.ne,
+        }
+    }
+}
+
 /// 找元素 + （等待 / 断言时）对它或页面的要求 + （捕获时）取哪个值。
 ///
 /// 定位：`role`+`name` / `label` / `text` / `placeholder` / `testId` / `css`（Web）；
@@ -263,9 +288,13 @@ pub struct Locator {
     /// 可见的匹配元素的个数：数字 = 恰好这么多个；也可以写比较 `{"gt": 0}` / `{"gte": 1, "lt": 5}`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<Count>,
-    /// 输入框的值（exact 时完全相等，否则包含）
+    /// 输入框的值，否则元素文字。字符串：折叠空白后包含、忽略大小写（exact 时整段相等）。
+    /// `{"ne":"…"}`：折叠空白后整段不相等，区分大小写，exact 无效
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
+    pub value: Option<TextExpect>,
+    /// 剪贴板文本（Web 的 waitFor / expect；比较规则同 value）。不是元素定位
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<TextExpect>,
     /// 元素的文字包含
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_text: Option<String>,
@@ -870,7 +899,7 @@ pub struct UiStep {
     /// launch 前清除应用数据
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_data: Option<bool>,
-    /// 本步完成后取值存为变量：变量名 → "url" / "title" / "activity" 或元素
+    /// 本步完成后取值存为变量：变量名 → "url" / "title" / "activity" / "window" / "clipboard"（Web 页面剪贴板；远程桌面也可）… 或元素
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capture: BTreeMap<String, CaptureSource>,
     /// 本步等待超时毫秒
@@ -1270,7 +1299,7 @@ pub fn flatten_steps(steps: &[UiStep]) -> Vec<&UiStep> {
 
 impl Locator {
     pub fn texts(&self) -> Vec<String> {
-        [
+        let mut t: Vec<String> = [
             &self.role,
             &self.name,
             &self.label,
@@ -1283,7 +1312,6 @@ impl Locator {
             &self.url,
             &self.title,
             &self.activity,
-            &self.value,
             &self.has_text,
             &self.ocr,
             &self.row,
@@ -1292,7 +1320,14 @@ impl Locator {
         .into_iter()
         .flatten()
         .cloned()
-        .collect()
+        .collect();
+        if let Some(v) = &self.value {
+            t.push(v.pattern().to_string());
+        }
+        if let Some(c) = &self.clipboard {
+            t.push(c.pattern().to_string());
+        }
+        t
     }
 
     /// 写了定位元素的字段（否则是纯页面条件：url / title / activity）
@@ -1395,7 +1430,10 @@ impl Locator {
                 _ => target,
             };
             if let Some(v) = &self.value {
-                what.push_str(&format!("的值为「{v}」"));
+                match v {
+                    TextExpect::Is(s) => what.push_str(&format!("的值为「{s}」")),
+                    TextExpect::Ne(n) => what.push_str(&format!("不等于「{}」", n.ne)),
+                }
             }
             if let Some(t) = &self.has_text {
                 what.push_str(&format!(
@@ -1404,6 +1442,12 @@ impl Locator {
                 ));
             }
             parts.push(what);
+        }
+        if let Some(c) = &self.clipboard {
+            parts.push(match c {
+                TextExpect::Is(s) => format!("剪贴板为「{s}」"),
+                TextExpect::Ne(n) => format!("剪贴板不等于「{}」", n.ne),
+            });
         }
         parts.join("，")
     }

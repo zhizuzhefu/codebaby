@@ -461,6 +461,24 @@
         "insecure": { "type": "boolean", "description": "wss 时跳过证书校验" }
       }
     },
+    "textExpect": {
+      "description": "一段要比较的文字。字符串：折叠空白后包含、忽略大小写（exact 时整段相等）。对象只写 ne：折叠空白后整段不相等，区分大小写，exact 无效",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ne"],
+          "properties": {
+            "ne": {
+              "type": "string",
+              "minLength": 1,
+              "description": "不等于这段文字（折叠空白后整段比较，区分大小写；不能是空串，旁边不能再写别的键）"
+            }
+          }
+        }
+      ]
+    },
     "locator": {
       "type": "object",
       "additionalProperties": false,
@@ -520,7 +538,14 @@
             }
           ]
         },
-        "value": { "type": "string", "description": "等待 / 断言：输入框的值（exact 时完全相等，否则包含）" },
+        "value": {
+          "description": "等待 / 断言：输入框的值，否则元素文字。字符串为包含、忽略大小写（exact 时整段相等）；{\"ne\":\"…\"} 为折叠空白后整段不相等（区分大小写，exact 无效）",
+          "$ref": "#/definitions/textExpect"
+        },
+        "clipboard": {
+          "description": "等待 / 断言：剪贴板文本（Web）。比较规则同 value：字符串为包含，{\"ne\":\"…\"} 为不等于。不是元素定位，可以单独写",
+          "$ref": "#/definitions/textExpect"
+        },
         "hasText": { "type": "string", "description": "元素的文字包含（操作时用来在多个匹配里筛选，断言时是要求）" },
         "attr": { "type": "string", "description": "捕获：取元素的属性（如 href），缺省取文字（输入框取值）" },
         "regex": { "type": "string", "description": "捕获：用正则从取到的文字里截取（有分组取第 1 组）" }
@@ -643,7 +668,7 @@
         },
         "capture": {
           "type": "object",
-          "description": "本步完成后取值存为变量：变量名 → \"url\" / \"title\"（Web）/ \"activity\"（Android）/ \"window\" / \"app\"（Mac 桌面）或元素定位（可加 attr / regex）",
+          "description": "本步完成后取值存为变量：变量名 → \"url\" / \"title\"（Web）/ \"activity\"（Android）/ \"window\" / \"app\"（Mac 桌面）/ \"desktop\" / \"host\" / \"clipboard\"（远程桌面，clipboard = 远端剪贴板文本）或元素定位（可加 attr / regex）。Web 也可以写 \"clipboard\"（页面剪贴板文本）",
           "additionalProperties": {
             "oneOf": [{ "type": "string" }, { "$ref": "#/definitions/locator" }]
           }

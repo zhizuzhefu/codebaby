@@ -681,6 +681,22 @@ impl<'b> WebPage<'b> {
         }
     }
 
+    /// 在当前 frame 的执行上下文里取值（主文档不传 executionContextId）
+    fn eval_in_frame(&mut self, expr: &str) -> Result<Value> {
+        let r = self.call(
+            "Runtime.evaluate",
+            self.eval_params(json!({
+                "expression": expr,
+                "returnByValue": true,
+                "awaitPromise": true,
+            })),
+        )?;
+        if let Some(e) = r.get("exceptionDetails") {
+            bail!("{}", exception_text(e));
+        }
+        Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
+    }
+
     /// 页面里执行表达式，返回值（JSON）
     fn eval(&mut self, expr: &str) -> Result<Value> {
         let r = self.call(
@@ -1767,6 +1783,51 @@ impl UiDriver for WebPage<'_> {
             location: v["url"].as_str().unwrap_or_default().into(),
             title: v["title"].as_str().unwrap_or_default().into(),
         })
+    }
+
+    fn clipboard(&mut self) -> Result<String> {
+        self.resolve_step_frame()?;
+        if let Some(why) = self.frame_wait.clone() {
+            bail!("{why}");
+        }
+        let href = self
+            .eval_in_frame("location.href")
+            .map_err(|e| anyhow!("读不到剪贴板：{e:#}"))?;
+        let url = href.as_str().unwrap_or("");
+        let Some(origin) = super::ui::clipboard_origin(url) else {
+            bail!("当前页面不是 http(s)，不能读剪贴板（{url}）");
+        };
+        let ctx = self.context.clone();
+        self.b
+            .cdp
+            .call(
+                None,
+                "Browser.grantPermissions",
+                json!({
+                    "permissions": ["clipboardReadWrite"],
+                    "origin": origin,
+                    "browserContextId": ctx,
+                }),
+                CALL,
+            )
+            .map_err(|e| anyhow!("读不到剪贴板：{e:#}"))?;
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                self.eval_params(json!({
+                    "expression": "navigator.clipboard.readText()",
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                })),
+            )
+            .map_err(|e| anyhow!("读不到剪贴板：{e:#}"))?;
+        if let Some(e) = r.get("exceptionDetails") {
+            bail!("读不到剪贴板：{}", exception_text(e));
+        }
+        r["result"]["value"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("读不到剪贴板：浏览器没有返回文本"))
     }
 
     fn actionable(&mut self, el: &Element) -> Result<Actionable> {

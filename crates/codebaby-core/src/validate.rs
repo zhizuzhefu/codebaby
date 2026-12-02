@@ -974,13 +974,35 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             ("state", l.state.is_some()),
             ("count", l.count.is_some()),
             ("value", l.value.is_some()),
+            ("clipboard", l.clipboard.is_some()),
         ]
         .into_iter()
         .filter(|(_, on)| *on)
         .map(|(k, _)| k)
         .collect();
+        if l.clipboard.is_some() && matches!(kind, UiKind::Android | UiKind::Desktop) {
+            push(
+                "ui-locator",
+                format!("{at}：{side} 不能读剪贴板（只有 Web 的等待 / 断言能写 clipboard）"),
+            );
+        }
+        if let Some(crate::config::TextExpect::Ne(n)) = &l.value {
+            if n.ne.is_empty() {
+                push("ui-locator", format!("{at}：value 的 ne 不能是空串"));
+            }
+        }
+        if let Some(crate::config::TextExpect::Ne(n)) = &l.clipboard {
+            if n.ne.is_empty() {
+                push("ui-locator", format!("{at}：clipboard 的 ne 不能是空串"));
+            }
+        }
         if condition {
-            if !l.has_target() && l.url.is_none() && l.title.is_none() && l.activity.is_none() {
+            if !l.has_target()
+                && l.url.is_none()
+                && l.title.is_none()
+                && l.activity.is_none()
+                && l.clipboard.is_none()
+            {
                 push(
                     "ui-locator",
                     format!(
@@ -1342,17 +1364,27 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 CaptureSource::Builtin(b) => {
                     let ok = match kind {
                         UiKind::Android => b == "activity",
-                        UiKind::Web => b == "url" || b == "title",
+                        UiKind::Web => b == "url" || b == "title" || b == "clipboard",
                         UiKind::Desktop => b == "window" || b == "title" || b == "app",
-                        UiKind::Vnc => b == "desktop" || b == "host",
+                        UiKind::Vnc => b == "desktop" || b == "host" || b == "clipboard",
                     };
                     if !ok {
-                        push("capture-source", format!("{at} capture.{name}：{}", match kind {
-                            UiKind::Android => "写 \"activity\" 或一个元素定位（{\"id\": \"order_no\"}）",
-                            UiKind::Web => "写 \"url\" / \"title\" 或一个元素定位（{\"testId\": \"order-no\"}）",
-                            UiKind::Desktop => "写 \"window\" / \"app\" 或一个元素定位（{\"role\": \"statictext\", \"text\": \"订单号\"}）",
-                            UiKind::Vnc => "写 \"desktop\"（桌面名称）/ \"host\" 或一个屏幕文字定位（{\"ocr\": \"*\", \"row\": \"订单号\"}）",
-                        }));
+                        let detail = if b == "clipboard"
+                            && matches!(kind, UiKind::Android | UiKind::Desktop)
+                        {
+                            match kind {
+                                UiKind::Android => "不能读剪贴板（Android 写 \"activity\" 或一个元素定位；剪贴板只有 Web 和远程桌面能写 \"clipboard\"）",
+                                _ => "不能读剪贴板（Mac 桌面写 \"window\" / \"app\" 或一个元素定位；剪贴板只有 Web 和远程桌面能写 \"clipboard\"）",
+                            }
+                        } else {
+                            match kind {
+                                UiKind::Android => "写 \"activity\" 或一个元素定位（{\"id\": \"order_no\"}）",
+                                UiKind::Web => "写 \"url\" / \"title\" / \"clipboard\"（页面剪贴板文本）或一个元素定位（{\"testId\": \"order-no\"}）",
+                                UiKind::Desktop => "写 \"window\" / \"app\" 或一个元素定位（{\"role\": \"statictext\", \"text\": \"订单号\"}）",
+                                UiKind::Vnc => "写 \"desktop\"（桌面名称）/ \"host\" / \"clipboard\"（远端剪贴板文本）或一个屏幕文字定位（{\"ocr\": \"*\", \"row\": \"订单号\"}）",
+                            }
+                        };
+                        push("capture-source", format!("{at} capture.{name}：{detail}"));
                     }
                 }
                 CaptureSource::Element(l) => {
@@ -1708,6 +1740,68 @@ mod tests {
         assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
         let r = check(r#"{"vnc":{"host":"lab","steps":[{"scroll":"up"}]}}"#);
         assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
+    }
+
+    #[test]
+    fn ne_and_clipboard_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let check = |body: &str| -> Vec<String> {
+            let case = dir.path().join("collections/demo/13-clip.json");
+            std::fs::write(&case, body).unwrap();
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
+        };
+        let ok = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"wait":"1s","capture":{"t":"clipboard"}}]}}"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let ok = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"clipboard":"A-1"}}]}}"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let ok = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"clipboard":{"ne":"旧文案"}}}]}}"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let ok = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"text":"草稿","value":{"ne":"旧文案"}}}]}}"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"text":"草稿","value":{"ne":""}}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("ne")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"text":"草稿","value":{"ne":"旧","other":1}}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("ne")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"text":"草稿","value":{}}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("ne")), "{r:?}");
+        let r = check(
+            r#"{"android":{"app":"com.example.shop","steps":[{"wait":"1s","capture":{"t":"clipboard"}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("剪贴板")), "{r:?}");
+        let r = check(
+            r#"{"android":{"app":"com.example.shop","steps":[{"expect":{"clipboard":"A-1"}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("剪贴板")), "{r:?}");
+        let r = check(
+            r#"{"desktop":{"app":"TextEdit","steps":[{"wait":"1s","capture":{"t":"clipboard"}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("剪贴板")), "{r:?}");
+        let r = check(
+            r#"{"desktop":{"app":"TextEdit","steps":[{"expect":{"role":"textfield","clipboard":"A-1"}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("剪贴板")), "{r:?}");
+        let ok =
+            check(r#"{"vnc":{"host":"lab","steps":[{"wait":"1s","capture":{"t":"clipboard"}}]}}"#);
+        assert!(ok.is_empty(), "{ok:?}");
     }
 
     #[test]

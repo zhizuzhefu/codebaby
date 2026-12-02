@@ -6,8 +6,8 @@
 use super::{discover, leftover_error, CaseResult, Exchanged, RunEvent, RunOptions, Runner};
 use crate::config::ui::ScreenshotPolicy;
 use crate::config::{
-    CaptureSource, IfBlock, Locator, Protocol, Repeat, Scroll, ScrollBy, TestCase, UiAction,
-    UiKind, UiState, UiStep,
+    CaptureSource, IfBlock, Locator, Protocol, Repeat, Scroll, ScrollBy, TestCase, TextExpect,
+    TextNe, UiAction, UiKind, UiState, UiStep,
 };
 use crate::engine::cdp::{self, Browser};
 use crate::engine::ui::{
@@ -88,6 +88,15 @@ enum WaitErr {
     Fatal(String, Vec<eui::Rect>),
 }
 
+fn render_text_expect(t: &TextExpect, v: &Vars) -> TextExpect {
+    match t {
+        TextExpect::Is(s) => TextExpect::Is(v.render(s)),
+        TextExpect::Ne(n) => TextExpect::Ne(TextNe {
+            ne: v.render(&n.ne),
+        }),
+    }
+}
+
 fn render_locator(l: &Locator, v: &Vars) -> Locator {
     let r = |o: &Option<String>| o.as_ref().map(|s| v.render(s));
     Locator {
@@ -103,7 +112,8 @@ fn render_locator(l: &Locator, v: &Vars) -> Locator {
         url: r(&l.url),
         title: r(&l.title),
         activity: r(&l.activity),
-        value: r(&l.value),
+        value: l.value.as_ref().map(|t| render_text_expect(t, v)),
+        clipboard: l.clipboard.as_ref().map(|t| render_text_expect(t, v)),
         has_text: r(&l.has_text),
         ocr: r(&l.ocr),
         row: r(&l.row),
@@ -453,6 +463,22 @@ fn check_once(
             }
         }
     }
+    if let Some(want) = &loc.clipboard {
+        match d.clipboard() {
+            Ok(text) => {
+                if !eui::text_expect_matches(&text, want, exact) {
+                    problems.push(format!("剪贴板是「{text}」"));
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("http") {
+                    return Err(anyhow::anyhow!(msg));
+                }
+                problems.push(msg);
+            }
+        }
+    }
     if loc.has_target() {
         let desc = loc.describe();
         let mut find = loc.clone();
@@ -521,11 +547,7 @@ fn check_once(
                         }
                         if let Some(want) = &loc.value {
                             let actual = el.value.clone().unwrap_or_else(|| el.text.clone());
-                            if !(if exact {
-                                actual == *want
-                            } else {
-                                actual.contains(want.as_str())
-                            }) {
+                            if !eui::text_expect_matches(&actual, want, exact) {
                                 problems.push(format!("{desc}的值是「{actual}」"));
                             }
                         }
@@ -2222,6 +2244,9 @@ impl Runner {
         let mut got = vec![];
         for (name, src) in &step.capture {
             let raw = match src {
+                CaptureSource::Builtin(b) if b == "clipboard" => d
+                    .clipboard()
+                    .map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?,
                 CaptureSource::Builtin(b) => {
                     let p = d
                         .page()
@@ -2229,7 +2254,7 @@ impl Runner {
                     match b.as_str() {
                         "url" | "package" | "app" | "host" => p.location,
                         "title" | "activity" | "window" | "desktop" => p.title,
-                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title，Android 写 activity，Mac 桌面写 window，远程桌面写 desktop / host，或写一个元素定位）"))),
+                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title / \"clipboard\"，Android 写 activity，Mac 桌面写 window，远程桌面也可以写 \"clipboard\"（以及 desktop / host），或写一个元素定位）"))),
                     }
                 }
                 CaptureSource::Element(loc) => {
@@ -2477,6 +2502,123 @@ mod tests {
         assert_eq!(out.within.as_deref(), Some("任务 数学周练"));
         assert_eq!(out.name.as_deref(), Some("催收"));
         assert!(l.texts().iter().any(|t| t.contains("{{task}}")));
+    }
+
+    struct ClipStub {
+        els: Vec<Element>,
+        clip: Result<String, String>,
+    }
+
+    impl UiDriver for ClipStub {
+        fn kind(&self) -> UiKind {
+            UiKind::Web
+        }
+        fn find(&mut self, _: &Locator) -> anyhow::Result<Vec<Element>> {
+            Ok(self.els.clone())
+        }
+        fn page(&mut self) -> anyhow::Result<eui::PageInfo> {
+            Ok(eui::PageInfo::default())
+        }
+        fn actionable(&mut self, el: &Element) -> anyhow::Result<eui::Actionable> {
+            Ok(eui::Actionable::Ok(el.clone()))
+        }
+        fn click(&mut self, _: &Element) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn long_press(&mut self, _: &Element) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn hover(&mut self, _: &Element) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn fill(&mut self, _: &Element, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn select(&mut self, _: &Element, _: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn type_text(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn press(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn swipe(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn back(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn goto(&mut self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn launch(&mut self, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn settle(&mut self, _: Duration) {}
+        fn screenshot(&mut self) -> anyhow::Result<eui::Shot> {
+            anyhow::bail!("no shot")
+        }
+        fn attr(&mut self, _: &Element, _: &str) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn clipboard(&mut self) -> anyhow::Result<String> {
+            self.clip.clone().map_err(|e| anyhow::anyhow!(e))
+        }
+        fn failure_scene(&mut self, _: &Path) -> Vec<eui::Artifact> {
+            vec![]
+        }
+        fn environment(&mut self) -> Vec<(String, String)> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn text_expect_element_text_when_value_missing() {
+        let mut d = ClipStub {
+            els: vec![Element {
+                visible: true,
+                text: "新文案".into(),
+                value: None,
+                ..Default::default()
+            }],
+            clip: Ok(String::new()),
+        };
+        let loc: Locator =
+            serde_json::from_str(r#"{"text":"文案","value":{"ne":"旧文案"}}"#).unwrap();
+        let (ok, why, _) = check_once(&mut d, &loc).unwrap();
+        assert!(ok, "{why}");
+    }
+
+    #[test]
+    fn clipboard_expect() {
+        let mut v = Vars::new();
+        v.push_str_layer([("old".into(), "A-1".into())]);
+        let loc: Locator = serde_json::from_str(r#"{"clipboard":{"ne":"{{old}}"}}"#).unwrap();
+        assert!(loc.texts().iter().any(|t| t.contains("{{old}}")));
+        match render_locator(&loc, &v).clipboard.unwrap() {
+            TextExpect::Ne(n) => assert_eq!(n.ne, "A-1"),
+            other => panic!("{other:?}"),
+        }
+        let mut d = ClipStub {
+            els: vec![],
+            clip: Ok("A-1".into()),
+        };
+        let same: Locator = serde_json::from_str(r#"{"clipboard":"A-1"}"#).unwrap();
+        let (ok, why, _) = check_once(&mut d, &same).unwrap();
+        assert!(ok, "{why}");
+        let differ: Locator = serde_json::from_str(r#"{"clipboard":{"ne":"A-1"}}"#).unwrap();
+        let (ok, why, _) = check_once(&mut d, &differ).unwrap();
+        assert!(!ok, "{why}");
+        d.clip = Err("当前页面不是 http(s)，不能读剪贴板".into());
+        let err = check_once(&mut d, &same).unwrap_err();
+        assert!(format!("{err:#}").contains("http"), "{err:#}");
+        d.clip = Err("读不到剪贴板：denied".into());
+        let (ok, why, _) = check_once(&mut d, &same).unwrap();
+        assert!(!ok && why.contains("读不到剪贴板"), "{why}");
     }
 
     #[test]
