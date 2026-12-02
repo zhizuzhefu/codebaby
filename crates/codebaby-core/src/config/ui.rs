@@ -778,6 +778,7 @@ impl Notify {
 }
 
 /// Web 滚动：方向字符串，或带停止条件的对象
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Scroll {

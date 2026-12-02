@@ -1425,16 +1425,13 @@ fn within_nodes(flat: &[FlatAx], target: &[bool]) -> Vec<super::ui::WithinNode> 
         .collect()
 }
 
-/// 与 find_ax 相同的过滤。不写 within 时按节点数组原顺序；写了则只留容器子树里的目标。
-/// `limit` 是点击交回的个数上限；`None` 表示 untilMore 计数，不截断。
-fn ax_backend_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
-    collect_ax_ids(nodes, loc, Some(200))
-}
-
+#[cfg(test)]
 fn until_more_ax_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
     collect_ax_ids(nodes, loc, None)
 }
 
+/// 与 find_ax 相同的过滤。不写 within 时按节点数组原顺序；写了则只留容器子树里的目标。
+/// `limit` 是点击交回的个数上限；`None` 表示 untilMore 计数，不截断。
 fn collect_ax_ids(
     nodes: &[Value],
     loc: &Locator,
@@ -1502,10 +1499,6 @@ fn find_js_arg(loc: &Locator) -> Value {
         "css": loc.css,
         "exact": loc.exact.unwrap_or(false)
     })
-}
-
-fn legacy_ax_ids(nodes: &[Value], loc: &Locator) -> Vec<i64> {
-    legacy_ax_ids_limited(nodes, loc, Some(200))
 }
 
 fn legacy_ax_ids_limited(nodes: &[Value], loc: &Locator, limit: Option<usize>) -> Vec<i64> {
@@ -2680,21 +2673,28 @@ mod tests {
         let nodes = ax_rows()["nodes"].as_array().cloned().unwrap();
         let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
         assert_eq!(
-            ax_backend_ids(
+            collect_ax_ids(
                 &nodes,
-                &loc(r#"{"role":"button","name":"催收","within":"数学周练"}"#)
+                &loc(r#"{"role":"button","name":"催收","within":"数学周练"}"#),
+                Some(200),
             )
             .unwrap(),
             vec![5, 6]
         );
         assert_eq!(
-            ax_backend_ids(&nodes, &loc(r#"{"role":"button","name":"催收"}"#)).unwrap(),
+            collect_ax_ids(
+                &nodes,
+                &loc(r#"{"role":"button","name":"催收"}"#),
+                Some(200),
+            )
+            .unwrap(),
             vec![5, 6, 9],
             "不写 within 时仍按树数组顺序返回全部按钮，ignored 不算"
         );
-        let err = ax_backend_ids(
+        let err = collect_ax_ids(
             &nodes,
             &loc(r#"{"role":"button","name":"催收","within":"周练"}"#),
+            Some(200),
         )
         .unwrap_err();
         assert!(
@@ -3195,7 +3195,7 @@ mod tests {
         assert_eq!(at_200.len(), 200, "200 个可见行就是 200");
         assert_eq!(at_201.len(), 201, "第 201 个可见行也要让个数变大");
         assert_eq!(
-            legacy_ax_ids(&ax_role_rows(201), &loc).len(),
+            legacy_ax_ids_limited(&ax_role_rows(201), &loc, Some(200)).len(),
             200,
             "点击结果仍只交回前 200 个"
         );
