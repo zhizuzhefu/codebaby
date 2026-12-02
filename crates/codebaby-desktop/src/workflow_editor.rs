@@ -3,22 +3,22 @@
 //! 读写走 core 的 `workflow::{get, save, delete, duplicate}`（与 CLI `codebaby workflow …` 同一实现），
 //! 只改 codebaby.json 的 workflows 字段；项目设置等其他编辑器不会覆盖这里的修改。
 use crate::dialogs;
+use codebaby_core::config::{Workflow, WorkflowStep};
+use codebaby_core::workflow;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _,
-    px,
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
-use codebaby_core::config::{Workflow, WorkflowStep};
-use codebaby_core::workflow;
 use std::path::PathBuf;
 
 /// 运行环境下拉的第一项：不固定
@@ -68,23 +68,67 @@ impl EventEmitter<WorkflowEditorEvent> for WorkflowEditor {}
 
 impl WorkflowEditor {
     /// `key` 为 None 时新建：预填一个不重名的 key 与一个步骤
-    pub fn new(root: PathBuf, key: Option<String>, targets: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let loaded = key.as_ref().and_then(|k| workflow::get(&root, k).ok().map(|w| (k.clone(), w)));
+    pub fn new(
+        root: PathBuf,
+        key: Option<String>,
+        targets: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let loaded = key
+            .as_ref()
+            .and_then(|k| workflow::get(&root, k).ok().map(|w| (k.clone(), w)));
         let (key_text, wf) = match &loaded {
             Some((k, w)) => (k.clone(), w.clone()),
             None => {
-                let taken: Vec<String> = workflow::list(&root).map(|l| l.into_iter().map(|(k, _)| k).collect()).unwrap_or_default();
-                let key = (1..).map(|n| format!("workflow{n}")).find(|k| !taken.contains(k)).unwrap_or_default();
-                let first = targets.first().cloned().unwrap_or_else(|| "collections".into());
-                (key, Workflow { name: String::new(), env: None, needs: vec![], steps: vec![WorkflowStep { run: first, ..Default::default() }] })
+                let taken: Vec<String> = workflow::list(&root)
+                    .map(|l| l.into_iter().map(|(k, _)| k).collect())
+                    .unwrap_or_default();
+                let key = (1..)
+                    .map(|n| format!("workflow{n}"))
+                    .find(|k| !taken.contains(k))
+                    .unwrap_or_default();
+                let first = targets
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "collections".into());
+                (
+                    key,
+                    Workflow {
+                        name: String::new(),
+                        env: None,
+                        needs: vec![],
+                        steps: vec![WorkflowStep {
+                            run: first,
+                            ..Default::default()
+                        }],
+                    },
+                )
             }
         };
-        let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("流程 key（英文，用于运行与引用）").default_value(key_text));
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("显示名（可选）").default_value(wf.name.clone()));
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("流程 key（英文，用于运行与引用）")
+                .default_value(key_text)
+        });
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("显示名（可选）")
+                .default_value(wf.name.clone())
+        });
         let mut env_items: Vec<SharedString> = vec![FOLLOW_ENV.into()];
-        env_items.extend(codebaby_core::config::list_envs(&root).into_iter().map(SharedString::from));
-        let env_ix = wf.env.as_ref().and_then(|e| env_items.iter().position(|x| x.as_ref() == e.as_str())).unwrap_or(0);
-        let env_select = cx.new(|cx| SelectState::new(env_items, Some(IndexPath::new(env_ix)), window, cx));
+        env_items.extend(
+            codebaby_core::config::list_envs(&root)
+                .into_iter()
+                .map(SharedString::from),
+        );
+        let env_ix = wf
+            .env
+            .as_ref()
+            .and_then(|e| env_items.iter().position(|x| x.as_ref() == e.as_str()))
+            .unwrap_or(0);
+        let env_select =
+            cx.new(|cx| SelectState::new(env_items, Some(IndexPath::new(env_ix)), window, cx));
         let mut this = Self {
             root,
             original: loaded.as_ref().map(|(k, _)| k.clone()),
@@ -101,10 +145,14 @@ impl WorkflowEditor {
         };
         this.watch_input(&key_input, window, cx);
         this.watch_input(&name_input, window, cx);
-        this._subscriptions.push(cx.subscribe_in(&env_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            this.error = None;
-            cx.notify();
-        }));
+        this._subscriptions.push(cx.subscribe_in(
+            &env_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                this.error = None;
+                cx.notify();
+            },
+        ));
         for step in &wf.steps {
             this.push_step(step, None, window, cx);
         }
@@ -124,21 +172,26 @@ impl WorkflowEditor {
 
     /// 未保存时的文档名（关闭 / 切换前确认）
     pub fn dirty_label(&self, cx: &gpui_kit::App) -> Option<String> {
-        self.is_dirty(cx).then(|| format!("流程 {}", self.key.read(cx).value().trim()))
+        self.is_dirty(cx)
+            .then(|| format!("流程 {}", self.key.read(cx).value().trim()))
     }
 
     /// 外部修改了 codebaby.json（CLI / AI）：没有未保存的编辑时同步磁盘内容
     pub fn reload_if_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.original.clone() else { return };
+        let Some(key) = self.original.clone() else {
+            return;
+        };
         if self.is_dirty(cx) {
             return;
         }
         match workflow::get(&self.root, &key) {
             Ok(wf) if self.saved.as_ref().is_some_and(|(_, w)| *w == wf) => {}
             Ok(wf) => {
-                self.name.update(cx, |s, cx| s.set_value(wf.name.clone(), window, cx));
+                self.name
+                    .update(cx, |s, cx| s.set_value(wf.name.clone(), window, cx));
                 let env: SharedString = wf.env.clone().unwrap_or_else(|| FOLLOW_ENV.into()).into();
-                self.env.update(cx, |s, cx| s.set_selected_value(&env, window, cx));
+                self.env
+                    .update(cx, |s, cx| s.set_selected_value(&env, window, cx));
                 self.needs = wf.needs.clone();
                 self.steps.clear();
                 for step in &wf.steps {
@@ -155,23 +208,48 @@ impl WorkflowEditor {
         self.targets = targets.into_iter().map(SharedString::from).collect();
     }
 
-    fn watch_input(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
-        self._subscriptions.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.error = None;
-                cx.notify();
-            }
-        }));
+    fn watch_input(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions.push(cx.subscribe_in(
+            input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.error = None;
+                    cx.notify();
+                }
+            },
+        ));
     }
 
-    fn input(&mut self, value: &str, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    fn input(
+        &mut self,
+        value: &str,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         let value = value.to_string();
-        let e = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value));
+        let e = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
         self.watch_input(&e, window, cx);
         e
     }
 
-    fn push_step(&mut self, step: &WorkflowStep, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn push_step(
+        &mut self,
+        step: &WorkflowStep,
+        at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.next_id += 1;
         let id = self.next_id;
         let current = SharedString::from(step.run.clone());
@@ -181,17 +259,26 @@ impl WorkflowEditor {
         }
         let ix = items.iter().position(|t| *t == current).map(IndexPath::new);
         let run = cx.new(|cx| SelectState::new(items, ix, window, cx).searchable(true));
-        self._subscriptions.push(cx.subscribe_in(&run, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            this.error = None;
-            cx.notify();
-        }));
+        self._subscriptions.push(cx.subscribe_in(
+            &run,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                this.error = None;
+                cx.notify();
+            },
+        ));
         let row = StepRow {
             id,
             run,
             name: self.input(&step.name, "步骤名（可选）", window, cx),
             tags: self.input(&step.tags.join(", "), "标签，逗号分隔", window, cx),
             name_filter: self.input(&step.name_filter, "用例名包含…", window, cx),
-            user: self.input(step.as_user.as_deref().unwrap_or(""), "默认用户", window, cx),
+            user: self.input(
+                step.as_user.as_deref().unwrap_or(""),
+                "默认用户",
+                window,
+                cx,
+            ),
         };
         let at = at.unwrap_or(self.steps.len()).min(self.steps.len());
         self.steps.insert(at, row);
@@ -204,14 +291,37 @@ impl WorkflowEditor {
             .iter()
             .map(|s| WorkflowStep {
                 name: text(&s.name),
-                run: s.run.read(cx).selected_value().map(|v| v.to_string()).unwrap_or_default(),
-                tags: text(&s.tags).split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
+                run: s
+                    .run
+                    .read(cx)
+                    .selected_value()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                tags: text(&s.tags)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .collect(),
                 name_filter: text(&s.name_filter),
                 as_user: Some(text(&s.user)).filter(|u| !u.is_empty()),
             })
             .collect();
-        let env = self.env.read(cx).selected_value().map(|v| v.to_string()).filter(|v| v != FOLLOW_ENV);
-        (text(&self.key), Workflow { name: text(&self.name), env, needs: self.needs.clone(), steps })
+        let env = self
+            .env
+            .read(cx)
+            .selected_value()
+            .map(|v| v.to_string())
+            .filter(|v| v != FOLLOW_ENV);
+        (
+            text(&self.key),
+            Workflow {
+                name: text(&self.name),
+                env,
+                needs: self.needs.clone(),
+                steps,
+            },
+        )
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
@@ -269,20 +379,36 @@ impl WorkflowEditor {
     }
 
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.original.clone() else { return };
+        let Some(key) = self.original.clone() else {
+            return;
+        };
         let this = cx.entity().downgrade();
         let root = self.root.clone();
-        dialogs::prompt_text(window, cx, "复制流程", "新流程 key", format!("{key}-copy"), "复制", move |new_key, _, cx| {
-            workflow::duplicate(&root, &key, &new_key)?;
-            let _ = this.update(cx, |_, cx| cx.emit(WorkflowEditorEvent::Duplicated(new_key.clone())));
-            Ok(())
-        });
+        dialogs::prompt_text(
+            window,
+            cx,
+            "复制流程",
+            "新流程 key",
+            format!("{key}-copy"),
+            "复制",
+            move |new_key, _, cx| {
+                workflow::duplicate(&root, &key, &new_key)?;
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(WorkflowEditorEvent::Duplicated(new_key.clone()))
+                });
+                Ok(())
+            },
+        );
     }
 
     /// 依赖的流程：先运行它们（同一次运行里每个只跑一次），登录态沿用到本流程所有步骤
     fn render_needs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let (root, mine, view) = (self.root.clone(), self.needs.clone(), cx.entity().downgrade());
+        let (root, mine, view) = (
+            self.root.clone(),
+            self.needs.clone(),
+            cx.entity().downgrade(),
+        );
         let own_key = self.original.clone();
         v_flex()
             .gap_2()
@@ -339,11 +465,20 @@ impl WorkflowEditor {
             )
     }
 
-    fn render_step(&self, ix: usize, s: &StepRow, total: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_step(
+        &self,
+        ix: usize,
+        s: &StepRow,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let id = s.id;
         let field = |label: &'static str, child: gpui_kit::AnyElement| {
-            v_flex().gap_1().child(div().text_xs().text_color(muted).child(label)).child(child)
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(child)
         };
         h_flex()
             .id(("wf-step", id))
@@ -373,14 +508,32 @@ impl WorkflowEditor {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(field("运行目标（目录或用例）", Select::new(&s.run).small().placeholder("选择目录或用例").into_any_element()))
+                    .child(field(
+                        "运行目标（目录或用例）",
+                        Select::new(&s.run)
+                            .small()
+                            .placeholder("选择目录或用例")
+                            .into_any_element(),
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().child(field("步骤名", Input::new(&s.name).small().into_any_element())))
-                            .child(div().flex_1().child(field("只跑这些标签", Input::new(&s.tags).small().into_any_element())))
-                            .child(div().flex_1().child(field("只跑名称包含", Input::new(&s.name_filter).small().into_any_element())))
-                            .child(div().w(px(120.)).child(field("用户（切换登录身份）", Input::new(&s.user).small().into_any_element()))),
+                            .child(div().flex_1().child(field(
+                                "步骤名",
+                                Input::new(&s.name).small().into_any_element(),
+                            )))
+                            .child(div().flex_1().child(field(
+                                "只跑这些标签",
+                                Input::new(&s.tags).small().into_any_element(),
+                            )))
+                            .child(div().flex_1().child(field(
+                                "只跑名称包含",
+                                Input::new(&s.name_filter).small().into_any_element(),
+                            )))
+                            .child(div().w(px(120.)).child(field(
+                                "用户（切换登录身份）",
+                                Input::new(&s.user).small().into_any_element(),
+                            ))),
                     ),
             )
             .child(
@@ -395,7 +548,12 @@ impl WorkflowEditor {
                             .tooltip("上移")
                             .disabled(ix == 0)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(i) = this.steps.iter().position(|s| s.id == id).filter(|i| *i > 0) {
+                                if let Some(i) = this
+                                    .steps
+                                    .iter()
+                                    .position(|s| s.id == id)
+                                    .filter(|i| *i > 0)
+                                {
                                     this.steps.swap(i, i - 1);
                                     cx.notify();
                                 }
@@ -409,7 +567,12 @@ impl WorkflowEditor {
                             .tooltip("下移")
                             .disabled(ix + 1 >= total)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(i) = this.steps.iter().position(|s| s.id == id).filter(|i| i + 1 < this.steps.len()) {
+                                if let Some(i) = this
+                                    .steps
+                                    .iter()
+                                    .position(|s| s.id == id)
+                                    .filter(|i| i + 1 < this.steps.len())
+                                {
                                     this.steps.swap(i, i + 1);
                                     cx.notify();
                                 }
@@ -435,7 +598,11 @@ impl Render for WorkflowEditor {
         let muted = cx.theme().muted_foreground;
         let dirty = self.is_dirty(cx);
         let (key, wf) = self.collect(cx);
-        let title = if wf.name.is_empty() { key.clone() } else { format!("{} · {key}", wf.name) };
+        let title = if wf.name.is_empty() {
+            key.clone()
+        } else {
+            format!("{} · {key}", wf.name)
+        };
         let command = format!("codebaby workflow {key}");
         let total = self.steps.len();
         let is_new = self.original.is_none();

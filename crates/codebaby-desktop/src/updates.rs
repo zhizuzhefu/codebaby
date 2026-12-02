@@ -25,7 +25,11 @@ fn yes() -> bool {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { auto: true, last_check_ms: 0, failed_version: None }
+        Self {
+            auto: true,
+            last_check_ms: 0,
+            failed_version: None,
+        }
     }
 }
 
@@ -35,7 +39,10 @@ fn file() -> Option<PathBuf> {
 
 impl Prefs {
     pub fn load() -> Self {
-        file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -50,6 +57,8 @@ impl Prefs {
 
     /// 启动时是否该自动检查
     pub fn auto_due(&self) -> bool {
-        self.auto && !std::env::var("CODEBABY_NO_UPDATE_CHECK").is_ok_and(|v| !v.is_empty() && v != "0") && codebaby_core::history::now_ms().saturating_sub(self.last_check_ms) >= INTERVAL_MS
+        self.auto
+            && !std::env::var("CODEBABY_NO_UPDATE_CHECK").is_ok_and(|v| !v.is_empty() && v != "0")
+            && codebaby_core::history::now_ms().saturating_sub(self.last_check_ms) >= INTERVAL_MS
     }
 }

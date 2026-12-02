@@ -128,7 +128,8 @@ impl Vars {
                                 out.pop(); // 去左引号
                             }
                             out.push_str(&v);
-                            rest = if quoted { &closing[1..] } else { closing }; // 跳右引号
+                            rest = if quoted { &closing[1..] } else { closing };
+                        // 跳右引号
                         } else {
                             out.push_str("{{");
                             out.push_str(inner);
@@ -176,7 +177,10 @@ pub fn find_undefined(input: &str, vars: &Vars) -> Vec<String> {
                 continue;
             }
             let (name, _) = split_type_tag(inner);
-            if !name.is_empty() && vars.get(name).is_none() && !undefined.contains(&name.to_string()) {
+            if !name.is_empty()
+                && vars.get(name).is_none()
+                && !undefined.contains(&name.to_string())
+            {
                 undefined.push(name.to_string());
             }
             rest = &after[end + 2..];
@@ -193,10 +197,7 @@ mod tests {
 
     fn vars() -> Vars {
         let mut v = Vars::new();
-        v.push_str_layer([
-            ("a".into(), "1".into()),
-            ("b".into(), "x".into()),
-        ]);
+        v.push_str_layer([("a".into(), "1".into()), ("b".into(), "x".into())]);
         v
     }
 
@@ -239,6 +240,9 @@ mod tests {
     #[test]
     fn undefined_detection_ignores_type_tag() {
         let v = vars();
-        assert_eq!(find_undefined("{{a:number}} {{c}}", &v), vec!["c".to_string()]);
+        assert_eq!(
+            find_undefined("{{a:number}} {{c}}", &v),
+            vec!["c".to_string()]
+        );
     }
 }

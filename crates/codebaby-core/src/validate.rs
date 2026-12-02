@@ -26,7 +26,10 @@ impl ValidationIssue {
 
 /// 给 AI 的修改指令：按文件列出每条建议与改法（粘贴到对话即可）；没有可交给 AI 的建议时为空。env 为空则命令里不带 -e
 pub fn ai_brief(issues: &[ValidationIssue], env: &str) -> String {
-    let todo: Vec<&ValidationIssue> = issues.iter().filter(|i| i.is_style() && !i.fixable).collect();
+    let todo: Vec<&ValidationIssue> = issues
+        .iter()
+        .filter(|i| i.is_style() && !i.fixable)
+        .collect();
     if todo.is_empty() {
         return String::new();
     }
@@ -39,7 +42,11 @@ pub fn ai_brief(issues: &[ValidationIssue], env: &str) -> String {
             out.push_str(&format!("- [{}] {}\n", i.rule, i.message));
         }
     }
-    let e = if env.is_empty() { String::new() } else { format!(" -e {env}") };
+    let e = if env.is_empty() {
+        String::new()
+    } else {
+        format!(" -e {env}")
+    };
     out.push_str(&format!("\n改完执行 `codebaby validate{e}` 确认这些建议消失，再 `codebaby verify{e}` 确认结论没变。\n"));
     out
 }
@@ -59,7 +66,9 @@ pub fn ai_prompt(issues: &[ValidationIssue], env: &str) -> String {
 /// webhook 地址的问题：必须是 http(s) 开头（`{{变量}}` 开头的运行时才知道，不判断）
 fn webhook_problem(url: &str, at: &str) -> Option<String> {
     let u = url.trim();
-    (u.is_empty() || !(u.starts_with("http://") || u.starts_with("https://") || u.starts_with("{{"))).then(|| format!("{at}：要写 http:// 或 https:// 开头的地址"))
+    (u.is_empty()
+        || !(u.starts_with("http://") || u.starts_with("https://") || u.starts_with("{{")))
+    .then(|| format!("{at}：要写 http:// 或 https:// 开头的地址"))
 }
 
 pub const CASE_SCHEMA: &str = include_str!("../../../docs/schema/case.schema.json");
@@ -67,7 +76,12 @@ pub const COLLECTION_SCHEMA: &str = include_str!("../../../docs/schema/collectio
 pub const ENV_SCHEMA: &str = include_str!("../../../docs/schema/env.schema.json");
 pub const PROJECT_SCHEMA: &str = include_str!("../../../docs/schema/project.schema.json");
 
-fn schema_check(schema_json: &str, doc_path: &Path, doc_name: &str, issues: &mut Vec<ValidationIssue>) -> bool {
+fn schema_check(
+    schema_json: &str,
+    doc_path: &Path,
+    doc_name: &str,
+    issues: &mut Vec<ValidationIssue>,
+) -> bool {
     let raw = match std::fs::read_to_string(doc_path) {
         Ok(r) => r,
         Err(_) => return false,
@@ -94,11 +108,24 @@ fn schema_check(schema_json: &str, doc_path: &Path, doc_name: &str, issues: &mut
             let message = match crate::hint::from_schema_message(&text, &known) {
                 Some(hint) => {
                     let at = e.instance_path.to_string();
-                    format!("[{doc_name}] {hint}{}", if at.is_empty() { String::new() } else { format!("（位置 {at}）") })
+                    format!(
+                        "[{doc_name}] {hint}{}",
+                        if at.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（位置 {at}）")
+                        }
+                    )
                 }
                 None => format!("[{doc_name}] {text}"),
             };
-            issues.push(ValidationIssue { fixable: false, file: doc_path.display().to_string(), level: "error", rule: "schema", message });
+            issues.push(ValidationIssue {
+                fixable: false,
+                file: doc_path.display().to_string(),
+                level: "error",
+                rule: "schema",
+                message,
+            });
         }
         return false;
     }
@@ -111,15 +138,25 @@ fn schema_check(schema_json: &str, doc_path: &Path, doc_name: &str, issues: &mut
 /// 3. {{var}} 引用存在性（含脚本写入、跨用例传递）
 /// 4. pre/post/tests 脚本语法预编译
 /// 5. workflow step.run 路径与 cases 数据文件存在性
-pub fn validate_paths(paths: &[std::path::PathBuf], env_name: &str) -> Result<Vec<ValidationIssue>> {
+pub fn validate_paths(
+    paths: &[std::path::PathBuf],
+    env_name: &str,
+) -> Result<Vec<ValidationIssue>> {
     validate_selected(paths, env_name, None)
 }
 
-pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, workflows: Option<&std::collections::BTreeSet<String>>) -> Result<Vec<ValidationIssue>> {
+pub(crate) fn validate_selected(
+    paths: &[std::path::PathBuf],
+    env_name: &str,
+    workflows: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<ValidationIssue>> {
     let mut issues = vec![];
     let host = QuickJsHost::new();
 
-    let roots: Vec<_> = paths.iter().map(|p| discover::find_project_root(p)).collect();
+    let roots: Vec<_> = paths
+        .iter()
+        .map(|p| discover::find_project_root(p))
+        .collect();
     let root0 = roots.iter().flatten().next().cloned();
     let mut base_vars = Vars::new();
     if let Some(root) = &root0 {
@@ -134,19 +171,39 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
                             _ => None,
                         };
                         if let Some(message) = problem {
-                            issues.push(ValidationIssue { fixable: false, file: pf.display().to_string(), level: "error", rule: "proxy-url", message });
+                            issues.push(ValidationIssue {
+                                fixable: false,
+                                file: pf.display().to_string(),
+                                level: "error",
+                                rule: "proxy-url",
+                                message,
+                            });
                         }
                     }
                     // 通知：默认 webhook 必须是 http(s) 地址（可以带 {{变量}}）
                     if let Some(w) = p.notify.webhook.as_deref() {
                         if let Some(message) = webhook_problem(w, "notify.webhook") {
-                            issues.push(ValidationIssue { fixable: false, file: pf.display().to_string(), level: "error", rule: "notify", message });
+                            issues.push(ValidationIssue {
+                                fixable: false,
+                                file: pf.display().to_string(),
+                                level: "error",
+                                rule: "notify",
+                                message,
+                            });
                         }
                     }
                     // 写法建议：多个流程各自重复同一个开头（如登录）→ 抽成被依赖的流程
-                    push_advice(&pf.display().to_string(), crate::teach::project_advice(&p), &mut issues);
+                    push_advice(
+                        &pf.display().to_string(),
+                        crate::teach::project_advice(&p),
+                        &mut issues,
+                    );
                     // workflow step.run 存在性
-                    for (wf_name, wf) in p.workflows.iter().filter(|(name, _)| workflows.is_none_or(|keys| keys.contains(*name))) {
+                    for (wf_name, wf) in p
+                        .workflows
+                        .iter()
+                        .filter(|(name, _)| workflows.is_none_or(|keys| keys.contains(*name)))
+                    {
                         if wf.steps.is_empty() && wf.needs.is_empty() {
                             issues.push(ValidationIssue {
                                 fixable: false,
@@ -168,7 +225,13 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
                                 }),
                             };
                             if let Some((level, message)) = problem {
-                                issues.push(ValidationIssue { fixable: false, file: pf.display().to_string(), level, rule: "workflow-needs", message });
+                                issues.push(ValidationIssue {
+                                    fixable: false,
+                                    file: pf.display().to_string(),
+                                    level,
+                                    rule: "workflow-needs",
+                                    message,
+                                });
                             }
                         }
                         if let Some(env) = &wf.env {
@@ -178,7 +241,9 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
                                     file: pf.display().to_string(),
                                     level: "error",
                                     rule: "workflow-env",
-                                    message: format!("workflows.{wf_name}.env 指定的环境不存在: envs/{env}.json"),
+                                    message: format!(
+                                        "workflows.{wf_name}.env 指定的环境不存在: envs/{env}.json"
+                                    ),
                                 });
                             }
                         }
@@ -209,7 +274,9 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
                 file: format!("envs/{env_name}.json"),
                 level: "error",
                 rule: "env-missing",
-                message: format!("环境 {env_name} 不存在（新建：codebaby new env {env_name} --from <已有环境>）"),
+                message: format!(
+                    "环境 {env_name} 不存在（新建：codebaby new env {env_name} --from <已有环境>）"
+                ),
             });
         }
         // 环境文件 + 本机覆盖（envs/<env>.local.json）都校验结构，变量都算已定义
@@ -223,7 +290,10 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
     }
 
     // 写法建议（与 fmt --fix 同一套规则）的项目上下文：各环境 baseUrl、固定环境的流程
-    let ctx = root0.as_deref().map(crate::teach::Context::load).unwrap_or_default();
+    let ctx = root0
+        .as_deref()
+        .map(crate::teach::Context::load)
+        .unwrap_or_default();
 
     // 各目录层级 collection.json
     for p in paths {
@@ -234,7 +304,9 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
     let cases = discover::discover(paths)?;
     let mut global_written: Vec<String> = vec![];
     for dc in &cases {
-        let mut writes = load_strict::<TestCase>(&dc.path).map(|c| c.var_writes()).unwrap_or_default();
+        let mut writes = load_strict::<TestCase>(&dc.path)
+            .map(|c| c.var_writes())
+            .unwrap_or_default();
         // 集合 setup 写入的变量（造数）：同样是运行时定义
         writes.extend(dc.chain.iter().flat_map(|c| scan_var_writes(&c.setup)));
         for n in writes {
@@ -252,11 +324,21 @@ pub(crate) fn validate_selected(paths: &[std::path::PathBuf], env_name: &str, wo
 /// 写法建议 → warn 问题（规则名即 guide 主题线索；fixable 的可由 fmt --fix 改写）
 fn push_advice(file: &str, advice: Vec<crate::teach::Advice>, issues: &mut Vec<ValidationIssue>) {
     for a in advice {
-        issues.push(ValidationIssue { file: file.to_string(), level: "warn", rule: a.rule, message: a.message, fixable: a.fixable });
+        issues.push(ValidationIssue {
+            file: file.to_string(),
+            level: "warn",
+            rule: a.rule,
+            message: a.message,
+            fixable: a.fixable,
+        });
     }
 }
 
-fn check_collections_under(p: &Path, ctx: &crate::teach::Context, issues: &mut Vec<ValidationIssue>) {
+fn check_collections_under(
+    p: &Path,
+    ctx: &crate::teach::Context,
+    issues: &mut Vec<ValidationIssue>,
+) {
     let dir = if p.is_dir() { p.to_path_buf() } else { return };
     for entry in walkdir::WalkDir::new(dir)
         .into_iter()
@@ -264,9 +346,16 @@ fn check_collections_under(p: &Path, ctx: &crate::teach::Context, issues: &mut V
         .filter(|e| e.file_name() == "collection.json")
     {
         if schema_check(COLLECTION_SCHEMA, entry.path(), "collection", issues) {
-            if let Some(doc) = std::fs::read_to_string(entry.path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            if let Some(doc) = std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            {
                 let dir = entry.path().parent().unwrap_or(Path::new("."));
-                push_advice(&entry.path().display().to_string(), crate::teach::upgrade_collection(&doc, dir, ctx).1, issues);
+                push_advice(
+                    &entry.path().display().to_string(),
+                    crate::teach::upgrade_collection(&doc, dir, ctx).1,
+                    issues,
+                );
             }
             if let Err(e) = load_strict::<Collection>(entry.path()) {
                 issues.push(ValidationIssue {
@@ -331,29 +420,33 @@ fn validate_case(
             // 各行键的并集都算已定义：行变量只在本用例内可见
             Ok(rows) => rows.into_iter().for_each(|row| vars.push_layer(row)),
             // 文件不存在已由上面的 cases-file 报告；这里只报解析失败
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                issues.push(ValidationIssue {
-                    fixable: false,
-                    file: file.clone(),
-                    level: "error",
-                    rule: "cases-file",
-                    message: format!("数据文件解析失败: {e}"),
-                })
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => issues.push(ValidationIssue {
+                fixable: false,
+                file: file.clone(),
+                level: "error",
+                rule: "cases-file",
+                message: format!("数据文件解析失败: {e}"),
+            }),
             Err(_) => {}
         }
     }
     // multipart 上传文件存在性（含 {{var}} 的路径运行时才知道，跳过）
-    if let Some(crate::config::BodySpec::Multipart { multipart }) = case.request.as_ref().and_then(|r| r.body.as_ref()) {
+    if let Some(crate::config::BodySpec::Multipart { multipart }) =
+        case.request.as_ref().and_then(|r| r.body.as_ref())
+    {
         for (field, v) in multipart {
             if let crate::config::MultipartValue::File { file: f, .. } = v {
-                if !f.contains("{{") && !dc.path.parent().unwrap_or(Path::new(".")).join(f).is_file() {
+                if !f.contains("{{")
+                    && !dc.path.parent().unwrap_or(Path::new(".")).join(f).is_file()
+                {
                     issues.push(ValidationIssue {
                         fixable: false,
                         file: file.clone(),
                         level: "error",
                         rule: "multipart-file",
-                        message: format!("multipart 字段 {field} 的上传文件不存在: {f}（路径相对用例文件）"),
+                        message: format!(
+                            "multipart 字段 {field} 的上传文件不存在: {f}（路径相对用例文件）"
+                        ),
                     });
                 }
             }
@@ -362,7 +455,9 @@ fn validate_case(
 
     let mut known = vars.env_snapshot();
     for k in global_written {
-        known.entry(k.clone()).or_insert_with(|| VarVal::Str(String::new()));
+        known
+            .entry(k.clone())
+            .or_insert_with(|| VarVal::Str(String::new()));
     }
     let known_vars = {
         let mut v = Vars::new();
@@ -393,7 +488,10 @@ fn validate_case(
 
     check_expect(&case, &file, issues);
     check_protocol(&case, dc, &file, issues);
-    if let Some(doc) = std::fs::read_to_string(&dc.path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+    if let Some(doc) = std::fs::read_to_string(&dc.path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    {
         push_advice(&file, crate::teach::upgrade_case(&doc, ctx).1, issues);
     }
 
@@ -433,10 +531,21 @@ fn validate_case(
 }
 
 /// 协议相关：request / grpc / ws 恰好一个；gRPC 地址与方法（配置了 .proto 时离线核对方法与消息字段）；WebSocket 步骤
-fn check_protocol(case: &TestCase, dc: &DiscoveredCase, file: &str, issues: &mut Vec<ValidationIssue>) {
+fn check_protocol(
+    case: &TestCase,
+    dc: &DiscoveredCase,
+    file: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
     use crate::config::{Protocol, WsAction};
     let mut push = |rule: &'static str, message: String| {
-        issues.push(ValidationIssue { file: file.to_string(), level: "error", rule, message, fixable: false });
+        issues.push(ValidationIssue {
+            file: file.to_string(),
+            level: "error",
+            rule,
+            message,
+            fixable: false,
+        });
     };
     if let Some(e) = case.spec_error() {
         push("protocol", e);
@@ -471,15 +580,34 @@ fn check_protocol(case: &TestCase, dc: &DiscoveredCase, file: &str, issues: &mut
                 return;
             }
             // 配置了 .proto：不连服务就能确认方法存在、消息字段写对
-            let Some(root) = discover::find_project_root(&dc.path) else { return };
-            let cfg = discover::project_file(&root).and_then(|p| load_strict::<crate::config::Project>(&p).ok()).map(|p| p.grpc).unwrap_or_default();
+            let Some(root) = discover::find_project_root(&dc.path) else {
+                return;
+            };
+            let cfg = discover::project_file(&root)
+                .and_then(|p| load_strict::<crate::config::Project>(&p).ok())
+                .map(|p| p.grpc)
+                .unwrap_or_default();
             match crate::engine::grpc::Source::from_config(&root, &cfg) {
                 Ok(src @ crate::engine::grpc::Source::Protos { .. }) => {
-                    let msgs: Vec<String> = g.outgoing().iter().map(|m| m.to_string()).filter(|m| !has_var(m)).collect();
+                    let msgs: Vec<String> = g
+                        .outgoing()
+                        .iter()
+                        .map(|m| m.to_string())
+                        .filter(|m| !has_var(m))
+                        .collect();
                     match crate::engine::grpc::check_offline(&g.method, &msgs, &src) {
                         Ok(info) => {
-                            if !info.client_streaming && g.messages.as_ref().is_some_and(|m| m.len() != 1) {
-                                push("grpc-message", format!("{} 是{}方法，只能发一条消息：写 message", g.method, info.kind_label()));
+                            if !info.client_streaming
+                                && g.messages.as_ref().is_some_and(|m| m.len() != 1)
+                            {
+                                push(
+                                    "grpc-message",
+                                    format!(
+                                        "{} 是{}方法，只能发一条消息：写 message",
+                                        g.method,
+                                        info.kind_label()
+                                    ),
+                                );
                             }
                         }
                         Err(e) => push("grpc-proto", format!("{e:#}")),
@@ -489,7 +617,9 @@ fn check_protocol(case: &TestCase, dc: &DiscoveredCase, file: &str, issues: &mut
                 Err(e) => push("grpc-proto", format!("{e:#}")),
             }
         }
-        Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => check_ui(case, &mut push),
+        Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+            check_ui(case, &mut push)
+        }
         Protocol::Ws => {
             let w = case.ws.as_ref().unwrap();
             if !has_var(&w.url) {
@@ -540,7 +670,11 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
         _ if case.vnc.is_some() => {
             let v = case.vnc.as_ref().unwrap();
             if v.host.trim().is_empty() {
-                push("vnc-host", "vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]".into());
+                push(
+                    "vnc-host",
+                    "vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]"
+                        .into(),
+                );
             }
             (UiKind::Vnc, &v.steps, &v.on_fail)
         }
@@ -548,12 +682,25 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             let u = w.url.trim();
             if u.is_empty() {
                 push("web-url", "web.url 不能为空：写要打开的页面地址".into());
-            } else if !has_var(u) && !["http://", "https://", "file://", "about:", "data:"].iter().any(|p| u.to_ascii_lowercase().starts_with(p)) {
-                push("web-url", format!("web.url 写完整地址（http:// 或 https:// 开头），实际 {u}"));
+            } else if !has_var(u)
+                && !["http://", "https://", "file://", "about:", "data:"]
+                    .iter()
+                    .any(|p| u.to_ascii_lowercase().starts_with(p))
+            {
+                push(
+                    "web-url",
+                    format!("web.url 写完整地址（http:// 或 https:// 开头），实际 {u}"),
+                );
             }
             if let Some(v) = &w.viewport {
                 if v.width < 200 || v.height < 200 || v.width > 7680 || v.height > 4320 {
-                    push("web-viewport", format!("web.viewport {}×{} 不合理（宽高 200 ~ 7680）", v.width, v.height));
+                    push(
+                        "web-viewport",
+                        format!(
+                            "web.viewport {}×{} 不合理（宽高 200 ~ 7680）",
+                            v.width, v.height
+                        ),
+                    );
                 }
             }
             (UiKind::Web, &w.steps, &w.on_fail)
@@ -561,12 +708,28 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
         (_, Some(a), _) => {
             let app = a.app.trim();
             if app.is_empty() {
-                push("android-app", "android.app 不能为空：写应用包名，如 com.example.shop".into());
-            } else if !has_var(app) && (!app.contains('.') || app.contains(char::is_whitespace) || app.contains('/')) {
-                push("android-app", format!("android.app 写应用包名（如 com.example.shop），实际 {app}"));
+                push(
+                    "android-app",
+                    "android.app 不能为空：写应用包名，如 com.example.shop".into(),
+                );
+            } else if !has_var(app)
+                && (!app.contains('.') || app.contains(char::is_whitespace) || app.contains('/'))
+            {
+                push(
+                    "android-app",
+                    format!("android.app 写应用包名（如 com.example.shop），实际 {app}"),
+                );
             }
             if a.attach == Some(true) {
-                let conflict: Vec<&str> = [("activity", a.activity.is_some()), ("apk", a.apk.is_some()), ("clearData", a.clear_data.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect();
+                let conflict: Vec<&str> = [
+                    ("activity", a.activity.is_some()),
+                    ("apk", a.apk.is_some()),
+                    ("clearData", a.clear_data.is_some()),
+                ]
+                .into_iter()
+                .filter(|(_, on)| *on)
+                .map(|(k, _)| k)
+                .collect();
                 if !conflict.is_empty() {
                     push("android-attach", format!("android.attach 接管设备当前界面（不启动、不安装、不清数据），不能同时写 {}", conflict.join(" / ")));
                 }
@@ -578,7 +741,10 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 push("desktop-app", "desktop.app 不能为空：写应用名称（如 TextEdit）或 bundle ID（如 com.apple.TextEdit）".into());
             }
             if d.window.as_deref().is_some_and(|w| w.trim().is_empty()) {
-                push("desktop-window", "desktop.window 不能为空：写窗口标题里的一段文字，或删掉这一项".into());
+                push(
+                    "desktop-window",
+                    "desktop.window 不能为空：写窗口标题里的一段文字，或删掉这一项".into(),
+                );
             }
             (UiKind::Desktop, &d.steps, &d.on_fail)
         }
@@ -594,29 +760,57 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
     };
     // 屏幕文字识别（ocr）相关的写法检查：普通步骤的定位与 capture 里的定位共用
     let lint_ocr = |l: &Locator, at: &str, push: &mut dyn FnMut(&'static str, String)| {
-        let primary: Vec<&str> = [("role", l.role.is_some()), ("label", l.label.is_some()), ("text", l.text.is_some()), ("placeholder", l.placeholder.is_some()), ("testId", l.test_id.is_some()), ("css", l.css.is_some()), ("id", l.id.is_some()), ("desc", l.desc.is_some())]
-            .into_iter()
-            .filter(|(_, on)| *on)
-            .map(|(k, _)| k)
-            .collect();
+        let primary: Vec<&str> = [
+            ("role", l.role.is_some()),
+            ("label", l.label.is_some()),
+            ("text", l.text.is_some()),
+            ("placeholder", l.placeholder.is_some()),
+            ("testId", l.test_id.is_some()),
+            ("css", l.css.is_some()),
+            ("id", l.id.is_some()),
+            ("desc", l.desc.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(k, _)| k)
+        .collect();
         if let Some(ocr) = &l.ocr {
             if !primary.is_empty() || l.name.is_some() {
                 push("ui-locator", format!("{at}：ocr 是按屏幕上识别到的文字找，不能和 {} 同时写（按界面结构找的定位）——二选一", primary.iter().copied().chain(l.name.is_some().then_some("name")).collect::<Vec<_>>().join("、")));
             }
             if ocr.trim().is_empty() {
-                push("ui-locator", format!("{at}：ocr 不能为空：写屏幕上看到的文字，或 \"*\" 取区域内的全部文字"));
+                push(
+                    "ui-locator",
+                    format!("{at}：ocr 不能为空：写屏幕上看到的文字，或 \"*\" 取区域内的全部文字"),
+                );
             }
             if l.attr.is_some() {
-                push("ui-locator", format!("{at}：attr 是界面结构节点的属性，ocr 找到的文字没有"));
+                push(
+                    "ui-locator",
+                    format!("{at}：attr 是界面结构节点的属性，ocr 找到的文字没有"),
+                );
             }
             if l.value.is_some() {
-                push("ui-locator", format!("{at}：value 是输入框的值，ocr 找到的文字没有；要核对文字内容用 hasText"));
+                push(
+                    "ui-locator",
+                    format!(
+                        "{at}：value 是输入框的值，ocr 找到的文字没有；要核对文字内容用 hasText"
+                    ),
+                );
             }
-            if let Some(s) = l.state.filter(|s| !matches!(s, crate::config::UiState::Visible | crate::config::UiState::Hidden)) {
+            if let Some(s) = l.state.filter(|s| {
+                !matches!(
+                    s,
+                    crate::config::UiState::Visible | crate::config::UiState::Hidden
+                )
+            }) {
                 push("ui-locator", format!("{at}：ocr 只能判断文字出现或消失（state: visible / hidden），不能判断「{}」", s.label()));
             }
             if l.fuzzy.is_some_and(|f| f > 5) {
-                push("ui-locator", format!("{at}：fuzzy 最大 5：容错太多会匹配到不相关的文字"));
+                push(
+                    "ui-locator",
+                    format!("{at}：fuzzy 最大 5：容错太多会匹配到不相关的文字"),
+                );
             }
             if l.min_confidence.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
                 push("ui-locator", format!("{at}：minConfidence 取 0~1"));
@@ -629,40 +823,104 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 }
                 Some(crate::config::RegionRef::Name(n)) if !case.regions.contains_key(n) => {
                     let known: Vec<&str> = case.regions.keys().map(String::as_str).collect();
-                    let hint = if known.is_empty() { "用例顶层还没有 regions".to_string() } else { format!("已定义：{}", known.join("、")) };
+                    let hint = if known.is_empty() {
+                        "用例顶层还没有 regions".to_string()
+                    } else {
+                        format!("已定义：{}", known.join("、"))
+                    };
                     push("ui-locator", format!("{at}：region「{n}」没有定义（{hint}）：在用例顶层写 \"regions\": {{ \"{n}\": {{ \"x\": 0, \"y\": 0, \"w\": 1, \"h\": 0.1 }} }}"));
                 }
                 _ => {}
             }
         } else {
-            let stray: Vec<&str> = [("region", l.region.is_some()), ("row", l.row.is_some()), ("fuzzy", l.fuzzy.is_some()), ("minConfidence", l.min_confidence.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect();
-            if !stray.is_empty() {
-                push("ui-locator", format!("{at}：{} 只能和 ocr 一起写", stray.join(" / ")));
-            }
-        }
-        if l.count.is_some_and(|c| c.is_empty()) {
-            push("ui-locator", format!("{at}：count 的比较里至少写 gt / gte / lt / lte 其中一个（或直接写个数）"));
-        }
-    };
-    let lint_locator = |l: &Locator, at: &str, condition: bool, push: &mut dyn FnMut(&'static str, String)| {
-        let primary: Vec<&str> = [("role", l.role.is_some()), ("label", l.label.is_some()), ("text", l.text.is_some()), ("placeholder", l.placeholder.is_some()), ("testId", l.test_id.is_some()), ("css", l.css.is_some()), ("id", l.id.is_some()), ("desc", l.desc.is_some())]
+            let stray: Vec<&str> = [
+                ("region", l.region.is_some()),
+                ("row", l.row.is_some()),
+                ("fuzzy", l.fuzzy.is_some()),
+                ("minConfidence", l.min_confidence.is_some()),
+            ]
             .into_iter()
             .filter(|(_, on)| *on)
             .map(|(k, _)| k)
             .collect();
+            if !stray.is_empty() {
+                push(
+                    "ui-locator",
+                    format!("{at}：{} 只能和 ocr 一起写", stray.join(" / ")),
+                );
+            }
+        }
+        if l.count.is_some_and(|c| c.is_empty()) {
+            push(
+                "ui-locator",
+                format!("{at}：count 的比较里至少写 gt / gte / lt / lte 其中一个（或直接写个数）"),
+            );
+        }
+    };
+    let lint_locator = |l: &Locator,
+                        at: &str,
+                        condition: bool,
+                        push: &mut dyn FnMut(&'static str, String)| {
+        let primary: Vec<&str> = [
+            ("role", l.role.is_some()),
+            ("label", l.label.is_some()),
+            ("text", l.text.is_some()),
+            ("placeholder", l.placeholder.is_some()),
+            ("testId", l.test_id.is_some()),
+            ("css", l.css.is_some()),
+            ("id", l.id.is_some()),
+            ("desc", l.desc.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(k, _)| k)
+        .collect();
         // Android 的 id + text 组合是常见写法（同 id 的列表项按文字区分），其余只写一种
         let combo_ok = kind != UiKind::Web && primary.len() == 2 && primary.contains(&"id");
         if primary.len() > 1 && !combo_ok {
-            push("ui-locator", format!("{at}：定位只写一种（{}），需要更精确时用 nth / exact / hasText", primary.join("、")));
+            push(
+                "ui-locator",
+                format!(
+                    "{at}：定位只写一种（{}），需要更精确时用 nth / exact / hasText",
+                    primary.join("、")
+                ),
+            );
         }
         lint_ocr(l, at, push);
         if l.name.is_some() && l.role.is_none() {
             push("ui-locator", format!("{at}：name 要和 role 一起写（{{\"role\": \"button\", \"name\": \"登录\"}}）；只按文字找写 text"));
         }
         let wrong: Vec<&str> = match kind {
-            UiKind::Android => [("css", l.css.is_some()), ("testId", l.test_id.is_some()), ("placeholder", l.placeholder.is_some()), ("url", l.url.is_some()), ("title", l.title.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
-            UiKind::Web => [("id", l.id.is_some()), ("desc", l.desc.is_some()), ("activity", l.activity.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
-            UiKind::Desktop => [("css", l.css.is_some()), ("testId", l.test_id.is_some()), ("url", l.url.is_some()), ("activity", l.activity.is_some())].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect(),
+            UiKind::Android => [
+                ("css", l.css.is_some()),
+                ("testId", l.test_id.is_some()),
+                ("placeholder", l.placeholder.is_some()),
+                ("url", l.url.is_some()),
+                ("title", l.title.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(k, _)| k)
+            .collect(),
+            UiKind::Web => [
+                ("id", l.id.is_some()),
+                ("desc", l.desc.is_some()),
+                ("activity", l.activity.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(k, _)| k)
+            .collect(),
+            UiKind::Desktop => [
+                ("css", l.css.is_some()),
+                ("testId", l.test_id.is_some()),
+                ("url", l.url.is_some()),
+                ("activity", l.activity.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(k, _)| k)
+            .collect(),
             // 远程桌面没有界面结构：只能按屏幕文字找
             UiKind::Vnc => [
                 ("role", l.role.is_some()),
@@ -683,34 +941,85 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             .collect(),
         };
         if !wrong.is_empty() {
-            push("ui-locator", format!("{at}：{} 用例不能写 {}（{} 用 {locator_hint}）", side, wrong.join("、"), side));
+            push(
+                "ui-locator",
+                format!(
+                    "{at}：{} 用例不能写 {}（{} 用 {locator_hint}）",
+                    side,
+                    wrong.join("、"),
+                    side
+                ),
+            );
         }
-        let cond: Vec<&str> = [("url", l.url.is_some()), ("title", l.title.is_some()), ("activity", l.activity.is_some()), ("state", l.state.is_some()), ("count", l.count.is_some()), ("value", l.value.is_some())]
-            .into_iter()
-            .filter(|(_, on)| *on)
-            .map(|(k, _)| k)
-            .collect();
+        let cond: Vec<&str> = [
+            ("url", l.url.is_some()),
+            ("title", l.title.is_some()),
+            ("activity", l.activity.is_some()),
+            ("state", l.state.is_some()),
+            ("count", l.count.is_some()),
+            ("value", l.value.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(k, _)| k)
+        .collect();
         if condition {
             if !l.has_target() && l.url.is_none() && l.title.is_none() && l.activity.is_none() {
-                push("ui-locator", format!("{at}：写要等待 / 验证的元素（role+name / label / text …）或页面条件（{}）", match kind { UiKind::Android => "activity", UiKind::Web => "url / title", UiKind::Desktop => "title（窗口标题）", UiKind::Vnc => "title（桌面名称）" }));
+                push(
+                    "ui-locator",
+                    format!(
+                        "{at}：写要等待 / 验证的元素（role+name / label / text …）或页面条件（{}）",
+                        match kind {
+                            UiKind::Android => "activity",
+                            UiKind::Web => "url / title",
+                            UiKind::Desktop => "title（窗口标题）",
+                            UiKind::Vnc => "title（桌面名称）",
+                        }
+                    ),
+                );
             }
-            if !l.has_target() && (l.state.is_some() || l.count.is_some() || l.value.is_some() || l.has_text.is_some()) {
-                push("ui-locator", format!("{at}：state / count / value / hasText 是对元素的要求，要同时写元素定位"));
+            if !l.has_target()
+                && (l.state.is_some()
+                    || l.count.is_some()
+                    || l.value.is_some()
+                    || l.has_text.is_some())
+            {
+                push(
+                    "ui-locator",
+                    format!(
+                        "{at}：state / count / value / hasText 是对元素的要求，要同时写元素定位"
+                    ),
+                );
             }
         } else {
             if !l.has_target() {
-                push("ui-locator", format!("{at}：写要操作的元素（{locator_hint}）"));
+                push(
+                    "ui-locator",
+                    format!("{at}：写要操作的元素（{locator_hint}）"),
+                );
             }
             if !cond.is_empty() {
-                push("ui-locator", format!("{at}：{} 只能写在 waitFor / expect 里", cond.join("、")));
+                push(
+                    "ui-locator",
+                    format!("{at}：{} 只能写在 waitFor / expect 里", cond.join("、")),
+                );
             }
         }
         if l.attr.is_some() || l.regex.is_some() {
-            push("ui-locator", format!("{at}：attr / regex 只能写在 capture 里"));
+            push(
+                "ui-locator",
+                format!("{at}：attr / regex 只能写在 capture 里"),
+            );
         }
     };
     // repeat / if 里的子步骤展平后逐个检查（位置写成「android.steps 第 3 步 repeat 里的第 1 步」）
-    fn collect<'a>(prefix: &str, steps: &'a [crate::config::UiStep], depth: usize, in_loop: bool, out: &mut Vec<(String, &'a crate::config::UiStep, usize, bool)>) {
+    fn collect<'a>(
+        prefix: &str,
+        steps: &'a [crate::config::UiStep],
+        depth: usize,
+        in_loop: bool,
+        out: &mut Vec<(String, &'a crate::config::UiStep, usize, bool)>,
+    ) {
         for (i, step) in steps.iter().enumerate() {
             let at = format!("{prefix}第 {} 步", i + 1);
             out.push((at.clone(), step, depth, in_loop));
@@ -718,8 +1027,20 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 collect(&format!("{at} repeat 里的"), &r.steps, depth + 1, true, out);
             }
             if let Some(b) = &step.if_ {
-                collect(&format!("{at} if.then 里的"), &b.then, depth + 1, in_loop, out);
-                collect(&format!("{at} if.else 里的"), &b.else_, depth + 1, in_loop, out);
+                collect(
+                    &format!("{at} if.then 里的"),
+                    &b.then,
+                    depth + 1,
+                    in_loop,
+                    out,
+                );
+                collect(
+                    &format!("{at} if.else 里的"),
+                    &b.else_,
+                    depth + 1,
+                    in_loop,
+                    out,
+                );
             }
         }
     }
@@ -728,27 +1049,64 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
     // 失败回调：只能写 notify（此时界面可能已经不可用），写法检查同普通步骤
     for (i, st) in on_fail.iter().enumerate() {
         if st.action() != Some(crate::config::UiAction::Notify) {
-            push("ui-step", format!("{key}.onFail 第 {} 步：失败回调里只能写 notify（通知）", i + 1));
+            push(
+                "ui-step",
+                format!(
+                    "{key}.onFail 第 {} 步：失败回调里只能写 notify（通知）",
+                    i + 1
+                ),
+            );
         }
     }
     collect(&format!("{key}.onFail "), on_fail, 0, false, &mut flat);
     for (at, step, depth, in_loop) in flat {
         let Some(a) = step.action() else {
-            let list = kind.actions().iter().map(|a| a.key(kind)).collect::<Vec<_>>().join(" / ");
+            let list = kind
+                .actions()
+                .iter()
+                .map(|a| a.key(kind))
+                .collect::<Vec<_>>()
+                .join(" / ");
             if step.actions().is_empty() {
                 push("ui-step", format!("{at}没有动作：写 {list} 其中一个"));
             } else {
-                push("ui-step", format!("{at}写了多个动作（{}）：每一步只做一件事，拆成多步", step.actions().iter().map(|a| a.key(kind)).collect::<Vec<_>>().join("、")));
+                push(
+                    "ui-step",
+                    format!(
+                        "{at}写了多个动作（{}）：每一步只做一件事，拆成多步",
+                        step.actions()
+                            .iter()
+                            .map(|a| a.key(kind))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                );
             }
             continue;
         };
         if !a.supported(kind) {
-            let ok = kind.actions().iter().map(|a| a.key(kind)).collect::<Vec<_>>().join(" / ");
-            push("ui-step", format!("{at}：{} 不能用在 {side} 用例里（{side} 可用：{ok}）", a.key(kind)));
+            let ok = kind
+                .actions()
+                .iter()
+                .map(|a| a.key(kind))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            push(
+                "ui-step",
+                format!(
+                    "{at}：{} 不能用在 {side} 用例里（{side} 可用：{ok}）",
+                    a.key(kind)
+                ),
+            );
             continue;
         }
         if let Some(l) = step.locator() {
-            lint_locator(l, &at, matches!(a, UiAction::WaitFor | UiAction::Expect | UiAction::If), push);
+            lint_locator(
+                l,
+                &at,
+                matches!(a, UiAction::WaitFor | UiAction::Expect | UiAction::If),
+                push,
+            );
         }
         if let Some(Err(why)) = step.wait.as_ref().map(|w| w.check()) {
             push("ui-step", format!("{at}：{why}"));
@@ -762,10 +1120,16 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
             }
             for (name, values) in &r.cycle {
                 if values.is_empty() {
-                    push("ui-step", format!("{at}：repeat 的 cycle「{name}」没有值：写成 [\"a\", \"b\"]"));
+                    push(
+                        "ui-step",
+                        format!("{at}：repeat 的 cycle「{name}」没有值：写成 [\"a\", \"b\"]"),
+                    );
                 }
                 if !name.chars().all(|c| c.is_alphanumeric() || c == '_') || name.is_empty() {
-                    push("ui-step", format!("{at}：repeat 的 cycle 变量名「{name}」只能是字母、数字、下划线"));
+                    push(
+                        "ui-step",
+                        format!("{at}：repeat 的 cycle 变量名「{name}」只能是字母、数字、下划线"),
+                    );
                 }
                 if name == r.var_name() {
                     push("ui-step", format!("{at}：repeat 的 cycle 变量「{name}」和轮次变量重名，改一个（var 可以换名字）"));
@@ -775,41 +1139,90 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 push("ui-step", format!("{at}：repeat 里没有步骤：写 steps"));
             }
             if depth >= crate::config::Repeat::MAX_DEPTH {
-                push("ui-step", format!("{at}：repeat / if 嵌套太深（最多 {} 层）", crate::config::Repeat::MAX_DEPTH));
+                push(
+                    "ui-step",
+                    format!(
+                        "{at}：repeat / if 嵌套太深（最多 {} 层）",
+                        crate::config::Repeat::MAX_DEPTH
+                    ),
+                );
             }
             if let Some(u) = &r.until {
                 lint_locator(u, &format!("{at} until"), true, push);
             }
             if let Some(v) = &r.var {
-                if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || v.starts_with(|c: char| c.is_ascii_digit()) {
+                if v.is_empty()
+                    || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || v.starts_with(|c: char| c.is_ascii_digit())
+                {
                     push("ui-step", format!("{at}：repeat.var「{v}」要写成变量名（字母 / 数字 / 下划线，不以数字开头），如 \"i\""));
                 }
             }
         }
         if let Some(b) = &step.if_ {
             if b.then.is_empty() && b.else_.is_empty() {
-                push("ui-step", format!("{at}：if 没有要执行的步骤：写 then 或 else"));
+                push(
+                    "ui-step",
+                    format!("{at}：if 没有要执行的步骤：写 then 或 else"),
+                );
             }
             if depth >= crate::config::Repeat::MAX_DEPTH {
-                push("ui-step", format!("{at}：repeat / if 嵌套太深（最多 {} 层）", crate::config::Repeat::MAX_DEPTH));
+                push(
+                    "ui-step",
+                    format!(
+                        "{at}：repeat / if 嵌套太深（最多 {} 层）",
+                        crate::config::Repeat::MAX_DEPTH
+                    ),
+                );
             }
         }
         if step.break_.is_some() && !in_loop {
-            push("ui-step", format!("{at}：break 只能写在 repeat 里面（用来提前结束循环）"));
+            push(
+                "ui-step",
+                format!("{at}：break 只能写在 repeat 里面（用来提前结束循环）"),
+            );
         }
         if let Some(n) = &step.notify {
             if n.message().trim().is_empty() {
-                push("ui-step", format!("{at}：notify 要写通知内容，如 {{\"notify\": \"{{{{date}}}} 有号\"}}"));
+                push(
+                    "ui-step",
+                    format!("{at}：notify 要写通知内容，如 {{\"notify\": \"{{{{date}}}} 有号\"}}"),
+                );
             }
-            if let Some(message) = n.webhook().and_then(|w| webhook_problem(w, &format!("{at}：notify.webhook"))) {
+            if let Some(message) = n
+                .webhook()
+                .and_then(|w| webhook_problem(w, &format!("{at}：notify.webhook")))
+            {
                 push("ui-step", message);
             }
         }
-        if !step.capture.is_empty() && matches!(a, UiAction::Repeat | UiAction::If | UiAction::Notify | UiAction::Break) {
-            push("ui-step", format!("{at}：capture 不能写在 {} 上，写在循环 / 分支里面的步骤上", a.key(kind)));
+        if !step.capture.is_empty()
+            && matches!(
+                a,
+                UiAction::Repeat | UiAction::If | UiAction::Notify | UiAction::Break
+            )
+        {
+            push(
+                "ui-step",
+                format!(
+                    "{at}：capture 不能写在 {} 上，写在循环 / 分支里面的步骤上",
+                    a.key(kind)
+                ),
+            );
         }
         match (a, &step.value) {
-            (UiAction::Fill | UiAction::Select, None) => push("ui-step", format!("{at}：{} 要写 value（{}）", a.key(kind), if a == UiAction::Fill { "要填的内容" } else { "选项文字或值" })),
+            (UiAction::Fill | UiAction::Select, None) => push(
+                "ui-step",
+                format!(
+                    "{at}：{} 要写 value（{}）",
+                    a.key(kind),
+                    if a == UiAction::Fill {
+                        "要填的内容"
+                    } else {
+                        "选项文字或值"
+                    }
+                ),
+            ),
             (UiAction::Fill | UiAction::Select, Some(_)) => {}
             (_, Some(_)) => push("ui-step", format!("{at}：value 只用于 fill / select")),
             _ => {}
@@ -830,12 +1243,18 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
         }
         if let Some(d) = step.swipe.as_deref() {
             if !matches!(d, "up" | "down" | "left" | "right") {
-                push("ui-step", format!("{at}：swipe 写 up / down / left / right（手指移动的方向）"));
+                push(
+                    "ui-step",
+                    format!("{at}：swipe 写 up / down / left / right（手指移动的方向）"),
+                );
             }
         }
         if let Some(name) = &step.screenshot {
             if name.trim().is_empty() {
-                push("ui-step", format!("{at}：screenshot 写这张截图的名字（如 \"下单成功\"）"));
+                push(
+                    "ui-step",
+                    format!("{at}：screenshot 写这张截图的名字（如 \"下单成功\"）"),
+                );
             }
         }
         for (name, src) in &step.capture {
@@ -858,12 +1277,18 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 }
                 CaptureSource::Element(l) => {
                     if !l.has_target() {
-                        push("capture-source", format!("{at} capture.{name}：写要取值的元素定位"));
+                        push(
+                            "capture-source",
+                            format!("{at} capture.{name}：写要取值的元素定位"),
+                        );
                     }
                     lint_ocr(l, &format!("{at} capture.{name}"), push);
                     if let Some(re) = &l.regex {
                         if let Err(e) = regex::Regex::new(re) {
-                            push("capture-source", format!("{at} capture.{name}：regex 写法有误：{e}"));
+                            push(
+                                "capture-source",
+                                format!("{at} capture.{name}：regex 写法有误：{e}"),
+                            );
                         }
                     }
                 }
@@ -875,7 +1300,13 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
 /// expect / capture 的写法：路径、运算符、来源；expectStatus 与 expect.status 不能同时写
 fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) {
     let mut push = |rule: &'static str, message: String| {
-        issues.push(ValidationIssue { file: file.to_string(), level: "error", rule, message, fixable: false });
+        issues.push(ValidationIssue {
+            file: file.to_string(),
+            level: "error",
+            rule,
+            message,
+            fixable: false,
+        });
     };
     if let Some(e) = &case.expect {
         if e.status.is_some() && case.expect_status.is_some() {
@@ -886,28 +1317,43 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
                 push("expect-path", format!("expect.body：{err}"));
             }
             for err in crate::expect::lint_matcher(want) {
-                push("expect-matcher", format!("expect.body.{path}：{err}（codebaby guide expect）"));
+                push(
+                    "expect-matcher",
+                    format!("expect.body.{path}：{err}（codebaby guide expect）"),
+                );
             }
         }
         for (name, want) in &e.headers {
             for err in crate::expect::lint_matcher(want) {
-                push("expect-matcher", format!("expect.headers.{name}：{err}（codebaby guide expect）"));
+                push(
+                    "expect-matcher",
+                    format!("expect.headers.{name}：{err}（codebaby guide expect）"),
+                );
             }
         }
     }
     for (name, from) in &case.capture {
         match from.as_str() {
-            None => push("capture-source", format!("capture.{name} 必须是字符串：响应体路径（如 data.token）或 header:名称")),
+            None => push(
+                "capture-source",
+                format!("capture.{name} 必须是字符串：响应体路径（如 data.token）或 header:名称"),
+            ),
             Some(f) if f.starts_with("header:") => {
                 if f["header:".len()..].trim().is_empty() {
-                    push("capture-source", format!("capture.{name}：header: 后面要写响应头名称"));
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：header: 后面要写响应头名称"),
+                    );
                 }
             }
             Some(f) => {
                 if let Some(err) = crate::expect::lint_path(f) {
                     push("capture-source", format!("capture.{name}：{err}"));
                 } else if f.contains('*') {
-                    push("capture-source", format!("capture.{name}：捕获路径不能包含 [*]，请写具体下标"));
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：捕获路径不能包含 [*]，请写具体下标"),
+                    );
                 }
             }
         }
@@ -960,12 +1406,23 @@ pub fn scan_var_writes(src: &str) -> Vec<String> {
 /// 固定在其他环境的流程不算（它们的变量属于那个环境）。CLI `validate`（不带路径）、`verify`、桌面端校验面板共用
 pub fn project_scope(root: &Path, env: &str) -> Vec<std::path::PathBuf> {
     let collections = root.join("collections");
-    let mut targets = vec![if collections.is_dir() { collections.clone() } else { root.to_path_buf() }];
+    let mut targets = vec![if collections.is_dir() {
+        collections.clone()
+    } else {
+        root.to_path_buf()
+    }];
     let project = discover::project_file(root).and_then(|pf| load_strict::<Project>(&pf).ok());
-    for wf in project.iter().flat_map(|p| p.workflows.values()).filter(|w| w.env.as_deref().is_none_or(|e| e == env)) {
+    for wf in project
+        .iter()
+        .flat_map(|p| p.workflows.values())
+        .filter(|w| w.env.as_deref().is_none_or(|e| e == env))
+    {
         for step in &wf.steps {
             let target = root.join(&step.run);
-            if !target.starts_with(&collections) && target.exists() && !targets.iter().any(|t| target.starts_with(t)) {
+            if !target.starts_with(&collections)
+                && target.exists()
+                && !targets.iter().any(|t| target.starts_with(t))
+            {
                 targets.push(target);
             }
         }
@@ -983,7 +1440,11 @@ pub fn validate_file(path: &Path, env_name: &str) -> Result<Vec<ValidationIssue>
     // 否则 collections 之外的用例永远「没有问题」
     let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let mut scope = vec![root.join("collections")];
-    if let Some(top) = target.strip_prefix(&canon_root).ok().and_then(|rel| rel.components().next()) {
+    if let Some(top) = target
+        .strip_prefix(&canon_root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+    {
         let top = root.join(top.as_os_str());
         if top.is_dir() && !scope.contains(&top) {
             scope.push(top);
@@ -994,7 +1455,11 @@ pub fn validate_file(path: &Path, env_name: &str) -> Result<Vec<ValidationIssue>
     Ok(all
         .into_iter()
         // 问题路径相对项目根（与进程工作目录无关）
-        .filter(|i| std::fs::canonicalize(root.join(&i.file)).map(|f| f == target).unwrap_or(false))
+        .filter(|i| {
+            std::fs::canonicalize(root.join(&i.file))
+                .map(|f| f == target)
+                .unwrap_or(false)
+        })
         .collect())
 }
 
@@ -1010,34 +1475,70 @@ mod tests {
         let check = |body: &str| -> Vec<String> {
             let case = dir.path().join("collections/demo/09-ui.json");
             std::fs::write(&case, body).unwrap();
-            validate_file(&case, "dev").unwrap().into_iter().map(|i| format!("{}: {}", i.rule, i.message)).collect()
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
         };
-        let case = |step: &str| format!(r#"{{"android": {{"app": "com.tencent.mm", "attach": true, "steps": [{step}]}}}}"#);
+        let case = |step: &str| {
+            format!(
+                r#"{{"android": {{"app": "com.tencent.mm", "attach": true, "steps": [{step}]}}}}"#
+            )
+        };
         // 正确的写法没有问题
         assert!(check(&case(r#"{"expect": {"ocr": "已约满", "region": {"x": 0, "y": 0.1, "w": 1, "h": 0.1}, "count": {"gte": 1}}}, {"tap": {"ocr": "预约", "row": "张三", "fuzzy": 1}}, {"expect": {"ocr": "*", "hasText": "院区"}, "capture": {"fee": {"ocr": "挂号费", "regex": "\\d+"}}}"#)).is_empty());
         // ocr 不能和结构定位混写
         let r = check(&case(r#"{"tap": {"ocr": "预约", "text": "预约"}}"#));
-        assert!(r.iter().any(|m| m.contains("ocr 是按屏幕上识别到的文字找")), "{r:?}");
+        assert!(
+            r.iter().any(|m| m.contains("ocr 是按屏幕上识别到的文字找")),
+            "{r:?}"
+        );
         // 只写 region / row / fuzzy / minConfidence 而没有 ocr
-        let r = check(&case(r#"{"expect": {"text": "预约", "region": {"x": 0, "y": 0, "w": 1, "h": 1}, "fuzzy": 1}}"#));
-        assert!(r.iter().any(|m| m.contains("region / fuzzy 只能和 ocr 一起写")), "{r:?}");
+        let r = check(&case(
+            r#"{"expect": {"text": "预约", "region": {"x": 0, "y": 0, "w": 1, "h": 1}, "fuzzy": 1}}"#,
+        ));
+        assert!(
+            r.iter()
+                .any(|m| m.contains("region / fuzzy 只能和 ocr 一起写")),
+            "{r:?}"
+        );
         // 区域越界、state 不适用（schema 管不到的，靠这里检查）
-        let r = check(&case(r#"{"expect": {"ocr": "a", "region": {"x": 0.5, "y": 0, "w": 0.8, "h": 1}, "state": "checked"}}"#));
+        let r = check(&case(
+            r#"{"expect": {"ocr": "a", "region": {"x": 0.5, "y": 0, "w": 0.8, "h": 1}, "state": "checked"}}"#,
+        ));
         for want in ["region 区域超出了屏幕", "ocr 只能判断文字出现或消失"] {
             assert!(r.iter().any(|m| m.contains(want)), "{want}: {r:?}");
         }
         // 容错太大、置信度超范围：schema 先拦住
-        let r = check(&case(r#"{"expect": {"ocr": "a", "fuzzy": 9, "minConfidence": 2}}"#));
-        assert!(r.iter().all(|m| m.starts_with("schema")) && r.len() == 2, "{r:?}");
+        let r = check(&case(
+            r#"{"expect": {"ocr": "a", "fuzzy": 9, "minConfidence": 2}}"#,
+        ));
+        assert!(
+            r.iter().all(|m| m.starts_with("schema")) && r.len() == 2,
+            "{r:?}"
+        );
         // capture 里同样检查
-        let r = check(&case(r#"{"wait": 1, "capture": {"x": {"ocr": "a", "text": "b"}}}"#));
-        assert!(r.iter().any(|m| m.contains("capture.x") && m.contains("ocr 是按屏幕上识别到的文字找")), "{r:?}");
+        let r = check(&case(
+            r#"{"wait": 1, "capture": {"x": {"ocr": "a", "text": "b"}}}"#,
+        ));
+        assert!(
+            r.iter()
+                .any(|m| m.contains("capture.x") && m.contains("ocr 是按屏幕上识别到的文字找")),
+            "{r:?}"
+        );
         // 空的 count 比较：schema 先拦住
         let r = check(&case(r#"{"expect": {"ocr": "a", "count": {}}}"#));
         assert!(r.iter().any(|m| m.starts_with("schema")), "{r:?}");
         // attach 不能和 activity / apk / clearData 同时写
-        let r = check(r#"{"android": {"app": "com.tencent.mm", "attach": true, "clearData": true, "activity": ".A", "steps": []}}"#);
-        assert!(r.iter().any(|m| m.contains("android-attach") && m.contains("activity / clearData")), "{r:?}");
+        let r = check(
+            r#"{"android": {"app": "com.tencent.mm", "attach": true, "clearData": true, "activity": ".A", "steps": []}}"#,
+        );
+        assert!(
+            r.iter()
+                .any(|m| m.contains("android-attach") && m.contains("activity / clearData")),
+            "{r:?}"
+        );
     }
 
     /// 项目不在进程工作目录下时，单文件校验仍能拿到该文件的问题（Desktop 从任意目录启动）
@@ -1051,7 +1552,8 @@ mod tests {
         let rules: Vec<&str> = issues.iter().map(|i| i.rule).collect();
         assert!(rules.contains(&"undefined-var"), "{rules:?}");
         assert!(rules.contains(&"script-syntax"), "{rules:?}");
-        let clean = validate_file(&dir.path().join("collections/demo/01-health.json"), "dev").unwrap();
+        let clean =
+            validate_file(&dir.path().join("collections/demo/01-health.json"), "dev").unwrap();
         assert!(clean.is_empty(), "{clean:?}");
     }
 
@@ -1070,10 +1572,14 @@ mod tests {
         let rules: Vec<&str> = issues.iter().map(|i| i.rule).collect();
         assert_eq!(rules, ["undefined-var", "expect-matcher"], "{issues:?}");
         assert!(issues[0].message.contains("nope") && issues[1].message.contains("是不是想写 len"));
-        assert!(validate_file(&fx.join("01-login.json"), "dev").unwrap().is_empty());
+        assert!(validate_file(&fx.join("01-login.json"), "dev")
+            .unwrap()
+            .is_empty());
         // 集合配置文件也在范围内
         std::fs::write(fx.join("collection.json"), r#"{"oops":1}"#).unwrap();
-        assert!(!validate_file(&fx.join("collection.json"), "dev").unwrap().is_empty());
+        assert!(!validate_file(&fx.join("collection.json"), "dev")
+            .unwrap()
+            .is_empty());
     }
 
     /// 数据驱动行定义的变量对本用例可见：不应报未定义
@@ -1103,7 +1609,10 @@ mod tests {
         )
         .unwrap();
         let issues = validate_file(&case, "dev").unwrap();
-        assert!(issues.iter().any(|i| i.rule == "multipart-file"), "{issues:?}");
+        assert!(
+            issues.iter().any(|i| i.rule == "multipart-file"),
+            "{issues:?}"
+        );
         std::fs::create_dir_all(dir.path().join("collections/demo/fixtures")).unwrap();
         std::fs::write(dir.path().join("collections/demo/fixtures/a.txt"), "hi").unwrap();
         let issues = validate_file(&case, "dev").unwrap();
@@ -1115,7 +1624,11 @@ mod tests {
     fn local_override_vars_are_defined() {
         let dir = tempfile::tempdir().unwrap();
         crate::scaffold::init_project(dir.path()).unwrap();
-        std::fs::write(dir.path().join("envs/dev.local.json"), r#"{"vars":{"token":{"value":"x","secret":true}}}"#).unwrap();
+        std::fs::write(
+            dir.path().join("envs/dev.local.json"),
+            r#"{"vars":{"token":{"value":"x","secret":true}}}"#,
+        )
+        .unwrap();
         let case = dir.path().join("collections/demo/03-me.json");
         std::fs::write(&case, r#"{"request":{"method":"GET","url":"{{baseUrl}}/me","headers":{"Authorization":"Bearer {{token}}"}}}"#).unwrap();
         let issues = validate_file(&case, "dev").unwrap();
@@ -1128,14 +1641,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::scaffold::init_project(dir.path()).unwrap();
         let issues = validate_paths(&[dir.path().join("collections")], "staging").unwrap();
-        let missing = issues.iter().find(|i| i.rule == "env-missing").expect("应报 env-missing");
+        let missing = issues
+            .iter()
+            .find(|i| i.rule == "env-missing")
+            .expect("应报 env-missing");
         assert_eq!(missing.level, "error");
         assert_eq!(missing.file, "envs/staging.json");
-        assert!(validate_paths(&[dir.path().join("collections")], "dev").unwrap().iter().all(|i| i.rule != "env-missing"));
+        assert!(validate_paths(&[dir.path().join("collections")], "dev")
+            .unwrap()
+            .iter()
+            .all(|i| i.rule != "env-missing"));
     }
 
-    fn issue(file: &str, level: &'static str, rule: &'static str, fixable: bool) -> ValidationIssue {
-        ValidationIssue { file: file.into(), level, rule, message: format!("{rule} 的说明"), fixable }
+    fn issue(
+        file: &str,
+        level: &'static str,
+        rule: &'static str,
+        fixable: bool,
+    ) -> ValidationIssue {
+        ValidationIssue {
+            file: file.into(),
+            level,
+            rule,
+            message: format!("{rule} 的说明"),
+            fixable,
+        }
     }
 
     #[test]
@@ -1150,14 +1680,25 @@ mod tests {
         assert_eq!(issues.iter().filter(|i| i.is_style()).count(), 2);
         let brief = ai_brief(&issues, "dev");
         // 只交代 AI 要改的（fmt --fix 能改的、真问题都不在里面），按文件分组
-        assert!(brief.contains("collections/a.json\n- [long-js-test]"), "{brief}");
-        assert!(!brief.contains("prefer-expect") && !brief.contains("undefined-var") && !brief.contains("schema"), "{brief}");
+        assert!(
+            brief.contains("collections/a.json\n- [long-js-test]"),
+            "{brief}"
+        );
+        assert!(
+            !brief.contains("prefer-expect")
+                && !brief.contains("undefined-var")
+                && !brief.contains("schema"),
+            "{brief}"
+        );
         assert!(brief.contains("codebaby validate -e dev"), "{brief}");
         assert!(ai_brief(&issues[1..], "").is_empty());
         assert!(ai_brief(&issues[..1], "").contains("`codebaby validate`"));
         // 「复制给 AI」只有一份：有待改的 = 指令 + 速查；没有 = 速查
         let full = ai_prompt(&issues, "dev");
-        assert!(full.starts_with("请修改") && full.contains("写法速查") && full.contains("## 5 个概念"), "{full}");
+        assert!(
+            full.starts_with("请修改") && full.contains("写法速查") && full.contains("## 5 个概念"),
+            "{full}"
+        );
         assert_eq!(ai_prompt(&issues[1..], "dev"), crate::guide::quickstart());
     }
 }

@@ -4,20 +4,20 @@
 //! 读写全部走 core::varstore，与 `codebaby vars` / `vars set` 同一实现。
 use crate::dialogs;
 use crate::vars_editor::{VarsEditor, VarsEditorEvent};
+use codebaby_core::varstore::{self, VarScope, VarsMatrix};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     tab::{Tab, TabBar},
     tag::Tag,
     tooltip::Tooltip,
-    v_flex,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context, Entity,
+    EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
-use codebaby_core::varstore::{self, VarScope, VarsMatrix};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -61,7 +61,9 @@ impl VarsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|_| VarsEditor::new(true));
-        let subs = vec![cx.subscribe(&editor, |this, _, _: &VarsEditorEvent, cx| this.refresh_dirty(cx))];
+        let subs = vec![cx.subscribe(&editor, |this, _, _: &VarsEditorEvent, cx| {
+            this.refresh_dirty(cx)
+        })];
         let mut this = Self {
             root,
             current_env,
@@ -99,8 +101,17 @@ impl VarsPanel {
         match varstore::matrix(&self.root) {
             Ok(m) => {
                 // 只列当前环境的层：其他环境的变量要先切换到那个环境再编辑
-                let mut scopes: Vec<VarScope> = m.columns.iter().map(|c| c.scope.clone()).filter(|s| in_env(s, &self.current_env)).collect();
-                if let Some(a) = self.active.as_ref().filter(|a| in_env(a, &self.current_env)) {
+                let mut scopes: Vec<VarScope> = m
+                    .columns
+                    .iter()
+                    .map(|c| c.scope.clone())
+                    .filter(|s| in_env(s, &self.current_env))
+                    .collect();
+                if let Some(a) = self
+                    .active
+                    .as_ref()
+                    .filter(|a| in_env(a, &self.current_env))
+                {
                     if !scopes.contains(a) {
                         scopes.push(a.clone());
                     }
@@ -114,7 +125,13 @@ impl VarsPanel {
     }
 
     /// 运行环境变化：正在编辑的环境层换成新环境的同一层（未保存的修改先保存），标签只剩新环境的
-    pub fn set_env(&mut self, current_env: String, default_env: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_env(
+        &mut self,
+        current_env: String,
+        default_env: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.default_env = default_env;
         if current_env == self.current_env {
             cx.notify();
@@ -175,14 +192,21 @@ impl VarsPanel {
             None => Map::new(),
         };
         let original = self.original.clone();
-        self.editor.update(cx, |e, cx| e.load(Some(&original), window, cx));
+        self.editor
+            .update(cx, |e, cx| e.load(Some(&original), window, cx));
         self.dirty = false;
         self.refresh_hints(cx);
         cx.notify();
     }
 
     /// 在某层新增变量（如用例中未定义的变量），预填变量名并聚焦值
-    pub fn add_var(&mut self, scope: VarScope, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_var(
+        &mut self,
+        scope: VarScope,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active.as_ref() != Some(&scope) {
             if self.dirty {
                 // 不静默丢弃：先切过去（会弹确认），新增由用户在目标层完成
@@ -193,7 +217,8 @@ impl VarsPanel {
         }
         let exists = self.original.contains_key(&name);
         if !exists {
-            self.editor.update(cx, |e, cx| e.add_named(name, window, cx));
+            self.editor
+                .update(cx, |e, cx| e.add_named(name, window, cx));
         }
     }
 
@@ -217,7 +242,9 @@ impl VarsPanel {
     }
 
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(scope) = self.active.clone() else { return true };
+        let Some(scope) = self.active.clone() else {
+            return true;
+        };
         if !self.dirty {
             return true;
         }
@@ -285,7 +312,14 @@ impl VarsPanel {
             Some(VarScope::Collection(_)) => Some(3),
             None => None,
         };
-        let chain = ["项目", "环境", "本机覆盖", "集合（浅 → 深）", "数据驱动", "运行时捕获"];
+        let chain = [
+            "项目",
+            "环境",
+            "本机覆盖",
+            "集合（浅 → 深）",
+            "数据驱动",
+            "运行时捕获",
+        ];
         v_flex()
             .px_4()
             .py_2()
@@ -296,27 +330,54 @@ impl VarsPanel {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Icon::new(if self.active.is_some() { IconName::Settings2 } else { IconName::LayoutDashboard }).small())
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        Icon::new(if self.active.is_some() {
+                            IconName::Settings2
+                        } else {
+                            IconName::LayoutDashboard
+                        })
+                        .small(),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
                     .when_some(file, |this, f| {
-                        this.child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(f))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(muted)
+                                .child(f),
+                        )
                     })
-                    .when(self.dirty, |this| this.child(Tag::warning().outline().xsmall().child("未保存"))),
+                    .when(self.dirty, |this| {
+                        this.child(Tag::warning().outline().xsmall().child("未保存"))
+                    }),
             )
             .child(div().text_xs().text_color(muted).child(desc))
             .child(
-                h_flex().gap_1().text_xs().children(chain.iter().enumerate().flat_map(|(ix, name)| {
-                    let active = level == Some(ix);
-                    let chip = div()
-                        .px_1p5()
-                        .rounded(cx.theme().radius)
-                        .when(active, |d| d.bg(cx.theme().primary).text_color(cx.theme().primary_foreground))
-                        .when(!active, |d| d.text_color(muted))
-                        .child(*name)
-                        .into_any_element();
-                    let sep = (ix + 1 < chain.len()).then(|| div().text_color(muted).child("<").into_any_element());
-                    std::iter::once(chip).chain(sep)
-                })),
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .children(chain.iter().enumerate().flat_map(|(ix, name)| {
+                        let active = level == Some(ix);
+                        let chip = div()
+                            .px_1p5()
+                            .rounded(cx.theme().radius)
+                            .when(active, |d| {
+                                d.bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
+                            })
+                            .when(!active, |d| d.text_color(muted))
+                            .child(*name)
+                            .into_any_element();
+                        let sep = (ix + 1 < chain.len())
+                            .then(|| div().text_color(muted).child("<").into_any_element());
+                        std::iter::once(chip).chain(sep)
+                    })),
             )
     }
 
@@ -328,7 +389,9 @@ impl VarsPanel {
         let cli = match &self.active {
             Some(VarScope::Project) => Some("codebaby vars set <名称> <值> --project".to_string()),
             Some(VarScope::Env(n)) => Some(format!("codebaby vars set <名称> <值> -e {n}")),
-            Some(VarScope::Collection(d)) => Some(format!("codebaby vars set <名称> <值> --collection {d}")),
+            Some(VarScope::Collection(d)) => {
+                Some(format!("codebaby vars set <名称> <值> --collection {d}"))
+            }
             Some(VarScope::Local(n)) => Some(format!("codebaby vars set <名称> <值> --local {n}")),
             None => Some("codebaby vars".to_string()),
         };
@@ -398,7 +461,12 @@ impl VarsPanel {
 
     fn render_matrix(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(m) = &self.matrix else {
-            return div().p_4().text_xs().text_color(cx.theme().danger).children(self.error.clone()).into_any_element();
+            return div()
+                .p_4()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .children(self.error.clone())
+                .into_any_element();
         };
         if m.rows.is_empty() {
             return div()
@@ -410,9 +478,17 @@ impl VarsPanel {
         }
         let muted = cx.theme().muted_foreground;
         // 只展示项目 / 当前环境（含本机覆盖）/ 集合这几层：其他环境此刻不生效
-        let shown: Vec<usize> = (0..m.columns.len()).filter(|&i| in_env(&m.columns[i].scope, &self.current_env)).collect();
-        let current_col = m.columns.iter().position(|c| c.scope == VarScope::Env(self.current_env.clone()));
-        let local_col = m.columns.iter().position(|c| c.scope == VarScope::Local(self.current_env.clone()));
+        let shown: Vec<usize> = (0..m.columns.len())
+            .filter(|&i| in_env(&m.columns[i].scope, &self.current_env))
+            .collect();
+        let current_col = m
+            .columns
+            .iter()
+            .position(|c| c.scope == VarScope::Env(self.current_env.clone()));
+        let local_col = m
+            .columns
+            .iter()
+            .position(|c| c.scope == VarScope::Local(self.current_env.clone()));
         let col_w = px(170.);
         let head = h_flex()
             .px_2()
@@ -422,22 +498,39 @@ impl VarsPanel {
             .text_color(cx.theme().table_head_foreground)
             .bg(cx.theme().table_head)
             .child(div().w(px(160.)).flex_shrink_0().child("变量"))
-            .children(m.columns.iter().enumerate().filter(|(ix, _)| shown.contains(ix)).map(|(ix, c)| {
-                let current = Some(ix) == current_col || Some(ix) == local_col;
-                let label = if current { format!("{} · 当前", c.label) } else { c.label.clone() };
-                div()
-                    .w(col_w)
-                    .flex_shrink_0()
-                    .when(current, |d| d.text_color(cx.theme().primary).font_weight(FontWeight::SEMIBOLD))
-                    .child(label)
-            }))
+            .children(
+                m.columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(ix, _)| shown.contains(ix))
+                    .map(|(ix, c)| {
+                        let current = Some(ix) == current_col || Some(ix) == local_col;
+                        let label = if current {
+                            format!("{} · 当前", c.label)
+                        } else {
+                            c.label.clone()
+                        };
+                        div()
+                            .w(col_w)
+                            .flex_shrink_0()
+                            .when(current, |d| {
+                                d.text_color(cx.theme().primary)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(label)
+                    }),
+            )
             .child(div().w(px(110.)).flex_shrink_0().child("运行时捕获"))
             .child(div().flex_1().child("引用"));
         let rows = m.rows.iter().enumerate().map(|(rix, r)| {
             // 当前环境下（不计集合，集合只对其下用例生效）实际生效的层
-            let effective = [local_col, current_col, Some(0)].into_iter().flatten().find(|&i| r.cells.get(i).is_some_and(Option::is_some));
+            let effective = [local_col, current_col, Some(0)]
+                .into_iter()
+                .flatten()
+                .find(|&i| r.cells.get(i).is_some_and(Option::is_some));
             // 当前环境下没有任何一层定义（其他环境定义了也不算）
-            let undefined = shown.iter().all(|&i| r.cells[i].is_none()) && r.runtime_writers.is_empty();
+            let undefined =
+                shown.iter().all(|&i| r.cells[i].is_none()) && r.runtime_writers.is_empty();
             h_flex()
                 .px_2()
                 .py_1()
@@ -453,53 +546,79 @@ impl VarsPanel {
                         .when(undefined, |d| d.text_color(cx.theme().danger))
                         .child(r.name.clone()),
                 )
-                .children(m.columns.iter().enumerate().filter(|(cix, _)| shown.contains(cix)).map(|(cix, col)| {
-                    let scope = col.scope.clone();
-                    let name = r.name.clone();
-                    let (text, defined) = match &r.cells[cix] {
-                        Some(d) => (d.display(&r.name), true),
-                        None => ("＋".to_string(), false),
-                    };
-                    div()
-                        .id(("var-cell", rix * 1000 + cix))
-                        .w(col_w)
-                        .flex_shrink_0()
-                        .px_1()
-                        .rounded(cx.theme().radius)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(cx.theme().table_hover))
-                        .map(|d| match (defined, effective == Some(cix)) {
-                            (true, true) => d.font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().foreground),
-                            (true, false) => d.text_color(muted),
-                            (false, _) => d.text_color(muted.opacity(0.5)),
-                        })
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(if defined { "点击编辑这一层" } else { "点击在这一层新增" }).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if defined {
-                                this.select(Some(scope.clone()), window, cx);
-                            } else {
-                                this.add_var(scope.clone(), name.clone(), window, cx);
-                            }
-                        }))
-                        .child(text)
-                }))
+                .children(
+                    m.columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(cix, _)| shown.contains(cix))
+                        .map(|(cix, col)| {
+                            let scope = col.scope.clone();
+                            let name = r.name.clone();
+                            let (text, defined) = match &r.cells[cix] {
+                                Some(d) => (d.display(&r.name), true),
+                                None => ("＋".to_string(), false),
+                            };
+                            div()
+                                .id(("var-cell", rix * 1000 + cix))
+                                .w(col_w)
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(cx.theme().radius)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(cx.theme().table_hover))
+                                .map(|d| match (defined, effective == Some(cix)) {
+                                    (true, true) => d
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground),
+                                    (true, false) => d.text_color(muted),
+                                    (false, _) => d.text_color(muted.opacity(0.5)),
+                                })
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if defined {
+                                        "点击编辑这一层"
+                                    } else {
+                                        "点击在这一层新增"
+                                    })
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if defined {
+                                        this.select(Some(scope.clone()), window, cx);
+                                    } else {
+                                        this.add_var(scope.clone(), name.clone(), window, cx);
+                                    }
+                                }))
+                                .child(text)
+                        }),
+                )
                 .child(
                     div()
                         .w(px(110.))
                         .flex_shrink_0()
-                        .text_color(if r.runtime_writers.is_empty() { muted } else { cx.theme().warning })
-                        .child(if r.runtime_writers.is_empty() { "—".to_string() } else { format!("{} 处写入", r.runtime_writers.len()) }),
+                        .text_color(if r.runtime_writers.is_empty() {
+                            muted
+                        } else {
+                            cx.theme().warning
+                        })
+                        .child(if r.runtime_writers.is_empty() {
+                            "—".to_string()
+                        } else {
+                            format!("{} 处写入", r.runtime_writers.len())
+                        }),
                 )
-                .child(div().flex_1().text_color(if undefined { cx.theme().danger } else { muted }).child(match (undefined, r.used_by.len()) {
-                    (true, n) => format!("未定义 · {n} 个用例引用"),
-                    (false, 0) => "未被引用".to_string(),
-                    (false, n) => format!("{n} 个用例"),
-                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(if undefined { cx.theme().danger } else { muted })
+                        .child(match (undefined, r.used_by.len()) {
+                            (true, n) => format!("未定义 · {n} 个用例引用"),
+                            (false, 0) => "未被引用".to_string(),
+                            (false, n) => format!("{n} 个用例"),
+                        }),
+                )
         });
         v_flex().child(head).children(rows).into_any_element()
     }
@@ -511,14 +630,21 @@ impl Render for VarsPanel {
         labels.extend(self.scopes.iter().map(|s| self.tab_label(s)));
         let selected = match &self.active {
             None => 0,
-            Some(a) => self.scopes.iter().position(|s| s == a).map(|i| i + 1).unwrap_or(0),
+            Some(a) => self
+                .scopes
+                .iter()
+                .position(|s| s == a)
+                .map(|i| i + 1)
+                .unwrap_or(0),
         };
         let body: AnyElement = match &self.active {
             None => self.render_matrix(cx),
             Some(_) => v_flex()
                 .gap_2()
                 .child(self.editor.clone())
-                .when_some(self.error.clone(), |this, e| this.child(div().text_xs().text_color(cx.theme().danger).child(e)))
+                .when_some(self.error.clone(), |this, e| {
+                    this.child(div().text_xs().text_color(cx.theme().danger).child(e))
+                })
                 .into_any_element(),
         };
         v_flex()
@@ -531,7 +657,11 @@ impl Render for VarsPanel {
                         .selected_index(selected)
                         .children(labels.into_iter().map(|l| Tab::new().label(l)))
                         .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                            let scope = if *ix == 0 { None } else { this.scopes.get(ix - 1).cloned() };
+                            let scope = if *ix == 0 {
+                                None
+                            } else {
+                                this.scopes.get(ix - 1).cloned()
+                            };
                             this.select(scope, window, cx);
                         })),
                 ),
@@ -547,7 +677,12 @@ impl Render for VarsPanel {
                     .p_4()
                     .child(body),
             )
-            .child(div().border_t_1().border_color(cx.theme().border).child(self.render_toolbar(cx)))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(self.render_toolbar(cx)),
+            )
     }
 }
 
@@ -561,7 +696,9 @@ fn in_env(scope: &VarScope, env: &str) -> bool {
 
 /// 某层变量与其他层的关系提示
 fn hints_for(m: &VarsMatrix, active: &VarScope) -> HashMap<String, SharedString> {
-    let Some(ai) = m.columns.iter().position(|c| &c.scope == active) else { return HashMap::new() };
+    let Some(ai) = m.columns.iter().position(|c| &c.scope == active) else {
+        return HashMap::new();
+    };
     let mut out = HashMap::new();
     for r in &m.rows {
         if r.cells.get(ai).is_none_or(Option::is_none) {
@@ -587,7 +724,11 @@ fn hints_for(m: &VarsMatrix, active: &VarScope) -> HashMap<String, SharedString>
                 VarScope::Project => "项目".to_string(),
                 other => other.label(),
             };
-            if ix < ai { lower.push(short) } else { higher.push(short) }
+            if ix < ai {
+                lower.push(short)
+            } else {
+                higher.push(short)
+            }
         }
         let mut parts = vec![];
         if !lower.is_empty() {

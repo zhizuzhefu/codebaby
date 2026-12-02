@@ -39,7 +39,9 @@ impl VarScope {
             VarScope::Project => "项目".into(),
             VarScope::Env(name) => format!("环境 {name}"),
             VarScope::Local(name) => format!("本机 {name}"),
-            VarScope::Collection(dir) => format!("集合 {}", dir.strip_prefix("collections/").unwrap_or(dir)),
+            VarScope::Collection(dir) => {
+                format!("集合 {}", dir.strip_prefix("collections/").unwrap_or(dir))
+            }
         }
     }
 
@@ -47,12 +49,19 @@ impl VarScope {
     pub fn of_file(rel: &str) -> Option<Self> {
         if rel == discover::PROJECT_FILE {
             Some(VarScope::Project)
-        } else if let Some(name) = rel.strip_prefix("envs/").and_then(|n| n.strip_suffix(crate::config::LOCAL_SUFFIX)) {
+        } else if let Some(name) = rel
+            .strip_prefix("envs/")
+            .and_then(|n| n.strip_suffix(crate::config::LOCAL_SUFFIX))
+        {
             (!name.contains('/')).then(|| VarScope::Local(name.to_string()))
-        } else if let Some(name) = rel.strip_prefix("envs/").and_then(|n| n.strip_suffix(".json")) {
+        } else if let Some(name) = rel
+            .strip_prefix("envs/")
+            .and_then(|n| n.strip_suffix(".json"))
+        {
             (!name.contains('/')).then(|| VarScope::Env(name.to_string()))
         } else {
-            rel.strip_suffix("/collection.json").map(|d| VarScope::Collection(d.to_string()))
+            rel.strip_suffix("/collection.json")
+                .map(|d| VarScope::Collection(d.to_string()))
         }
     }
 
@@ -125,8 +134,10 @@ fn load_doc(file: &Path) -> Result<Value> {
     if !file.exists() {
         return Ok(json!({}));
     }
-    let text = std::fs::read_to_string(file).with_context(|| format!("读取失败: {}", file.display()))?;
-    let doc: Value = serde_json::from_str(&text).with_context(|| format!("JSON 解析失败: {}", file.display()))?;
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("读取失败: {}", file.display()))?;
+    let doc: Value = serde_json::from_str(&text)
+        .with_context(|| format!("JSON 解析失败: {}", file.display()))?;
     if !doc.is_object() {
         bail!("{} 不是 JSON 对象", file.display());
     }
@@ -139,20 +150,34 @@ pub fn read(root: &Path, scope: &VarScope) -> Result<Vec<(String, VarDef)>> {
     Ok(doc
         .get("vars")
         .and_then(Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), VarDef::decode(v))).collect())
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), VarDef::decode(v)))
+                .collect()
+        })
         .unwrap_or_default())
 }
 
 /// 某层变量表的原始 JSON（保留数字 / 布尔等原始类型，供编辑器原样写回）
 pub fn read_raw(root: &Path, scope: &VarScope) -> Result<Map<String, Value>> {
     let doc = load_doc(&scope.file(root))?;
-    Ok(doc.get("vars").and_then(Value::as_object).cloned().unwrap_or_default())
+    Ok(doc
+        .get("vars")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default())
 }
 
-fn write_vars(root: &Path, scope: &VarScope, edit: impl FnOnce(&mut Map<String, Value>)) -> Result<PathBuf> {
+fn write_vars(
+    root: &Path,
+    scope: &VarScope,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<PathBuf> {
     let file = scope.file(root);
     match scope {
-        VarScope::Env(name) if !file.exists() => bail!("环境不存在: {name}（先 codebaby new env {name}）"),
+        VarScope::Env(name) if !file.exists() => {
+            bail!("环境不存在: {name}（先 codebaby new env {name}）")
+        }
         VarScope::Local(name) => {
             if !crate::config::env_path(root, name).exists() {
                 bail!("环境不存在: {name}（本机覆盖只能叠加在已有环境上）");
@@ -163,7 +188,9 @@ fn write_vars(root: &Path, scope: &VarScope, edit: impl FnOnce(&mut Map<String, 
     }
     let mut doc = load_doc(&file)?;
     let obj = doc.as_object_mut().expect("load_doc 保证对象");
-    let vars = obj.entry("vars").or_insert_with(|| Value::Object(Map::new()));
+    let vars = obj
+        .entry("vars")
+        .or_insert_with(|| Value::Object(Map::new()));
     if !vars.is_object() {
         *vars = Value::Object(Map::new());
     }
@@ -171,7 +198,8 @@ fn write_vars(root: &Path, scope: &VarScope, edit: impl FnOnce(&mut Map<String, 
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::fsx::write(&file, scope.canonical(&doc)).with_context(|| format!("写入失败: {}", file.display()))?;
+    crate::fsx::write(&file, scope.canonical(&doc))
+        .with_context(|| format!("写入失败: {}", file.display()))?;
     Ok(file)
 }
 
@@ -190,7 +218,9 @@ pub fn set(root: &Path, scope: &VarScope, name: &str, def: &VarDef) -> Result<Pa
 pub fn write_all(root: &Path, scope: &VarScope, vars: Map<String, Value>) -> Result<PathBuf> {
     for (name, v) in &vars {
         let ok = match v {
-            Value::Object(o) => o.keys().all(|k| matches!(k.as_str(), "value" | "secret" | "from" | "name")),
+            Value::Object(o) => o
+                .keys()
+                .all(|k| matches!(k.as_str(), "value" | "secret" | "from" | "name")),
             Value::Array(_) => false,
             _ => true,
         };
@@ -205,7 +235,9 @@ pub fn write_all(root: &Path, scope: &VarScope, vars: Map<String, Value>) -> Res
 pub fn unset(root: &Path, scope: &VarScope, name: &str) -> Result<bool> {
     let mut existed = false;
     if scope.file(root).exists() {
-        write_vars(root, scope, |vars| existed = vars.shift_remove(name).is_some())?;
+        write_vars(root, scope, |vars| {
+            existed = vars.shift_remove(name).is_some()
+        })?;
     }
     Ok(existed)
 }
@@ -244,7 +276,9 @@ pub struct VarsMatrix {
 impl VarsMatrix {
     /// 被引用但任何层（含运行时捕获）都没有定义的变量
     pub fn undefined(&self) -> impl Iterator<Item = &VarRow> {
-        self.rows.iter().filter(|r| r.cells.iter().all(Option::is_none) && r.runtime_writers.is_empty())
+        self.rows
+            .iter()
+            .filter(|r| r.cells.iter().all(Option::is_none) && r.runtime_writers.is_empty())
     }
 }
 
@@ -260,7 +294,11 @@ pub fn matrix(root: &Path) -> Result<VarsMatrix> {
         }
     }
     let mut collection_scopes = vec![];
-    for e in walkdir::WalkDir::new(root.join("collections")).sort_by_file_name().into_iter().flatten() {
+    for e in walkdir::WalkDir::new(root.join("collections"))
+        .sort_by_file_name()
+        .into_iter()
+        .flatten()
+    {
         if e.file_name() == "collection.json" {
             let dir = e.path().parent().unwrap_or(root);
             let rel = rel_of(root, dir);
@@ -281,30 +319,51 @@ pub fn matrix(root: &Path) -> Result<VarsMatrix> {
                 .or_insert_with(|| empty_row(&name, width))
                 .cells[ix] = Some(def);
         }
-        columns.push(VarColumn { label: scope.label(), file: rel_of(root, &scope.file(root)), scope: scope.clone() });
+        columns.push(VarColumn {
+            label: scope.label(),
+            file: rel_of(root, &scope.file(root)),
+            scope: scope.clone(),
+        });
     }
 
     for (name, writers) in crate::inspect::runtime_writers(root) {
-        rows.entry(name.clone()).or_insert_with(|| empty_row(&name, width)).runtime_writers = writers;
+        rows.entry(name.clone())
+            .or_insert_with(|| empty_row(&name, width))
+            .runtime_writers = writers;
     }
     for dc in discover::discover(&[root.join("collections")]).unwrap_or_default() {
-        let Ok(case) = load_strict::<TestCase>(&dc.path) else { continue };
+        let Ok(case) = load_strict::<TestCase>(&dc.path) else {
+            continue;
+        };
         for name in crate::inspect::case_references(&case, &dc.chain).0 {
-            let r = rows.entry(name.clone()).or_insert_with(|| empty_row(&name, width));
+            let r = rows
+                .entry(name.clone())
+                .or_insert_with(|| empty_row(&name, width));
             if !r.used_by.contains(&dc.rel) {
                 r.used_by.push(dc.rel.clone());
             }
         }
     }
-    Ok(VarsMatrix { columns, rows: rows.into_values().collect() })
+    Ok(VarsMatrix {
+        columns,
+        rows: rows.into_values().collect(),
+    })
 }
 
 fn empty_row(name: &str, width: usize) -> VarRow {
-    VarRow { name: name.to_string(), cells: vec![None; width], runtime_writers: vec![], used_by: vec![] }
+    VarRow {
+        name: name.to_string(),
+        cells: vec![None; width],
+        runtime_writers: vec![],
+        used_by: vec![],
+    }
 }
 
 fn rel_of(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -326,13 +385,23 @@ mod tests {
         set(root, &dev, "home", &VarDef::FromEnv(Some("HOME".into()))).unwrap();
         set(root, &dev, "baseUrl", &VarDef::Plain("http://x".into())).unwrap();
         let vars = read(root, &dev).unwrap();
-        assert_eq!(vars[0], ("baseUrl".into(), VarDef::Plain("http://x".into())), "覆盖保留原位置");
+        assert_eq!(
+            vars[0],
+            ("baseUrl".into(), VarDef::Plain("http://x".into())),
+            "覆盖保留原位置"
+        );
         assert_eq!(vars[1].1, VarDef::Secret("s3cr3t".into()));
         assert_eq!(vars[2].1, VarDef::FromEnv(Some("HOME".into())));
         assert!(unset(root, &dev, "token").unwrap());
         assert!(!unset(root, &dev, "token").unwrap());
         assert!(set(root, &dev, "bad name", &VarDef::Plain(String::new())).is_err());
-        assert!(set(root, &VarScope::Env("nope".into()), "a", &VarDef::Plain("1".into())).is_err());
+        assert!(set(
+            root,
+            &VarScope::Env("nope".into()),
+            "a",
+            &VarDef::Plain("1".into())
+        )
+        .is_err());
     }
 
     #[test]
@@ -341,20 +410,35 @@ mod tests {
         let root = dir.path();
         let col = VarScope::Collection("collections/demo".into());
         set(root, &col, "baseUrl", &VarDef::Plain("http://col".into())).unwrap();
-        set(root, &VarScope::Project, "region", &VarDef::Plain("cn".into())).unwrap();
+        set(
+            root,
+            &VarScope::Project,
+            "region",
+            &VarDef::Plain("cn".into()),
+        )
+        .unwrap();
         let m = matrix(root).unwrap();
         let labels: Vec<&str> = m.columns.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["项目", "环境 dev", "环境 prod", "集合 demo"]);
         let base = m.rows.iter().find(|r| r.name == "baseUrl").unwrap();
         assert!(base.cells[0].is_none());
-        assert_eq!(base.cells[1], Some(VarDef::Plain("http://localhost:8080".into())));
+        assert_eq!(
+            base.cells[1],
+            Some(VarDef::Plain("http://localhost:8080".into()))
+        );
         assert_eq!(base.cells[3], Some(VarDef::Plain("http://col".into())));
         assert_eq!(base.used_by.len(), 2, "两个示例用例都引用 baseUrl");
         let token = m.rows.iter().find(|r| r.name == "token").unwrap();
         assert_eq!(token.runtime_writers, ["collections/demo/02-login.json"]);
         assert_eq!(m.undefined().count(), 0);
-        assert_eq!(VarScope::of_file("collections/demo/collection.json"), Some(col));
-        assert_eq!(VarScope::of_file("envs/dev.json"), Some(VarScope::Env("dev".into())));
+        assert_eq!(
+            VarScope::of_file("collections/demo/collection.json"),
+            Some(col)
+        );
+        assert_eq!(
+            VarScope::of_file("envs/dev.json"),
+            Some(VarScope::Env("dev".into()))
+        );
     }
 
     /// 本机覆盖：写入时自动 gitignore；运行时覆盖环境同名变量；不出现在环境列表里
@@ -364,11 +448,35 @@ mod tests {
         let root = dir.path();
         crate::scaffold::init_project(root).unwrap();
         std::fs::write(root.join(".gitignore"), ".codebaby/\n").unwrap();
-        assert!(set(root, &VarScope::Local("nope".into()), "t", &VarDef::Plain("x".into())).is_err(), "只能叠加在已有环境上");
-        set(root, &VarScope::Local("dev".into()), "token", &VarDef::Secret("s3cr3t".into())).unwrap();
-        set(root, &VarScope::Local("dev".into()), "baseUrl", &VarDef::Plain("http://127.0.0.1:7001".into())).unwrap();
+        assert!(
+            set(
+                root,
+                &VarScope::Local("nope".into()),
+                "t",
+                &VarDef::Plain("x".into())
+            )
+            .is_err(),
+            "只能叠加在已有环境上"
+        );
+        set(
+            root,
+            &VarScope::Local("dev".into()),
+            "token",
+            &VarDef::Secret("s3cr3t".into()),
+        )
+        .unwrap();
+        set(
+            root,
+            &VarScope::Local("dev".into()),
+            "baseUrl",
+            &VarDef::Plain("http://127.0.0.1:7001".into()),
+        )
+        .unwrap();
         assert!(crate::scaffold::local_env_ignored(root));
-        assert_eq!(crate::config::list_envs(root), vec!["dev".to_string(), "prod".to_string()]);
+        assert_eq!(
+            crate::config::list_envs(root),
+            vec!["dev".to_string(), "prod".to_string()]
+        );
         let env = crate::config::load_env(root, "dev").unwrap().unwrap();
         assert_eq!(env.vars["baseUrl"].value, "http://127.0.0.1:7001");
         assert!(env.vars["token"].secret);
@@ -376,7 +484,18 @@ mod tests {
         assert!(ctx.secret_values.contains(&"s3cr3t".to_string()));
         let m = matrix(root).unwrap();
         let cols: Vec<String> = m.columns.iter().map(|c| c.file.clone()).collect();
-        assert_eq!(&cols[..4], ["codebaby.json", "envs/dev.json", "envs/dev.local.json", "envs/prod.json"]);
-        assert_eq!(VarScope::of_file("envs/dev.local.json"), Some(VarScope::Local("dev".into())));
+        assert_eq!(
+            &cols[..4],
+            [
+                "codebaby.json",
+                "envs/dev.json",
+                "envs/dev.local.json",
+                "envs/prod.json"
+            ]
+        );
+        assert_eq!(
+            VarScope::of_file("envs/dev.local.json"),
+            Some(VarScope::Local("dev".into()))
+        );
     }
 }

@@ -7,7 +7,10 @@ pub use event::{CancelToken, EventHook, RunEvent};
 pub use ui::ArtifactsDir;
 
 use crate::config::case::append_query;
-use crate::config::{enabled_kv, load_strict, BodySpec, Collection, MultipartValue, Project, Protocol, TestCase, WsAction};
+use crate::config::{
+    enabled_kv, load_strict, BodySpec, Collection, MultipartValue, Project, Protocol, TestCase,
+    WsAction,
+};
 use crate::cookies::CookieJar;
 use crate::engine::{CurlTransport, FormPart, PartValue, ResolvedRequest, Response, Transport};
 use crate::script::{QuickJsHost, ReqData, RespData, ScriptHost, TestOutcome};
@@ -65,7 +68,9 @@ pub fn status_text(protocol: Protocol, status: u16, responded: bool) -> String {
         (_, false) => "-".into(),
         (Protocol::Grpc, true) => crate::config::protocols::grpc_code_name(status),
         (Protocol::Web, true) if status > 0 => status.to_string(),
-        (Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc, true) => "完成".into(),
+        (Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc, true) => {
+            "完成".into()
+        }
         _ => status.to_string(),
     }
 }
@@ -90,10 +95,23 @@ struct Exchanged {
 
 /// 响应是否为二进制（图片 / 文件下载等）：按 Content-Type，或内容不是合法 UTF-8
 pub fn is_binary(headers: &[(String, String)], body: &[u8]) -> bool {
-    let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
-    let binary_ct = ["image/", "audio/", "video/", "application/octet-stream", "application/pdf", "application/zip", "application/gzip", "font/"]
+    let ct = headers
         .iter()
-        .any(|p| ct.starts_with(p))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let binary_ct = [
+        "image/",
+        "audio/",
+        "video/",
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+        "application/gzip",
+        "font/",
+    ]
+    .iter()
+    .any(|p| ct.starts_with(p))
         && !ct.starts_with("image/svg");
     binary_ct || std::str::from_utf8(body).is_err()
 }
@@ -150,7 +168,9 @@ impl CaseResult {
 
     /// 拿到了响应（gRPC 的 OK 是 0，不能用 status 是否为 0 判断）
     pub fn responded(&self) -> bool {
-        self.response_snapshot.is_some() || self.full_response.is_some() || (matches!(self.protocol, Protocol::Http | Protocol::Ws) && self.status > 0)
+        self.response_snapshot.is_some()
+            || self.full_response.is_some()
+            || (matches!(self.protocol, Protocol::Http | Protocol::Ws) && self.status > 0)
     }
 
     /// 状态列文字：200 / 101 / OK / NOT_FOUND；没有响应时为 -
@@ -221,18 +241,24 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn is_empty(&self) -> bool {
-        self.vars.is_empty() && self.cookies.is_empty() && self.storage.is_empty() && self.users.is_empty()
+        self.vars.is_empty()
+            && self.cookies.is_empty()
+            && self.storage.is_empty()
+            && self.users.is_empty()
     }
 
     /// 后来者覆盖：同名变量 / 同一 Cookie / 同一站点的网页存储以 other 为准
     pub fn merge(&mut self, other: &SessionState) {
-        self.vars.extend(other.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.vars
+            .extend(other.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.cookies.merge(&other.cookies);
-        self.storage.extend(other.storage.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.storage
+            .extend(other.storage.iter().map(|(k, v)| (k.clone(), v.clone())));
         for (name, u) in &other.users {
             let mine = self.users.entry(name.clone()).or_default();
             mine.cookies.merge(&u.cookies);
-            mine.storage.extend(u.storage.iter().map(|(k, v)| (k.clone(), v.clone())));
+            mine.storage
+                .extend(u.storage.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
     }
 }
@@ -289,7 +315,10 @@ impl Runner {
     /// 当前会话状态（运行结束后回传给 Desktop 会话）：以默认用户为主，不管此刻正以谁的身份在跑
     pub fn state(&self) -> SessionState {
         let mut users = self.parked_users.clone();
-        let current = UserSession { cookies: self.cookies.clone(), storage: self.storage.clone() };
+        let current = UserSession {
+            cookies: self.cookies.clone(),
+            storage: self.storage.clone(),
+        };
         let default = match &self.user {
             None => current,
             Some(name) => {
@@ -297,7 +326,12 @@ impl Runner {
                 users.remove("").unwrap_or_default()
             }
         };
-        SessionState { vars: self.runtime_vars.clone(), cookies: default.cookies, storage: default.storage, users }
+        SessionState {
+            vars: self.runtime_vars.clone(),
+            cookies: default.cookies,
+            storage: default.storage,
+            users,
+        }
     }
 
     /// 切换用户：每个用户有各自的 Cookie 与网页存储，捕获的变量仍然共享。None = 默认用户；
@@ -307,9 +341,16 @@ impl Runner {
         if want == self.user.as_deref() {
             return;
         }
-        let parked = UserSession { cookies: std::mem::take(&mut self.cookies), storage: std::mem::take(&mut self.storage) };
-        self.parked_users.insert(self.user.clone().unwrap_or_default(), parked);
-        let next = self.parked_users.remove(want.unwrap_or("")).unwrap_or_default();
+        let parked = UserSession {
+            cookies: std::mem::take(&mut self.cookies),
+            storage: std::mem::take(&mut self.storage),
+        };
+        self.parked_users
+            .insert(self.user.clone().unwrap_or_default(), parked);
+        let next = self
+            .parked_users
+            .remove(want.unwrap_or(""))
+            .unwrap_or_default();
         self.cookies = next.cookies;
         self.storage = next.storage;
         self.user = want.map(String::from);
@@ -332,12 +373,17 @@ impl Runner {
     }
 
     fn notice(&mut self, message: String) {
-        self.emit(RunEvent::Notice { message: message.clone() });
+        self.emit(RunEvent::Notice {
+            message: message.clone(),
+        });
         self.notices.push(message);
     }
 
     fn cancelled(opts: &RunOptions) -> bool {
-        opts.cancel.as_ref().map(|c| c.is_cancelled()).unwrap_or(false)
+        opts.cancel
+            .as_ref()
+            .map(|c| c.is_cancelled())
+            .unwrap_or(false)
     }
 
     /// 构建某个用例的变量作用域：project < env < 集合链 < runtime
@@ -424,7 +470,9 @@ impl Runner {
         let hook = self.hook.clone();
         let mut sink = move |r: &CaseResult| {
             if let Some(h) = &hook {
-                h(&RunEvent::CaseFinished { result: crate::report::CaseReport::from_result(r, true) });
+                h(&RunEvent::CaseFinished {
+                    result: crate::report::CaseReport::from_result(r, true),
+                });
             }
             sink(r);
         };
@@ -472,13 +520,20 @@ impl Runner {
         let mut serial: Vec<&discover::DiscoveredCase> = vec![];
         let mut parallel: Vec<&discover::DiscoveredCase> = vec![];
         for dc in cases {
-            let Ok(case) = load_strict::<TestCase>(&dc.path) else { continue };
+            let Ok(case) = load_strict::<TestCase>(&dc.path) else {
+                continue;
+            };
             if !selected_case(dc, &case, opts) {
                 continue;
             }
             // 写变量的（脚本 / capture）与读这些变量的都串行，保证捕获先于引用
             // 界面用例同样串行：共用一个浏览器 / 一台设备，截图证据按顺序可读
-            let depends = !case.pre.is_empty() || !case.post.is_empty() || !case.capture.is_empty() || case.cases.is_some() || consumes_written(&case) || case.protocol().is_ui();
+            let depends = !case.pre.is_empty()
+                || !case.post.is_empty()
+                || !case.capture.is_empty()
+                || case.cases.is_some()
+                || consumes_written(&case)
+                || case.protocol().is_ui();
             if depends {
                 serial.push(dc);
             } else {
@@ -526,7 +581,8 @@ impl Runner {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(dc) = jobs.get(i) else { break };
                 let mut out: Vec<CaseResult> = vec![];
-                let _ = runner.run_serial(std::slice::from_ref(dc), &o, &mut |x| out.push(x.clone()));
+                let _ =
+                    runner.run_serial(std::slice::from_ref(dc), &o, &mut |x| out.push(x.clone()));
                 if fail_fast && out.iter().any(|r| !r.passed() && !r.skipped) {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -602,7 +658,9 @@ impl Runner {
                 .unwrap_or_default();
 
             // ---- 进入新目录层级：执行新增层级的 setup（浅 → 深）----
-            if prev_dir.as_deref() != Some(case_dir.as_path()) && !case_opt.as_ref().is_some_and(|case| case.skip) {
+            if prev_dir.as_deref() != Some(case_dir.as_path())
+                && !case_opt.as_ref().is_some_and(|case| case.skip)
+            {
                 let new_levels = Self::entering_levels(prev_dir.as_deref(), &case_dir);
                 for lvl in &new_levels {
                     active_dirs.push(lvl.clone());
@@ -653,7 +711,8 @@ impl Runner {
             let rows = match case_rows(dc, &case) {
                 Ok(rows) => rows,
                 Err(e) => {
-                    let r = self.error_result(dc, &name, &all_tags, format!("数据文件加载失败: {e}"));
+                    let r =
+                        self.error_result(dc, &name, &all_tags, format!("数据文件加载失败: {e}"));
                     let r = r.stamped();
                     sink(&r);
                     results.push(r);
@@ -699,7 +758,11 @@ impl Runner {
         if !opts.dry_run {
             for lvl in active_dirs.iter().rev() {
                 if let Some(r) = self.run_collection_script(lvl, "teardown") {
-                    self.notice(format!("[teardown] {} {}", lvl.display(), r.error.as_deref().unwrap_or("")));
+                    self.notice(format!(
+                        "[teardown] {} {}",
+                        lvl.display(),
+                        r.error.as_deref().unwrap_or("")
+                    ));
                 }
             }
         }
@@ -720,7 +783,9 @@ impl Runner {
             return None;
         }
         let display_name = if col.name.is_empty() {
-            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
         } else {
             col.name.clone()
         };
@@ -734,10 +799,16 @@ impl Runner {
         };
         // 失败结果：文件 = 该 collection.json（相对项目根，点开即是集合配置），方法列显示 setup / teardown
         let rel = discover::find_project_root(dir)
-            .and_then(|root| cfg_path.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+            .and_then(|root| {
+                cfg_path
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            })
             .unwrap_or_else(|| cfg_path.display().to_string());
         let failed = |error: String| {
-            let mut r = CaseResult::placeholder(&rel, &format!("集合 {kind}：{display_name}"), Some(error));
+            let mut r =
+                CaseResult::placeholder(&rel, &format!("集合 {kind}：{display_name}"), Some(error));
             r.method = kind.to_string();
             r.url = String::new();
             r
@@ -754,7 +825,13 @@ impl Runner {
         None
     }
 
-    fn error_result(&self, dc: &discover::DiscoveredCase, name: &str, tags: &[String], msg: String) -> CaseResult {
+    fn error_result(
+        &self,
+        dc: &discover::DiscoveredCase,
+        name: &str,
+        tags: &[String],
+        msg: String,
+    ) -> CaseResult {
         CaseResult {
             rel: dc.rel.clone(),
             name: name.to_string(),
@@ -814,7 +891,10 @@ impl Runner {
         if case.skip {
             return result;
         }
-        self.emit(RunEvent::CaseStarted { file: dc.rel.clone(), name: name.to_string() });
+        self.emit(RunEvent::CaseStarted {
+            file: dc.rel.clone(),
+            name: name.to_string(),
+        });
 
         if let Some(e) = case.spec_error() {
             result.error = Some(e);
@@ -828,15 +908,28 @@ impl Runner {
             Protocol::Grpc => self.exchange_grpc(dc, case, &vars, &env_view, &mut result, opts),
             Protocol::Ws => self.exchange_ws(dc, case, row, &vars, &env_view, &mut result, opts),
             Protocol::Web => self.exchange_web(dc, case, row, &vars, &env_view, &mut result, opts),
-            Protocol::Android => self.exchange_android(dc, case, row, &vars, &env_view, &mut result, opts),
+            Protocol::Android => {
+                self.exchange_android(dc, case, row, &vars, &env_view, &mut result, opts)
+            }
             Protocol::Desktop => self.exchange_desktop(dc, case, row, &vars, &mut result, opts),
             Protocol::Vnc => self.exchange_vnc(dc, case, row, &vars, &mut result, opts),
         };
-        let Some(Exchanged { resp: resp_data, outcomes: step_outcomes }) = exchanged else { return result };
+        let Some(Exchanged {
+            resp: resp_data,
+            outcomes: step_outcomes,
+        }) = exchanged
+        else {
+            return result;
+        };
         result.status = resp_data.status;
         result.duration_ms = resp_data.time_ms;
 
-        let actual = crate::expect::Actual { status: resp_data.status, headers: &resp_data.headers, body: &resp_data.body, protocol };
+        let actual = crate::expect::Actual {
+            status: resp_data.status,
+            headers: &resp_data.headers,
+            body: &resp_data.body,
+            protocol,
+        };
         // ---- capture：声明式捕获，先于 post 脚本（脚本里可直接用捕获到的变量）----
         let mut outcomes: Vec<TestOutcome> = step_outcomes;
         if !case.capture.is_empty() {
@@ -942,7 +1035,11 @@ impl Runner {
                     name: vars.render(k),
                     value: match v {
                         MultipartValue::Text(t) => PartValue::Text(vars.render(t)),
-                        MultipartValue::File { file, filename, content_type } => PartValue::File {
+                        MultipartValue::File {
+                            file,
+                            filename,
+                            content_type,
+                        } => PartValue::File {
                             path: case_dir.join(vars.render(file)),
                             filename: filename.as_ref().map(|f| vars.render(f)),
                             content_type: content_type.clone(),
@@ -952,8 +1049,9 @@ impl Runner {
                 .collect(),
             _ => vec![],
         };
-        let query: Vec<(String, String)> =
-            enabled_kv(&spec.query).map(|(k, v)| (vars.render(k), vars.render(v))).collect();
+        let query: Vec<(String, String)> = enabled_kv(&spec.query)
+            .map(|(k, v)| (vars.render(k), vars.render(v)))
+            .collect();
         let mut req = ResolvedRequest {
             method: spec.method.clone(),
             url: append_query(&vars.render(&spec.url), &query),
@@ -995,7 +1093,9 @@ impl Runner {
             for part in &mut req.multipart {
                 match &mut part.value {
                     PartValue::Text(t) => *t = vars2.render(t),
-                    PartValue::File { path, .. } => *path = vars2.render(&path.to_string_lossy()).into(),
+                    PartValue::File { path, .. } => {
+                        *path = vars2.render(&path.to_string_lossy()).into()
+                    }
                 }
             }
         }
@@ -1023,7 +1123,12 @@ impl Runner {
         }
 
         // ---- Cookie：自动带上之前响应设置的 Cookie（用例显式写了 Cookie 头则以用例为准）----
-        if self.ctx.project.cookies && !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+        if self.ctx.project.cookies
+            && !req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        {
             if let Some(cookie) = self.cookies.header_for(&req.url, crate::history::now_ms()) {
                 req.headers.push(("Cookie".into(), cookie));
             }
@@ -1062,8 +1167,13 @@ impl Runner {
         result.status = resp.status;
         result.duration_ms = resp.time_ms;
         if self.ctx.project.cookies && resp.status > 0 {
-            let set_cookies = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.as_str());
-            self.cookies.store(&req.url, set_cookies, crate::history::now_ms());
+            let set_cookies = resp
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.as_str());
+            self.cookies
+                .store(&req.url, set_cookies, crate::history::now_ms());
         }
 
         if let Some(e) = &resp.transport_error {
@@ -1076,8 +1186,17 @@ impl Runner {
         if opts.send_mode && binary {
             result.raw_body = Some(std::sync::Arc::new(resp.body.clone()));
         }
-        let resp_data = RespData::http(resp.status, resp.time_ms, resp.size, resp.headers.clone(), resp.body_text());
-        Some(Exchanged { resp: resp_data, outcomes: vec![] })
+        let resp_data = RespData::http(
+            resp.status,
+            resp.time_ms,
+            resp.size,
+            resp.headers.clone(),
+            resp.body_text(),
+        );
+        Some(Exchanged {
+            resp: resp_data,
+            outcomes: vec![],
+        })
     }
 
     /// pre 脚本：Ok(Some) = 脚本改写后的请求；Err(()) = 失败（错误已写入 result）
@@ -1089,7 +1208,10 @@ impl Runner {
         req: ReqData,
         result: &mut CaseResult,
     ) -> Option<Option<ReqData>> {
-        match self.script.run_pre(req, &self.runtime_vars, env_view, &case.pre) {
+        match self
+            .script
+            .run_pre(req, &self.runtime_vars, env_view, &case.pre)
+        {
             Ok(out) => {
                 if let Some(e) = out.error {
                     result.error = Some(format!("pre 脚本失败: {e}"));
@@ -1107,7 +1229,13 @@ impl Runner {
     }
 
     /// 集合链 + 用例自己的请求头 / 元数据（浅 → 深，用例最后；键名不分大小写去重），值已替换变量
-    fn merged_headers(&self, dc: &discover::DiscoveredCase, own: &BTreeMap<String, crate::config::KvValue>, vars: &Vars, skip: &[&str]) -> Vec<(String, String)> {
+    fn merged_headers(
+        &self,
+        dc: &discover::DiscoveredCase,
+        own: &BTreeMap<String, crate::config::KvValue>,
+        vars: &Vars,
+        skip: &[&str],
+    ) -> Vec<(String, String)> {
         let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
         for c in &dc.chain {
             for (k, v) in enabled_kv(&c.headers) {
@@ -1117,7 +1245,15 @@ impl Runner {
         for (k, v) in enabled_kv(own) {
             merged.insert(k.to_lowercase(), (k.clone(), v.to_string()));
         }
-        merged.into_iter().filter(|(lk, _)| !skip.iter().any(|s| lk == s || (s.ends_with('*') && lk.starts_with(s.trim_end_matches('*'))))).map(|(_, (k, v))| (k, vars.render(&v))).collect()
+        merged
+            .into_iter()
+            .filter(|(lk, _)| {
+                !skip.iter().any(|s| {
+                    lk == s || (s.ends_with('*') && lk.starts_with(s.trim_end_matches('*')))
+                })
+            })
+            .map(|(_, (k, v))| (k, vars.render(&v)))
+            .collect()
     }
 
     /// gRPC：组装调用 → pre 脚本 → 残留占位符检查 → 等价 grpcurl 命令（dry-run 到此，配置了 .proto 时离线校验方法与消息）→ 调用
@@ -1134,31 +1270,63 @@ impl Runner {
         let spec = case.grpc.as_ref().expect("gRPC 用例");
         result.method = "GRPC".into();
         // 集合的公共请求头同样作为元数据发送（HTTP 专用的头跳过；gRPC 元数据名一律小写）
-        const RESERVED: [&str; 9] = ["content-type", "content-length", "user-agent", "host", "connection", "te", "accept", "accept-encoding", "grpc-*"];
-        let mut metadata: Vec<(String, String)> = self.merged_headers(dc, &spec.metadata, vars, &RESERVED).into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+        const RESERVED: [&str; 9] = [
+            "content-type",
+            "content-length",
+            "user-agent",
+            "host",
+            "connection",
+            "te",
+            "accept",
+            "accept-encoding",
+            "grpc-*",
+        ];
+        let mut metadata: Vec<(String, String)> = self
+            .merged_headers(dc, &spec.metadata, vars, &RESERVED)
+            .into_iter()
+            .map(|(k, v)| (k.to_lowercase(), v))
+            .collect();
         let mut target = vars.render(&spec.target);
         let mut method = vars.render(&spec.method);
         let streaming_input = spec.messages.is_some();
-        let mut messages: Vec<String> = spec.outgoing().iter().map(|m| vars.render(&serde_json::to_string(m).unwrap_or_default())).collect();
+        let mut messages: Vec<String> = spec
+            .outgoing()
+            .iter()
+            .map(|m| vars.render(&serde_json::to_string(m).unwrap_or_default()))
+            .collect();
 
         if !case.pre.is_empty() {
             // 脚本里：req.url = 地址，req.method = 包.服务/方法，req.headers = 元数据，req.body = 消息 JSON（messages 时为数组）
-            let body = if streaming_input { format!("[{}]", messages.join(",")) } else { messages.first().cloned().unwrap_or_default() };
-            let req = ReqData { method: method.clone(), url: target.clone(), headers: metadata.iter().cloned().collect(), body: Some(body) };
+            let body = if streaming_input {
+                format!("[{}]", messages.join(","))
+            } else {
+                messages.first().cloned().unwrap_or_default()
+            };
+            let req = ReqData {
+                method: method.clone(),
+                url: target.clone(),
+                headers: metadata.iter().cloned().collect(),
+                body: Some(body),
+            };
             if let Some(rd) = self.run_pre_script(dc, case, env_view, req, result)? {
                 target = rd.url;
                 method = rd.method;
                 metadata = rd.headers.into_iter().collect();
                 let body = rd.body.unwrap_or_default();
                 messages = match serde_json::from_str::<serde_json::Value>(&body) {
-                    Ok(serde_json::Value::Array(items)) if streaming_input => items.iter().map(|m| m.to_string()).collect(),
+                    Ok(serde_json::Value::Array(items)) if streaming_input => {
+                        items.iter().map(|m| m.to_string()).collect()
+                    }
                     _ => vec![body],
                 };
             }
             let vars2 = self.vars_for(&dc.chain);
             target = vars2.render(&target);
             method = vars2.render(&method);
-            metadata = metadata.into_iter().map(|(k, v)| (k, vars2.render(&v))).collect();
+            metadata = metadata
+                .into_iter()
+                .map(|(k, v)| (k, vars2.render(&v)))
+                .collect();
             messages = messages.iter().map(|m| vars2.render(m)).collect();
         }
         result.url = format!("{}/{}", target.trim_end_matches('/'), method);
@@ -1173,7 +1341,10 @@ impl Runner {
             }
         }
         let root = discover::find_project_root(&dc.path);
-        let source = match grpc::Source::from_config(root.as_deref().unwrap_or(Path::new(".")), &self.ctx.project.grpc) {
+        let source = match grpc::Source::from_config(
+            root.as_deref().unwrap_or(Path::new(".")),
+            &self.ctx.project.grpc,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 result.error = Some(format!("{e:#}"));
@@ -1195,7 +1366,9 @@ impl Runner {
         if opts.dry_run {
             result.body_preview = Some(clip_preview(&call.messages.join("\n")));
             // 配置了 .proto：不连服务也能确认方法存在、消息字段写对了
-            if matches!(call.source, grpc::Source::Protos { .. }) && leftover_error(&call.messages).is_none() {
+            if matches!(call.source, grpc::Source::Protos { .. })
+                && leftover_error(&call.messages).is_none()
+            {
                 if let Err(e) = grpc::check_offline(&call.method, &call.messages, &call.source) {
                     result.error = Some(format!("{e:#}"));
                 }
@@ -1212,8 +1385,22 @@ impl Runner {
                 return None;
             }
         };
-        let mut frames: Vec<crate::engine::Frame> = reply.sent.iter().map(|m| crate::engine::Frame { sent: true, kind: "message".into(), data: m.to_string(), at_ms: 0 }).collect();
-        frames.extend(reply.messages.iter().map(|m| crate::engine::Frame { sent: false, kind: "message".into(), data: m.to_string(), at_ms: reply.time_ms }));
+        let mut frames: Vec<crate::engine::Frame> = reply
+            .sent
+            .iter()
+            .map(|m| crate::engine::Frame {
+                sent: true,
+                kind: "message".into(),
+                data: m.to_string(),
+                at_ms: 0,
+            })
+            .collect();
+        frames.extend(reply.messages.iter().map(|m| crate::engine::Frame {
+            sent: false,
+            kind: "message".into(),
+            data: m.to_string(),
+            at_ms: reply.time_ms,
+        }));
         let resp = RespData {
             status: reply.code,
             time_ms: reply.time_ms,
@@ -1224,7 +1411,10 @@ impl Runner {
             frames,
             evidence: None,
         };
-        Some(Exchanged { resp, outcomes: vec![] })
+        Some(Exchanged {
+            resp,
+            outcomes: vec![],
+        })
     }
 
     /// WebSocket：握手（被拒时以握手状态作为结果）→ 按步骤收发，receive / waitFor 的断言与捕获即时生效
@@ -1242,21 +1432,34 @@ impl Runner {
         use crate::engine::ws;
         let spec = case.ws.as_ref().expect("WebSocket 用例");
         result.method = "WS".into();
-        let query: Vec<(String, String)> = enabled_kv(&spec.query).map(|(k, v)| (vars.render(k), vars.render(v))).collect();
+        let query: Vec<(String, String)> = enabled_kv(&spec.query)
+            .map(|(k, v)| (vars.render(k), vars.render(v)))
+            .collect();
         let mut url = append_query(&vars.render(&spec.url), &query);
-        let mut headers = self.merged_headers(dc, &spec.headers, vars, &["content-type", "content-length"]);
+        let mut headers =
+            self.merged_headers(dc, &spec.headers, vars, &["content-type", "content-length"]);
         if !case.pre.is_empty() {
-            let req = ReqData { method: "GET".into(), url: url.clone(), headers: headers.iter().cloned().collect(), body: None };
+            let req = ReqData {
+                method: "GET".into(),
+                url: url.clone(),
+                headers: headers.iter().cloned().collect(),
+                body: None,
+            };
             if let Some(rd) = self.run_pre_script(dc, case, env_view, req, result)? {
                 url = rd.url;
                 headers = rd.headers.into_iter().collect();
             }
             let vars2 = self.vars_for(&dc.chain);
             url = vars2.render(&url);
-            headers = headers.into_iter().map(|(k, v)| (k, vars2.render(&v))).collect();
+            headers = headers
+                .into_iter()
+                .map(|(k, v)| (k, vars2.render(&v)))
+                .collect();
         }
         result.url = url.clone();
-        let http_url = ws::normalize_url(&url).map(|u| u.replacen("ws", "http", 1)).unwrap_or_default();
+        let http_url = ws::normalize_url(&url)
+            .map(|u| u.replacen("ws", "http", 1))
+            .unwrap_or_default();
         if !opts.dry_run {
             let mut texts = vec![url.clone()];
             texts.extend(headers.iter().map(|(_, v)| v.clone()));
@@ -1264,7 +1467,11 @@ impl Runner {
                 result.error = Some(e);
                 return None;
             }
-            if self.ctx.project.cookies && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            if self.ctx.project.cookies
+                && !headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
                 if let Some(cookie) = self.cookies.header_for(&http_url, crate::history::now_ms()) {
                     headers.push(("Cookie".into(), cookie));
                 }
@@ -1278,10 +1485,22 @@ impl Runner {
             insecure: spec.insecure.unwrap_or(false),
             proxy: self.ctx.proxy.clone(),
         };
-        let sends: Vec<String> = spec.steps.iter().filter_map(|s| s.send.as_ref().map(|v| render_ws_send(v, vars))).collect();
+        let sends: Vec<String> = spec
+            .steps
+            .iter()
+            .filter_map(|s| s.send.as_ref().map(|v| render_ws_send(v, vars)))
+            .collect();
         result.curl_cmd = Some(ws::websocat_command(&conn, &sends));
         if opts.dry_run {
-            result.body_preview = Some(clip_preview(&spec.steps.iter().enumerate().map(|(i, s)| format!("#{} {}", i + 1, describe_ws_step(s, vars))).collect::<Vec<_>>().join("\n")));
+            result.body_preview = Some(clip_preview(
+                &spec
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("#{} {}", i + 1, describe_ws_step(s, vars)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
             self.redact_result(result);
             return None;
         }
@@ -1295,19 +1514,51 @@ impl Runner {
             }
         };
         if self.ctx.project.cookies {
-            let set_cookies = hs.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.as_str());
-            self.cookies.store(&http_url, set_cookies, crate::history::now_ms());
+            let set_cookies = hs
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.as_str());
+            self.cookies
+                .store(&http_url, set_cookies, crate::history::now_ms());
         }
         if hs.status != 101 {
             // 握手被拒：结果就是这次 HTTP 响应（expect.status 写 401 / 403 可断言）
             // 没写 expect.status 却握手失败：对话一步都没进行，不能算通过
             let outcomes = if case.expected_status().is_none() {
-                let first = hs.body.lines().next().unwrap_or_default().trim().to_string();
-                vec![TestOutcome { expr: "握手 status = 101".into(), pass: false, detail: Some(format!("握手被拒：实际 {}{}", hs.status, if first.is_empty() { String::new() } else { format!("（{first}）") })) }]
+                let first = hs
+                    .body
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                vec![TestOutcome {
+                    expr: "握手 status = 101".into(),
+                    pass: false,
+                    detail: Some(format!(
+                        "握手被拒：实际 {}{}",
+                        hs.status,
+                        if first.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{first}）")
+                        }
+                    )),
+                }]
             } else {
                 vec![]
             };
-            let resp = RespData { status: hs.status, time_ms: session.elapsed_ms(), size: hs.body.len() as u64, headers: hs.headers, body: hs.body, protocol: Protocol::Ws, frames: vec![], evidence: None };
+            let resp = RespData {
+                status: hs.status,
+                time_ms: session.elapsed_ms(),
+                size: hs.body.len() as u64,
+                headers: hs.headers,
+                body: hs.body,
+                protocol: Protocol::Ws,
+                frames: vec![],
+                evidence: None,
+            };
             return Some(Exchanged { resp, outcomes });
         }
 
@@ -1326,9 +1577,17 @@ impl Runner {
                 v
             };
             let wait = Duration::from_millis(step.timeout_ms.unwrap_or(default_wait).max(1));
-            let fail = |expr: String, detail: String| TestOutcome { expr, pass: false, detail: Some(detail) };
+            let fail = |expr: String, detail: String| TestOutcome {
+                expr,
+                pass: false,
+                detail: Some(detail),
+            };
             let Some(action) = step.action() else {
-                outcomes.push(fail(format!("#{n} 步骤"), "每一步只能写一个动作：send / sendBinary / receive / waitFor / wait / close".into()));
+                outcomes.push(fail(
+                    format!("#{n} 步骤"),
+                    "每一步只能写一个动作：send / sendBinary / receive / waitFor / wait / close"
+                        .into(),
+                ));
                 break;
             };
             match action {
@@ -1359,10 +1618,22 @@ impl Runner {
                     }
                 }
                 WsAction::Receive | WsAction::WaitFor => {
-                    let matcher = if action == WsAction::Receive { step.receive.clone() } else { step.wait_for.clone() }.unwrap_or_default();
+                    let matcher = if action == WsAction::Receive {
+                        step.receive.clone()
+                    } else {
+                        step.wait_for.clone()
+                    }
+                    .unwrap_or_default();
                     let v = step_vars();
-                    let expect = crate::expect::Expect { body: matcher.clone(), ..Default::default() };
-                    let summary = if matcher.is_empty() { "任意消息".to_string() } else { crate::expect::describe_matchers(&matcher, &v) };
+                    let expect = crate::expect::Expect {
+                        body: matcher.clone(),
+                        ..Default::default()
+                    };
+                    let summary = if matcher.is_empty() {
+                        "任意消息".to_string()
+                    } else {
+                        crate::expect::describe_matchers(&matcher, &v)
+                    };
                     let label = format!("#{n} {} {summary}", action.label());
                     let started = Instant::now();
                     let mut matched: Option<(usize, Vec<TestOutcome>)> = None;
@@ -1373,7 +1644,12 @@ impl Runner {
                         match session.recv(left) {
                             Ok(ws::Recv::Message(idx)) => {
                                 let data = session.frames[idx].data.clone();
-                                let actual = crate::expect::Actual { status: 101, headers: &[], body: &data, protocol: Protocol::Ws };
+                                let actual = crate::expect::Actual {
+                                    status: 101,
+                                    headers: &[],
+                                    body: &data,
+                                    protocol: Protocol::Ws,
+                                };
                                 let checks = crate::expect::evaluate(&expect, &actual, &v);
                                 if checks.iter().all(|c| c.pass) {
                                     matched = Some((idx, checks));
@@ -1385,12 +1661,30 @@ impl Runner {
                                 }
                             }
                             Ok(ws::Recv::Closed) => {
-                                let (code, reason) = session.closed_by_server.clone().unwrap_or((1006, String::new()));
-                                why = format!("连接已被服务端关闭（{code}{}）", if reason.is_empty() { String::new() } else { format!(" {reason}") });
+                                let (code, reason) = session
+                                    .closed_by_server
+                                    .clone()
+                                    .unwrap_or((1006, String::new()));
+                                why = format!(
+                                    "连接已被服务端关闭（{code}{}）",
+                                    if reason.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" {reason}")
+                                    }
+                                );
                                 break;
                             }
                             Ok(ws::Recv::Timeout) => {
-                                why = format!("{} ms 内没有收到{}的消息", wait.as_millis(), if action == WsAction::WaitFor { "满足条件" } else { "" });
+                                why = format!(
+                                    "{} ms 内没有收到{}的消息",
+                                    wait.as_millis(),
+                                    if action == WsAction::WaitFor {
+                                        "满足条件"
+                                    } else {
+                                        ""
+                                    }
+                                );
                                 break;
                             }
                             Err(e) => {
@@ -1401,11 +1695,20 @@ impl Runner {
                     }
                     match matched {
                         Some((idx, checks)) => {
-                            outcomes.push(TestOutcome { expr: label, pass: true, detail: None });
+                            outcomes.push(TestOutcome {
+                                expr: label,
+                                pass: true,
+                                detail: None,
+                            });
                             let _ = checks;
                             if !step.capture.is_empty() {
                                 let data = session.frames[idx].data.clone();
-                                let actual = crate::expect::Actual { status: 101, headers: &[], body: &data, protocol: Protocol::Ws };
+                                let actual = crate::expect::Actual {
+                                    status: 101,
+                                    headers: &[],
+                                    body: &data,
+                                    protocol: Protocol::Ws,
+                                };
                                 let captured = crate::expect::capture(&step.capture, &actual);
                                 self.runtime_vars.extend(captured.vars);
                                 let failed = !captured.failures.is_empty();
@@ -1419,7 +1722,18 @@ impl Runner {
                             }
                         }
                         None if !last_fail.is_empty() => {
-                            let detail = last_fail.iter().filter(|c| !c.pass).map(|c| format!("{} → {}", c.expr.replacen("body", "消息", 1), c.detail.clone().unwrap_or_default())).collect::<Vec<_>>().join("；");
+                            let detail = last_fail
+                                .iter()
+                                .filter(|c| !c.pass)
+                                .map(|c| {
+                                    format!(
+                                        "{} → {}",
+                                        c.expr.replacen("body", "消息", 1),
+                                        c.detail.clone().unwrap_or_default()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("；");
                             outcomes.push(fail(label, detail));
                             break;
                         }
@@ -1440,7 +1754,12 @@ impl Runner {
         if session.is_open() {
             let _ = session.close(1000);
         }
-        let received: Vec<serde_json::Value> = session.frames.iter().filter(|f| !f.sent && f.kind != "close").map(ws::frame_value).collect();
+        let received: Vec<serde_json::Value> = session
+            .frames
+            .iter()
+            .filter(|f| !f.sent && f.kind != "close")
+            .map(ws::frame_value)
+            .collect();
         let mut headers = hs.headers;
         if let Some((code, reason)) = &session.closed_by_server {
             headers.push(("ws-close-code".into(), code.to_string()));
@@ -1471,9 +1790,13 @@ impl Runner {
         }
         // 快照：失败的多留一些给 AI 自修复；通过的也留，历史里能回看「当时返回了什么」
         let limit = if result.passed() { 2000 } else { 4000 };
-        let binary = is_binary(&resp_data.headers, resp_data.body.as_bytes()) || resp_data.body.contains('\u{FFFD}');
+        let binary = is_binary(&resp_data.headers, resp_data.body.as_bytes())
+            || resp_data.body.contains('\u{FFFD}');
         let body = if binary {
-            format!("<二进制响应 {} 字节，未保存到历史；发送该用例可预览 / 另存为>", resp_data.size)
+            format!(
+                "<二进制响应 {} 字节，未保存到历史；发送该用例可预览 / 另存为>",
+                resp_data.size
+            )
         } else {
             resp_data.body.chars().take(limit).collect::<String>()
         };
@@ -1514,7 +1837,10 @@ impl Runner {
                 "frames": resp_data.frames,
                 "evidence": resp_data.evidence,
             });
-            let _ = crate::fsx::write(&file, serde_json::to_vec_pretty(&payload).unwrap_or_default());
+            let _ = crate::fsx::write(
+                &file,
+                serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+            );
         }
         self.redact_result(result);
     }
@@ -1523,7 +1849,10 @@ impl Runner {
     fn collect_logs(&self, result: &mut CaseResult, rel: &str, logs: &[String]) {
         for l in logs {
             let line = self.redact_str(l);
-            self.emit(RunEvent::Log { file: rel.to_string(), line: line.clone() });
+            self.emit(RunEvent::Log {
+                file: rel.to_string(),
+                line: line.clone(),
+            });
             result.logs.push(line);
         }
     }
@@ -1545,12 +1874,22 @@ impl Runner {
         if let Some(d) = &mut step.detail {
             *d = self.redact_str(d);
         }
-        self.emit(RunEvent::UiStep { file: file.to_string(), dir: dir.to_string(), step });
+        self.emit(RunEvent::UiStep {
+            file: file.to_string(),
+            dir: dir.to_string(),
+            step,
+        });
     }
 
     /// 最外层循环开始新一轮：只发一条进度（循环里的步骤不逐条推送）
     pub(crate) fn emit_loop_progress(&self, file: &str, dir: &str, lp: &ui::LoopState) {
-        self.emit(RunEvent::LoopProgress { file: file.to_string(), dir: dir.to_string(), round: lp.iter, elapsed_ms: lp.started.elapsed().as_millis() as u64, text: ui::loop_progress_text(lp) });
+        self.emit(RunEvent::LoopProgress {
+            file: file.to_string(),
+            dir: dir.to_string(),
+            round: lp.iter,
+            elapsed_ms: lp.started.elapsed().as_millis() as u64,
+            text: ui::loop_progress_text(lp),
+        });
     }
 
     /// 单段文本脱敏
@@ -1617,17 +1956,41 @@ pub fn render_ws_send(v: &serde_json::Value, vars: &Vars) -> String {
 /// 步骤的一行描述（dry-run / 界面）
 pub fn describe_ws_step(s: &crate::config::WsStep, vars: &Vars) -> String {
     match s.action() {
-        Some(WsAction::Send) => format!("发送 {}", clip_preview_short(&render_ws_send(s.send.as_ref().unwrap(), vars))),
-        Some(WsAction::SendBinary) => format!("发送二进制 {} 字节（base64）", s.send_binary.as_ref().map(|b| b.len()).unwrap_or(0)),
+        Some(WsAction::Send) => format!(
+            "发送 {}",
+            clip_preview_short(&render_ws_send(s.send.as_ref().unwrap(), vars))
+        ),
+        Some(WsAction::SendBinary) => format!(
+            "发送二进制 {} 字节（base64）",
+            s.send_binary.as_ref().map(|b| b.len()).unwrap_or(0)
+        ),
         Some(a @ (WsAction::Receive | WsAction::WaitFor)) => {
-            let m = if a == WsAction::Receive { &s.receive } else { &s.wait_for };
+            let m = if a == WsAction::Receive {
+                &s.receive
+            } else {
+                &s.wait_for
+            };
             let m = m.clone().unwrap_or_default();
-            let what = if m.is_empty() { "任意消息".into() } else { crate::expect::describe_matchers(&m, vars) };
-            let cap = if s.capture.is_empty() { String::new() } else { format!("，捕获 {}", s.capture.keys().cloned().collect::<Vec<_>>().join("、")) };
+            let what = if m.is_empty() {
+                "任意消息".into()
+            } else {
+                crate::expect::describe_matchers(&m, vars)
+            };
+            let cap = if s.capture.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "，捕获 {}",
+                    s.capture.keys().cloned().collect::<Vec<_>>().join("、")
+                )
+            };
             format!("{} {what}{cap}", a.label())
         }
         Some(WsAction::Wait) => format!("静候 {} ms", s.wait.unwrap_or(0)),
-        Some(WsAction::Close) => format!("关闭（{}）", s.close.as_ref().map(|c| c.code()).unwrap_or(1000)),
+        Some(WsAction::Close) => format!(
+            "关闭（{}）",
+            s.close.as_ref().map(|c| c.code()).unwrap_or(1000)
+        ),
         None => "（每一步只能写一个动作）".into(),
     }
 }
@@ -1707,22 +2070,48 @@ pub(crate) fn display_name(dc: &discover::DiscoveredCase, case: &TestCase) -> St
     }
 }
 
-pub(crate) fn selected_case(dc: &discover::DiscoveredCase, case: &TestCase, opts: &RunOptions) -> bool {
-    let tags = dc.chain.iter().flat_map(|c| &c.tags).chain(&case.tags).cloned().collect::<Vec<_>>();
+pub(crate) fn selected_case(
+    dc: &discover::DiscoveredCase,
+    case: &TestCase,
+    opts: &RunOptions,
+) -> bool {
+    let tags = dc
+        .chain
+        .iter()
+        .flat_map(|c| &c.tags)
+        .chain(&case.tags)
+        .cloned()
+        .collect::<Vec<_>>();
     let stem = dc.path.file_stem().unwrap_or_default().to_string_lossy();
     Runner::matches_filter(&tags, &display_name(dc, case), &stem, opts)
 }
 
-pub(crate) fn case_rows(dc: &discover::DiscoveredCase, case: &TestCase) -> std::io::Result<Vec<Option<crate::config::DataRow>>> {
-    let Some(spec) = &case.cases else { return Ok(vec![None]) };
+pub(crate) fn case_rows(
+    dc: &discover::DiscoveredCase,
+    case: &TestCase,
+) -> std::io::Result<Vec<Option<crate::config::DataRow>>> {
+    let Some(spec) = &case.cases else {
+        return Ok(vec![None]);
+    };
     let rows = spec.resolve(dc.path.parent().unwrap_or(std::path::Path::new(".")))?;
-    Ok(if rows.is_empty() { vec![None] } else { rows.into_iter().map(Some).collect() })
+    Ok(if rows.is_empty() {
+        vec![None]
+    } else {
+        rows.into_iter().map(Some).collect()
+    })
 }
 
-pub(crate) fn instance_name(name: &str, index: usize, row: Option<&crate::config::DataRow>) -> String {
+pub(crate) fn instance_name(
+    name: &str,
+    index: usize,
+    row: Option<&crate::config::DataRow>,
+) -> String {
     match row {
         Some(row) => {
-            let label = row.get("label").map(|v| v.to_render()).unwrap_or_else(|| format!("#{index}"));
+            let label = row
+                .get("label")
+                .map(|v| v.to_render())
+                .unwrap_or_else(|| format!("#{index}"));
             format!("{name} [{label}]")
         }
         None => name.to_string(),
@@ -1733,7 +2122,9 @@ pub(crate) fn instance_name(name: &str, index: usize, row: Option<&crate::config
 pub fn load_project_ctx(start: &Path, env_name: &str) -> Result<ProjectCtx> {
     let root = discover::find_project_root(start);
     let project = match &root {
-        Some(r) => discover::project_file(r).and_then(|p| load_strict::<Project>(&p).ok()).unwrap_or_default(),
+        Some(r) => discover::project_file(r)
+            .and_then(|p| load_strict::<Project>(&p).ok())
+            .unwrap_or_default(),
         None => Project::default(),
     };
     let env = match &root {
@@ -1742,7 +2133,11 @@ pub fn load_project_ctx(start: &Path, env_name: &str) -> Result<ProjectCtx> {
     };
     let env_vars = env.as_ref().map(|e| e.vars.plain()).unwrap_or_default();
     let mut secret_values = project.vars.secret_values();
-    secret_values.extend(env.as_ref().map(|e| e.vars.secret_values()).unwrap_or_default());
+    secret_values.extend(
+        env.as_ref()
+            .map(|e| e.vars.secret_values())
+            .unwrap_or_default(),
+    );
     let proxy = {
         let mut v = crate::vars::Vars::new();
         v.push_str_layer(project.vars.plain());
@@ -1769,7 +2164,15 @@ mod session_tests {
     }
 
     fn cookie(n: &str) -> crate::cookies::Cookie {
-        crate::cookies::Cookie { name: n.into(), value: "v".into(), domain: "h".into(), host_only: true, path: "/".into(), secure: false, expires_at_ms: None }
+        crate::cookies::Cookie {
+            name: n.into(),
+            value: "v".into(),
+            domain: "h".into(),
+            host_only: true,
+            path: "/".into(),
+            secure: false,
+            expires_at_ms: None,
+        }
     }
 
     /// 切换用户：Cookie 与网页存储各用各的，变量共享；state() 以默认用户为主
@@ -1777,20 +2180,41 @@ mod session_tests {
     fn switch_user_isolates_login_state_but_shares_vars() {
         let (_d, mut r) = runner();
         r.cookies.insert(cookie("teacher"));
-        r.storage.insert("https://h".into(), OriginStorage { local: [("token".to_string(), "t1".to_string())].into(), session: Default::default() });
-        r.runtime_vars.insert("taskId".into(), VarVal::Str("7".into()));
+        r.storage.insert(
+            "https://h".into(),
+            OriginStorage {
+                local: [("token".to_string(), "t1".to_string())].into(),
+                session: Default::default(),
+            },
+        );
+        r.runtime_vars
+            .insert("taskId".into(), VarVal::Str("7".into()));
         r.switch_user(Some("student"));
-        assert!(r.cookies.is_empty() && r.storage.is_empty(), "新用户从空白登录态开始");
+        assert!(
+            r.cookies.is_empty() && r.storage.is_empty(),
+            "新用户从空白登录态开始"
+        );
         assert!(r.runtime_vars.contains_key("taskId"), "变量共享");
         r.cookies.insert(cookie("student"));
         let st = r.state();
-        assert_eq!(st.cookies.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), ["teacher"], "state() 以默认用户为主");
+        assert_eq!(
+            st.cookies
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>(),
+            ["teacher"],
+            "state() 以默认用户为主"
+        );
         assert_eq!(st.users["student"].cookies.len(), 1);
         r.switch_user(None);
         assert_eq!(r.cookies.iter().next().unwrap().name, "teacher");
         assert_eq!(r.storage["https://h"].local["token"], "t1");
         r.switch_user(Some("student"));
-        assert_eq!(r.cookies.iter().next().unwrap().name, "student", "切回来登录态还在");
+        assert_eq!(
+            r.cookies.iter().next().unwrap().name,
+            "student",
+            "切回来登录态还在"
+        );
         // seed 还原
         let (_d2, mut r2) = runner();
         r2.seed(r.state());

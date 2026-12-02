@@ -61,7 +61,12 @@ fn referenced(texts: &[String]) -> (Vec<String>, Vec<String>) {
                 }
                 continue;
             }
-            let name = inner.split(':').next().unwrap_or_default().trim().to_string();
+            let name = inner
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             if !name.is_empty() && !vars.contains(&name) {
                 vars.push(name);
             }
@@ -71,7 +76,11 @@ fn referenced(texts: &[String]) -> (Vec<String>, Vec<String>) {
         while let Some(pos) = t[i..].find("env.") {
             let at = i + pos;
             i = at + 4;
-            if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.') {
+            if at > 0
+                && (bytes[at - 1].is_ascii_alphanumeric()
+                    || bytes[at - 1] == b'_'
+                    || bytes[at - 1] == b'.')
+            {
                 continue;
             }
             let start = at + 4;
@@ -89,7 +98,8 @@ fn referenced(texts: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn case_vars(case_path: &Path, env: &str) -> Result<VarsPreview> {
-    let root = discover::find_project_root(case_path).ok_or_else(|| anyhow!("未找到项目根（codebaby.json）"))?;
+    let root = discover::find_project_root(case_path)
+        .ok_or_else(|| anyhow!("未找到项目根（codebaby.json）"))?;
     let case = load_strict::<TestCase>(case_path)?;
     let dc = discover::discover(&[case_path.to_path_buf()])?
         .into_iter()
@@ -97,25 +107,47 @@ pub fn case_vars(case_path: &Path, env: &str) -> Result<VarsPreview> {
         .ok_or_else(|| anyhow!("不是用例文件: {}", case_path.display()))?;
 
     // 低 → 高：项目 < 环境 < 集合链（浅 → 深）< 数据驱动首行；(来源, 文件, 变量)
-    let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let rel = |p: &Path| {
+        p.strip_prefix(&root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
     let mut layers: Vec<(String, String, StringVars)> = vec![];
     if let Some(pf) = discover::project_file(&root) {
-        layers.push(("项目".into(), rel(&pf), load_strict::<Project>(&pf).context("项目配置错误")?.vars));
+        layers.push((
+            "项目".into(),
+            rel(&pf),
+            load_strict::<Project>(&pf).context("项目配置错误")?.vars,
+        ));
     }
     let env_path = crate::config::env_path(&root, env);
     if env_path.exists() {
-        let vars = load_strict::<EnvFile>(&env_path).with_context(|| format!("环境 {env} 解析失败"))?.vars;
+        let vars = load_strict::<EnvFile>(&env_path)
+            .with_context(|| format!("环境 {env} 解析失败"))?
+            .vars;
         layers.push((format!("环境 {env}"), rel(&env_path), vars));
     }
     let local_path = crate::config::local_env_path(&root, env);
     if local_path.exists() {
-        let vars = load_strict::<EnvFile>(&local_path).with_context(|| format!("{} 解析失败", rel(&local_path)))?.vars;
-        layers.push((crate::varstore::VarScope::Local(env.to_string()).label(), rel(&local_path), vars));
+        let vars = load_strict::<EnvFile>(&local_path)
+            .with_context(|| format!("{} 解析失败", rel(&local_path)))?
+            .vars;
+        layers.push((
+            crate::varstore::VarScope::Local(env.to_string()).label(),
+            rel(&local_path),
+            vars,
+        ));
     }
     for file in collection_files(&root, case_path) {
-        let c = load_strict::<Collection>(&file).with_context(|| format!("{} 解析失败", rel(&file)))?;
+        let c =
+            load_strict::<Collection>(&file).with_context(|| format!("{} 解析失败", rel(&file)))?;
         let dir = rel(file.parent().unwrap_or(&root));
-        layers.push((crate::varstore::VarScope::Collection(dir).label(), rel(&file), c.vars));
+        layers.push((
+            crate::varstore::VarScope::Collection(dir).label(),
+            rel(&file),
+            c.vars,
+        ));
     }
     let mut data_row: BTreeMap<String, String> = BTreeMap::new();
     if let Some(spec) = &case.cases {
@@ -192,13 +224,23 @@ pub fn case_vars(case_path: &Path, env: &str) -> Result<VarsPreview> {
     let mut entries: Vec<VarEntry> = resolved.into_values().collect();
     // 被引用的排前面
     entries.sort_by(|a, b| b.used.cmp(&a.used).then(a.name.cmp(&b.name)));
-    Ok(VarsPreview { env: env.to_string(), entries, runtime, process_env: process_env.collect(), undefined })
+    Ok(VarsPreview {
+        env: env.to_string(),
+        entries,
+        runtime,
+        process_env: process_env.collect(),
+        undefined,
+    })
 }
 
 /// 用例引用的变量与进程环境变量（含继承的集合 headers）
 pub(crate) fn case_references(case: &TestCase, chain: &[Collection]) -> (Vec<String>, Vec<String>) {
     let mut texts = case.referencing_texts();
-    texts.extend(chain.iter().flat_map(|c| c.headers.values().map(|v| v.value().to_string())));
+    texts.extend(
+        chain
+            .iter()
+            .flat_map(|c| c.headers.values().map(|v| v.value().to_string())),
+    );
     referenced(&texts)
 }
 
@@ -207,12 +249,20 @@ pub(crate) fn case_references(case: &TestCase, chain: &[Collection]) -> (Vec<Str
 pub fn with_prerequisites(root: &Path, files: &[String]) -> Vec<String> {
     let writers = runtime_writers(root);
     let all: BTreeMap<String, discover::DiscoveredCase> =
-        discover::discover(&[root.join("collections")]).unwrap_or_default().into_iter().map(|d| (d.rel.clone(), d)).collect();
+        discover::discover(&[root.join("collections")])
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.rel.clone(), d))
+            .collect();
     // 集合 setup / teardown 失败记录的是 collection.json：重跑该集合下的全部用例
     let files: Vec<String> = files
         .iter()
         .flat_map(|f| match f.strip_suffix("collection.json") {
-            Some(dir) => all.keys().filter(|k| k.starts_with(dir)).cloned().collect::<Vec<_>>(),
+            Some(dir) => all
+                .keys()
+                .filter(|k| k.starts_with(dir))
+                .cloned()
+                .collect::<Vec<_>>(),
             None => vec![f.clone()],
         })
         .collect();
@@ -220,7 +270,9 @@ pub fn with_prerequisites(root: &Path, files: &[String]) -> Vec<String> {
     let mut queue: Vec<String> = files.clone();
     while let Some(f) = queue.pop() {
         let Some(dc) = all.get(&f) else { continue };
-        let Ok(case) = load_strict::<TestCase>(&dc.path) else { continue };
+        let Ok(case) = load_strict::<TestCase>(&dc.path) else {
+            continue;
+        };
         for var in case_references(&case, &dc.chain).0 {
             for w in writers.get(&var).into_iter().flatten() {
                 // 只补排在它前面的用例（完整运行时也是它们先捕获）；集合 setup 随集合自动执行
@@ -236,25 +288,52 @@ pub fn with_prerequisites(root: &Path, files: &[String]) -> Vec<String> {
 /// 单发（send）前要先运行的用例：本用例引用的运行时变量（由前面的用例捕获，如 token / owner）
 /// 既不在会话里、也没有静态定义时，补上排在它前面、最近的那个写入者（递归）。
 /// 返回 (用例, 它补上的变量)，相对项目根、按执行序；没有缺的变量时为空
-pub fn send_prerequisites(root: &Path, case_path: &Path, env: &str, known: &std::collections::BTreeSet<String>) -> Vec<(String, Vec<String>)> {
+pub fn send_prerequisites(
+    root: &Path,
+    case_path: &Path,
+    env: &str,
+    known: &std::collections::BTreeSet<String>,
+) -> Vec<(String, Vec<String>)> {
     // 相对路径找到的项目根可能是空路径（= 当前目录）
     let canon = |p: &Path| {
-        let p = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
         std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
     };
     let root = canon(root);
-    let Ok(rel) = canon(case_path).strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")) else { return vec![] };
+    let Ok(rel) = canon(case_path)
+        .strip_prefix(&root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+    else {
+        return vec![];
+    };
     let mut known = known.clone();
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut queue = vec![rel];
     while let Some(f) = queue.pop() {
-        let Ok(preview) = case_vars(&root.join(&f), env) else { continue };
-        for rv in preview.runtime.iter().filter(|r| r.used && !r.shadows_static) {
+        let Ok(preview) = case_vars(&root.join(&f), env) else {
+            continue;
+        };
+        for rv in preview
+            .runtime
+            .iter()
+            .filter(|r| r.used && !r.shadows_static)
+        {
             if known.contains(&rv.name) {
                 continue;
             }
             // 集合 setup 随集合自动执行，不用补
-            let Some(w) = rv.writers.iter().filter(|w| w.as_str() < f.as_str() && !w.ends_with("collection.json")).max() else { continue };
+            let Some(w) = rv
+                .writers
+                .iter()
+                .filter(|w| w.as_str() < f.as_str() && !w.ends_with("collection.json"))
+                .max()
+            else {
+                continue;
+            };
             known.insert(rv.name.clone());
             let vars = out.entry(w.clone()).or_default();
             if vars.is_empty() {
@@ -282,11 +361,25 @@ pub(crate) fn runtime_writers(root: &Path) -> BTreeMap<String, Vec<String>> {
             add(c.var_writes(), &other.rel);
         }
     }
-    for entry in walkdir::WalkDir::new(root.join("collections")).into_iter().flatten() {
+    for entry in walkdir::WalkDir::new(root.join("collections"))
+        .into_iter()
+        .flatten()
+    {
         if entry.file_name() == "collection.json" {
             if let Ok(c) = load_strict::<Collection>(entry.path()) {
-                let rel = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
-                add(scan_var_writes(&c.setup).into_iter().chain(scan_var_writes(&c.teardown)).collect(), &rel);
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                add(
+                    scan_var_writes(&c.setup)
+                        .into_iter()
+                        .chain(scan_var_writes(&c.teardown))
+                        .collect(),
+                    &rel,
+                );
             }
         }
     }
@@ -296,7 +389,9 @@ pub(crate) fn runtime_writers(root: &Path) -> BTreeMap<String, Vec<String>> {
 /// 项目根 → 用例目录路径上每级存在的 collection.json（浅 → 深，与运行时继承顺序一致）
 fn collection_files(root: &Path, case_path: &Path) -> Vec<std::path::PathBuf> {
     let dir = case_path.parent().unwrap_or(root);
-    let Ok(rel) = dir.strip_prefix(root) else { return vec![] };
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return vec![];
+    };
     let mut cur = root.to_path_buf();
     let mut out = vec![];
     for seg in rel.components() {
@@ -313,14 +408,29 @@ fn collection_files(root: &Path, case_path: &Path) -> Vec<std::path::PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Segment {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// 静态可解析：值已脱敏（secret → ****）
-    Var { name: String, value: String, source: String, defined_in: String },
+    Var {
+        name: String,
+        value: String,
+        source: String,
+        defined_in: String,
+    },
     /// 由前序用例 / 集合脚本在运行时写入
-    Runtime { name: String, writers: Vec<String> },
+    Runtime {
+        name: String,
+        writers: Vec<String>,
+    },
     /// `{{%NAME}}` 进程环境变量
-    Process { name: String, set: bool },
-    Undefined { name: String },
+    Process {
+        name: String,
+        set: bool,
+    },
+    Undefined {
+        name: String,
+    },
 }
 
 impl VarsPreview {
@@ -334,7 +444,9 @@ impl VarsPreview {
             let Some(end) = after.find("}}") else { break };
             text.push_str(&rest[..start]);
             if !text.is_empty() {
-                out.push(Segment::Text { text: std::mem::take(&mut text) });
+                out.push(Segment::Text {
+                    text: std::mem::take(&mut text),
+                });
             }
             let inner = after[..end].trim();
             out.push(self.segment(inner));
@@ -349,15 +461,31 @@ impl VarsPreview {
 
     fn segment(&self, inner: &str) -> Segment {
         if let Some(p) = inner.strip_prefix('%') {
-            return Segment::Process { name: p.to_string(), set: std::env::var_os(p).is_some() };
+            return Segment::Process {
+                name: p.to_string(),
+                set: std::env::var_os(p).is_some(),
+            };
         }
-        let name = inner.split(':').next().unwrap_or_default().trim().to_string();
+        let name = inner
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         // 运行时捕获优先级最高：静态值只是首个请求前的初值
         if let Some(r) = self.runtime.iter().find(|r| r.name == name) {
-            return Segment::Runtime { name, writers: r.writers.clone() };
+            return Segment::Runtime {
+                name,
+                writers: r.writers.clone(),
+            };
         }
         match self.entries.iter().find(|e| e.name == name) {
-            Some(e) => Segment::Var { value: e.value.clone(), source: e.source.clone(), defined_in: e.defined_in.clone(), name },
+            Some(e) => Segment::Var {
+                value: e.value.clone(),
+                source: e.source.clone(),
+                defined_in: e.defined_in.clone(),
+                name,
+            },
             None => Segment::Undefined { name },
         }
     }
@@ -369,7 +497,9 @@ impl VarsPreview {
             .map(|s| match s {
                 Segment::Text { text } => text,
                 Segment::Var { value, .. } => value,
-                Segment::Runtime { name, .. } | Segment::Undefined { name } => format!("{{{{{name}}}}}"),
+                Segment::Runtime { name, .. } | Segment::Undefined { name } => {
+                    format!("{{{{{name}}}}}")
+                }
                 Segment::Process { name, .. } => format!("{{{{%{name}}}}}"),
             })
             .collect()
@@ -392,27 +522,59 @@ mod tests {
         };
         w("codebaby.json", r#"{"version": 1, "defaultEnv": "dev"}"#);
         w("envs/dev.json", r#"{"vars": {"baseUrl": "http://x"}}"#);
-        let get = |url: &str, capture: &str| format!(r#"{{"request": {{"method": "GET", "url": "{url}"}}, "capture": {capture}}}"#);
-        w("collections/a/01-登录.json", &get("{{baseUrl}}/login", r#"{"token": "token"}"#));
-        w("collections/a/02-下单.json", &get("{{baseUrl}}/orders?t={{token}}", r#"{"orderId": "id"}"#));
-        w("collections/a/03-详情.json", &get("{{baseUrl}}/orders/{{orderId}}?t={{token}}", "{}"));
+        let get = |url: &str, capture: &str| {
+            format!(r#"{{"request": {{"method": "GET", "url": "{url}"}}, "capture": {capture}}}"#)
+        };
+        w(
+            "collections/a/01-登录.json",
+            &get("{{baseUrl}}/login", r#"{"token": "token"}"#),
+        );
+        w(
+            "collections/a/02-下单.json",
+            &get("{{baseUrl}}/orders?t={{token}}", r#"{"orderId": "id"}"#),
+        );
+        w(
+            "collections/a/03-详情.json",
+            &get("{{baseUrl}}/orders/{{orderId}}?t={{token}}", "{}"),
+        );
         let target = root.join("collections/a/03-详情.json");
         let known = std::collections::BTreeSet::new();
         assert_eq!(
             send_prerequisites(root, &target, "dev", &known),
             vec![
-                ("collections/a/01-登录.json".to_string(), vec!["token".to_string()]),
-                ("collections/a/02-下单.json".to_string(), vec!["orderId".to_string()]),
+                (
+                    "collections/a/01-登录.json".to_string(),
+                    vec!["token".to_string()]
+                ),
+                (
+                    "collections/a/02-下单.json".to_string(),
+                    vec!["orderId".to_string()]
+                ),
             ]
         );
         // 会话里已有 token：只补下单（下单自己用的 token 也已有）
         let known: std::collections::BTreeSet<String> = ["token".to_string()].into();
-        assert_eq!(send_prerequisites(root, &target, "dev", &known), vec![("collections/a/02-下单.json".to_string(), vec!["orderId".to_string()])]);
+        assert_eq!(
+            send_prerequisites(root, &target, "dev", &known),
+            vec![(
+                "collections/a/02-下单.json".to_string(),
+                vec!["orderId".to_string()]
+            )]
+        );
         // 环境里静态定义了：不补
-        w("envs/dev.json", r#"{"vars": {"baseUrl": "http://x", "token": "t", "orderId": "1"}}"#);
+        w(
+            "envs/dev.json",
+            r#"{"vars": {"baseUrl": "http://x", "token": "t", "orderId": "1"}}"#,
+        );
         assert!(send_prerequisites(root, &target, "dev", &Default::default()).is_empty());
         // 第一个用例没有依赖
-        assert!(send_prerequisites(root, &root.join("collections/a/01-登录.json"), "dev", &Default::default()).is_empty());
+        assert!(send_prerequisites(
+            root,
+            &root.join("collections/a/01-登录.json"),
+            "dev",
+            &Default::default()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -434,16 +596,27 @@ mod tests {
         let base = p.entries.iter().find(|e| e.name == "baseUrl").unwrap();
         assert_eq!(base.defined_in, "envs/dev.json");
         let segs = p.segments("{{baseUrl}}/u/{{token}}?x={{nope}}&h={{%HOME}}");
-        assert_eq!(segs[0], Segment::Var {
-            name: "baseUrl".into(),
-            value: "http://localhost:8080".into(),
-            source: "环境 dev".into(),
-            defined_in: "envs/dev.json".into(),
-        });
+        assert_eq!(
+            segs[0],
+            Segment::Var {
+                name: "baseUrl".into(),
+                value: "http://localhost:8080".into(),
+                source: "环境 dev".into(),
+                defined_in: "envs/dev.json".into(),
+            }
+        );
         assert_eq!(segs[1], Segment::Text { text: "/u/".into() });
         assert!(matches!(&segs[2], Segment::Runtime { name, .. } if name == "token"));
-        assert_eq!(segs[4], Segment::Undefined { name: "nope".into() });
+        assert_eq!(
+            segs[4],
+            Segment::Undefined {
+                name: "nope".into()
+            }
+        );
         assert!(matches!(&segs[6], Segment::Process { name, .. } if name == "HOME"));
-        assert_eq!(p.render_preview("{{baseUrl}}/a/{{token}}"), "http://localhost:8080/a/{{token}}");
+        assert_eq!(
+            p.render_preview("{{baseUrl}}/a/{{token}}"),
+            "http://localhost:8080/a/{{token}}"
+        );
     }
 }

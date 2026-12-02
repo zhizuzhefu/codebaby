@@ -3,7 +3,7 @@
 //! - App 与 CLI 同版本同构建（打包脚本一起编译、一起签名），链接后终端 / AI / CI 用的就是这一份
 //! - /usr/local/bin 不可写时通过系统授权对话框（osascript）创建
 //! - 用户 shell 的 PATH 里若有更靠前的其他 `codebaby`（如 ~/.cargo/bin），明确提示被遮蔽
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context as _, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,14 +18,23 @@ pub fn bundled() -> Option<PathBuf> {
 
 fn version_of(bin: &Path) -> Option<String> {
     let out = Command::new(bin).arg("--version").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// 用户登录 shell 中 `codebaby` 实际解析到的路径（GUI 进程自身的 PATH 很短，不代表终端）
 fn resolved_in_shell() -> Option<PathBuf> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let out = Command::new(shell).args(["-lic", "command -v codebaby"]).output().ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).rfind(|l| l.starts_with('/'))?.to_string();
+    let out = Command::new(shell)
+        .args(["-lic", "command -v codebaby"])
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with('/'))?
+        .to_string();
     Some(PathBuf::from(line))
 }
 
@@ -37,11 +46,15 @@ pub struct Installed {
 
 /// 创建 / 更新链接（阻塞：可能弹出系统授权对话框，调用方放后台线程）
 pub fn install() -> Result<Installed> {
-    let src = bundled().ok_or_else(|| anyhow!("App 中没有内置命令行工具（开发构建请先 cargo build -p codebaby）"))?;
+    let src = bundled().ok_or_else(|| {
+        anyhow!("App 中没有内置命令行工具（开发构建请先 cargo build -p codebaby）")
+    })?;
     let link = Path::new(LINK);
     let already = std::fs::read_link(link).is_ok_and(|t| t == src);
     if !already {
-        if link.exists() && std::fs::symlink_metadata(link).is_ok_and(|m| !m.file_type().is_symlink()) {
+        if link.exists()
+            && std::fs::symlink_metadata(link).is_ok_and(|m| !m.file_type().is_symlink())
+        {
             bail!("{LINK} 已存在且不是链接（可能是手动复制的旧版本），请先自行删除后重试");
         }
         let direct = std::fs::create_dir_all("/usr/local/bin")
@@ -52,9 +65,18 @@ pub fn install() -> Result<Installed> {
             .is_ok();
         if !direct {
             // 需要管理员权限：系统授权对话框
-            let cmd = format!("mkdir -p /usr/local/bin && ln -sfn {} {LINK}", sh_quote(&src.to_string_lossy()));
-            let script = format!("do shell script \"{}\" with administrator privileges", cmd.replace('\\', "\\\\").replace('"', "\\\""));
-            let out = Command::new("osascript").args(["-e", &script]).output().context("无法调用 osascript")?;
+            let cmd = format!(
+                "mkdir -p /usr/local/bin && ln -sfn {} {LINK}",
+                sh_quote(&src.to_string_lossy())
+            );
+            let script = format!(
+                "do shell script \"{}\" with administrator privileges",
+                cmd.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let out = Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .context("无法调用 osascript")?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 if err.contains("-128") {
@@ -73,7 +95,14 @@ pub fn install() -> Result<Installed> {
         )
     });
     Ok(Installed {
-        message: format!("{} {LINK} → App 内置的 {version}", if already { "已是最新：" } else { "已安装：" }),
+        message: format!(
+            "{} {LINK} → App 内置的 {version}",
+            if already {
+                "已是最新："
+            } else {
+                "已安装："
+            }
+        ),
         warning,
     })
 }

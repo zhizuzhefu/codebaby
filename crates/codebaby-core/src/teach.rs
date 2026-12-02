@@ -11,8 +11,8 @@
 //! | `env-guard-script` | setup 里用脚本限制环境 | 已有流程固定该环境时删除 |
 //!
 //! 改写保证语义不变：只改能完整翻译的断言（一条 `a && b` 要么整条改写，要么原样保留）。
-use crate::expect::{OPERATORS, is_operator_object};
-use serde_json::{Map, Value, json};
+use crate::expect::{is_operator_object, OPERATORS};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 /// 写法建议的规则名：不影响验收结论，由 `fmt --fix` 或 AI 处理（Desktop 不当作「警告」列给人看）
@@ -37,7 +37,11 @@ pub struct Advice {
 }
 
 fn advice(rule: &'static str, fixable: bool, message: String) -> Advice {
-    Advice { rule, message, fixable }
+    Advice {
+        rule,
+        message,
+        fixable,
+    }
 }
 
 /// 项目上下文：各环境的 baseUrl、固定了环境的流程覆盖的目录
@@ -53,8 +57,15 @@ impl Context {
     pub fn load(root: &Path) -> Context {
         let mut ctx = Context::default();
         for env in crate::config::list_envs(root) {
-            if let Ok(f) = crate::config::load_strict::<crate::config::EnvFile>(&crate::config::env_path(root, &env)) {
-                if let Some(b) = f.vars.get("baseUrl").map(|v| v.value.trim_end_matches('/').to_string()).filter(|b| b.contains("://")) {
+            if let Ok(f) = crate::config::load_strict::<crate::config::EnvFile>(
+                &crate::config::env_path(root, &env),
+            ) {
+                if let Some(b) = f
+                    .vars
+                    .get("baseUrl")
+                    .map(|v| v.value.trim_end_matches('/').to_string())
+                    .filter(|b| b.contains("://"))
+                {
                     ctx.base_urls.push((env, b));
                 }
             }
@@ -77,7 +88,10 @@ impl Context {
     /// 覆盖 dir 的固定环境流程：(环境, 流程 key)
     fn pinned_for(&self, dir: &Path) -> Option<(&str, &str)> {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        self.pinned.iter().find(|(d, _, _)| dir.starts_with(d)).map(|(_, e, k)| (e.as_str(), k.as_str()))
+        self.pinned
+            .iter()
+            .find(|(d, _, _)| dir.starts_with(d))
+            .map(|(_, e, k)| (e.as_str(), k.as_str()))
     }
 }
 
@@ -88,18 +102,45 @@ pub fn project_advice(project: &crate::config::Project) -> Vec<Advice> {
     let mut groups: BTreeMap<(String, Option<String>), Vec<&str>> = BTreeMap::new();
     for (key, wf) in &project.workflows {
         if let (true, Some(first)) = (wf.needs.is_empty(), wf.steps.first()) {
-            groups.entry((first.run.trim_end_matches('/').to_string(), first.as_user.clone())).or_default().push(key);
+            groups
+                .entry((
+                    first.run.trim_end_matches('/').to_string(),
+                    first.as_user.clone(),
+                ))
+                .or_default()
+                .push(key);
         }
     }
     let mut out = vec![];
     for ((run, user), flows) in groups.into_iter().filter(|(_, f)| f.len() >= 2) {
-        let stem = run.rsplit('/').next().unwrap_or(&run).trim_end_matches(".json");
-        let stem: String = stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_').chars().filter(|c| !c.is_whitespace()).collect();
-        let base = if stem.is_empty() { "shared".to_string() } else { format!("base-{stem}") };
-        let base = if project.workflows.contains_key(&base) { format!("{base}-1") } else { base };
-        let as_arg = user.as_ref().map(|u| format!(" --as {u}")).unwrap_or_default();
+        let stem = run
+            .rsplit('/')
+            .next()
+            .unwrap_or(&run)
+            .trim_end_matches(".json");
+        let stem: String = stem
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_')
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let base = if stem.is_empty() {
+            "shared".to_string()
+        } else {
+            format!("base-{stem}")
+        };
+        let base = if project.workflows.contains_key(&base) {
+            format!("{base}-1")
+        } else {
+            base
+        };
+        let as_arg = user
+            .as_ref()
+            .map(|u| format!(" --as {u}"))
+            .unwrap_or_default();
         let mut cmds = vec![if user.is_some() {
-            format!("codebaby workflow new {base} ; codebaby workflow step add {base} {run}{as_arg}")
+            format!(
+                "codebaby workflow new {base} ; codebaby workflow step add {base} {run}{as_arg}"
+            )
         } else {
             format!("codebaby workflow new {base} --step {run}")
         }];
@@ -124,7 +165,9 @@ pub fn project_advice(project: &crate::config::Project) -> Vec<Advice> {
 pub fn upgrade_case(doc: &Value, ctx: &Context) -> (Value, Vec<Advice>) {
     let mut d = doc.clone();
     let mut out = vec![];
-    let Some(obj) = d.as_object_mut() else { return (d, out) };
+    let Some(obj) = d.as_object_mut() else {
+        return (d, out);
+    };
     legacy_status(obj, &mut out);
     prefer_expect(obj, &mut out);
     prefer_capture(obj, &mut out);
@@ -137,9 +180,15 @@ pub fn upgrade_case(doc: &Value, ctx: &Context) -> (Value, Vec<Advice>) {
 pub fn upgrade_collection(doc: &Value, dir: &Path, ctx: &Context) -> (Value, Vec<Advice>) {
     let mut d = doc.clone();
     let mut out = vec![];
-    let Some(obj) = d.as_object_mut() else { return (d, out) };
-    let Some(setup) = obj.get("setup").and_then(Value::as_str).map(str::to_string) else { return (d, out) };
-    let Some((guarded, rest)) = strip_env_guard(&setup) else { return (d, out) };
+    let Some(obj) = d.as_object_mut() else {
+        return (d, out);
+    };
+    let Some(setup) = obj.get("setup").and_then(Value::as_str).map(str::to_string) else {
+        return (d, out);
+    };
+    let Some((guarded, rest)) = strip_env_guard(&setup) else {
+        return (d, out);
+    };
     match ctx.pinned_for(dir) {
         Some((env, wf)) => {
             out.push(advice(
@@ -165,13 +214,21 @@ pub fn upgrade_collection(doc: &Value, dir: &Path, ctx: &Context) -> (Value, Vec
 // ---------------------------------------------------------------- 规则
 
 fn legacy_status(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
-    let Some(old) = obj.get("expectStatus").cloned() else { return };
+    let Some(old) = obj.get("expectStatus").cloned() else {
+        return;
+    };
     let cur = obj.get("expect").and_then(|e| e.get("status")).cloned();
     match cur {
         Some(c) if c != old => return, // 两处不一致：validate 报 expect-status-dup，需人工决定
         _ => {}
     }
-    out.push(advice("legacy-expect-status", true, format!("expectStatus 是旧写法：改为 \"expect\": {{\"status\": {old}}}（codebaby fmt --fix）")));
+    out.push(advice(
+        "legacy-expect-status",
+        true,
+        format!(
+            "expectStatus 是旧写法：改为 \"expect\": {{\"status\": {old}}}（codebaby fmt --fix）"
+        ),
+    ));
     obj.remove("expectStatus");
     let expect = expect_obj(obj);
     if !expect.contains_key("status") {
@@ -192,9 +249,15 @@ fn expect_obj(obj: &mut Map<String, Value>) -> &mut Map<String, Value> {
 
 /// JS 断言 → expect：整条可翻译才改写；长段程序给出拆分建议
 fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
-    let Some(tests) = obj.get("tests").and_then(Value::as_array).cloned() else { return };
+    let Some(tests) = obj.get("tests").and_then(Value::as_array).cloned() else {
+        return;
+    };
     let mut keep = vec![];
-    let mut expect = obj.get("expect").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut expect = obj
+        .get("expect")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let mut converted = vec![];
     for (i, t) in tests.iter().enumerate() {
         let Some(src) = t.as_str() else {
@@ -203,17 +266,34 @@ fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
         };
         let attempt = translate_test(src).and_then(|items| {
             let mut next = expect.clone();
-            items.iter().try_for_each(|a| merge(&mut next, a)).map(|_| (next, items))
+            items
+                .iter()
+                .try_for_each(|a| merge(&mut next, a))
+                .map(|_| (next, items))
         });
         match attempt {
             Some((next, items)) => {
                 expect = next;
-                converted.push(format!("第 {} 条 → {}", i + 1, items.iter().map(Assertion::snippet).collect::<Vec<_>>().join("，")));
+                converted.push(format!(
+                    "第 {} 条 → {}",
+                    i + 1,
+                    items
+                        .iter()
+                        .map(Assertion::snippet)
+                        .collect::<Vec<_>>()
+                        .join("，")
+                ));
             }
             None => {
                 let len = src.chars().count();
                 if len > 120 || src.contains("function") || src.contains("return ") {
-                    let head: String = src.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(50).collect();
+                    let head: String = src
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(50)
+                        .collect();
                     out.push(advice(
                         "long-js-test",
                         false,
@@ -230,7 +310,14 @@ fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
     if converted.is_empty() {
         return;
     }
-    out.push(advice("prefer-expect", true, format!("JS 断言可以写成声明式 expect：{}（codebaby fmt --fix · guide expect）", converted.join("；"))));
+    out.push(advice(
+        "prefer-expect",
+        true,
+        format!(
+            "JS 断言可以写成声明式 expect：{}（codebaby fmt --fix · guide expect）",
+            converted.join("；")
+        ),
+    ));
     obj.insert("expect".into(), Value::Object(expect));
     if keep.is_empty() {
         obj.remove("tests");
@@ -241,13 +328,23 @@ fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
 
 /// post 里的简单取值 `vars.x = <响应路径>` → capture；其余语句原样保留
 fn prefer_capture(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
-    let Some(post) = obj.get("post").and_then(Value::as_str).map(str::to_string) else { return };
-    let mut capture = obj.get("capture").and_then(Value::as_object).cloned().unwrap_or_default();
+    let Some(post) = obj.get("post").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    let mut capture = obj
+        .get("capture")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let mut keep = vec![];
     let mut moved = vec![];
     for stmt in split_statements(&post) {
         match translate_capture(&stmt) {
-            Some((name, from)) if capture.get(&name).is_none_or(|v| v.as_str() == Some(from.as_str())) => {
+            Some((name, from))
+                if capture
+                    .get(&name)
+                    .is_none_or(|v| v.as_str() == Some(from.as_str())) =>
+            {
                 moved.push(format!("\"{name}\": \"{from}\""));
                 capture.insert(name, Value::String(from));
             }
@@ -272,11 +369,24 @@ fn prefer_capture(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
 }
 
 fn hardcoded_base_url(obj: &mut Map<String, Value>, ctx: &Context, out: &mut Vec<Advice>) {
-    let Some(url) = obj.get("request").and_then(|r| r.get("url")).and_then(Value::as_str).map(str::to_string) else { return };
+    let Some(url) = obj
+        .get("request")
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
-    let hit = ctx.base_urls.iter().filter(|(_, b)| url == *b || url.starts_with(&format!("{b}/")) || url.starts_with(&format!("{b}?"))).max_by_key(|(_, b)| b.len());
+    let hit = ctx
+        .base_urls
+        .iter()
+        .filter(|(_, b)| {
+            url == *b || url.starts_with(&format!("{b}/")) || url.starts_with(&format!("{b}?"))
+        })
+        .max_by_key(|(_, b)| b.len());
     match hit {
         Some((env, base)) => {
             let fixed = format!("{{{{baseUrl}}}}{}", &url[base.len()..]);
@@ -299,9 +409,15 @@ fn hardcoded_base_url(obj: &mut Map<String, Value>, ctx: &Context, out: &mut Vec
 
 /// `Number(env.x)` / `Number(vars.x)`：x 在每一行数据里都已经是数字 → 多余
 fn redundant_number(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
-    let Some(rows) = obj.get("cases").and_then(Value::as_array) else { return };
+    let Some(rows) = obj.get("cases").and_then(Value::as_array) else {
+        return;
+    };
     let numeric: Vec<String> = {
-        let mut keys: Vec<String> = rows.iter().filter_map(Value::as_object).flat_map(|r| r.keys().cloned()).collect();
+        let mut keys: Vec<String> = rows
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|r| r.keys().cloned())
+            .collect();
         keys.sort();
         keys.dedup();
         keys.into_iter()
@@ -342,7 +458,10 @@ fn redundant_number(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
         out.push(advice(
             "redundant-number",
             true,
-            format!("{} 多余：数据行里已经是数字，脚本里直接用（codebaby fmt --fix · guide data）", hits.join("、")),
+            format!(
+                "{} 多余：数据行里已经是数字，脚本里直接用（codebaby fmt --fix · guide data）",
+                hits.join("、")
+            ),
         ));
     }
 }
@@ -354,7 +473,12 @@ fn strip_env_guard(src: &str) -> Option<(String, String)> {
     )
     .expect("regex");
     let m = re.captures(src)?;
-    let cond = m.get(1)?.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
+    let cond = m
+        .get(1)?
+        .as_str()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     Some((cond, src[m.get(0)?.end()..].trim().to_string()))
 }
 
@@ -371,15 +495,25 @@ enum Assertion {
 
 impl Assertion {
     fn matcher(op: &str, v: &Value) -> Value {
-        if op == "=" { v.clone() } else { Value::Object(Map::from_iter([(op.to_string(), v.clone())])) }
+        if op == "=" {
+            v.clone()
+        } else {
+            Value::Object(Map::from_iter([(op.to_string(), v.clone())]))
+        }
     }
 
     fn snippet(&self) -> String {
         match self {
             Assertion::Status(s) if s.len() == 1 => format!("status {}", s[0]),
             Assertion::Status(s) => format!("status {s:?}"),
-            Assertion::Body(p, op, v) => format!("\"{p}\": {}", crate::expect::inline_json(&Self::matcher(op, v))),
-            Assertion::Header(h, op, v) => format!("header \"{h}\": {}", crate::expect::inline_json(&Self::matcher(op, v))),
+            Assertion::Body(p, op, v) => format!(
+                "\"{p}\": {}",
+                crate::expect::inline_json(&Self::matcher(op, v))
+            ),
+            Assertion::Header(h, op, v) => format!(
+                "header \"{h}\": {}",
+                crate::expect::inline_json(&Self::matcher(op, v))
+            ),
         }
     }
 }
@@ -388,7 +522,11 @@ impl Assertion {
 fn merge(expect: &mut Map<String, Value>, a: &Assertion) -> Option<()> {
     let (section, key, op, v) = match a {
         Assertion::Status(list) => {
-            let v = if list.len() == 1 { json!(list[0]) } else { json!(list) };
+            let v = if list.len() == 1 {
+                json!(list[0])
+            } else {
+                json!(list)
+            };
             return match expect.get("status") {
                 Some(cur) if *cur != v => None,
                 _ => {
@@ -400,7 +538,10 @@ fn merge(expect: &mut Map<String, Value>, a: &Assertion) -> Option<()> {
         Assertion::Body(p, op, v) => ("body", p, op, v),
         Assertion::Header(h, op, v) => ("headers", h, op, v),
     };
-    let sec = expect.entry(section).or_insert_with(|| json!({})).as_object_mut()?;
+    let sec = expect
+        .entry(section)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?;
     let new = Assertion::matcher(op, v);
     match sec.get(key.as_str()).cloned() {
         None => {
@@ -410,7 +551,11 @@ fn merge(expect: &mut Map<String, Value>, a: &Assertion) -> Option<()> {
         Some(cur) => {
             // 合并成运算符对象：字面量 L → {"eq": L}
             let as_ops = |x: &Value| -> Map<String, Value> {
-                if is_operator_object(x) { x.as_object().cloned().unwrap_or_default() } else { Map::from_iter([("eq".to_string(), x.clone())]) }
+                if is_operator_object(x) {
+                    x.as_object().cloned().unwrap_or_default()
+                } else {
+                    Map::from_iter([("eq".to_string(), x.clone())])
+                }
             };
             let mut ops = as_ops(&cur);
             for (k, x) in as_ops(&new) {
@@ -432,7 +577,10 @@ fn translate_test(src: &str) -> Option<Vec<Assertion>> {
     let expr = Parser::parse(src)?;
     let mut clauses = vec![];
     flatten_and(expr, &mut clauses);
-    let items: Vec<Assertion> = clauses.into_iter().map(|c| translate_clause(&c)).collect::<Option<_>>()?;
+    let items: Vec<Assertion> = clauses
+        .into_iter()
+        .map(|c| translate_clause(&c))
+        .collect::<Option<_>>()?;
     // JS 里 a.b.c === undefined 在 a.b 不存在（或为 null）时会抛错 = 失败；expect 的 exists:false 会通过。
     // 补上「父级存在且不为 null」，结论与原 JS 一致
     let mut out = vec![];
@@ -440,7 +588,11 @@ fn translate_test(src: &str) -> Option<Vec<Assertion>> {
         if let Assertion::Body(path, op, Value::Bool(false)) = &a {
             if op == "exists" {
                 if let Some(parent) = parent_path(path) {
-                    out.push(Assertion::Body(parent.clone(), "exists".into(), json!(true)));
+                    out.push(Assertion::Body(
+                        parent.clone(),
+                        "exists".into(),
+                        json!(true),
+                    ));
                     out.push(Assertion::Body(parent, "ne".into(), Value::Null));
                 }
             }
@@ -480,19 +632,31 @@ fn translate_clause(e: &Expr) -> Option<Assertion> {
             let (base, method) = member(callee)?;
             match (method, args.as_slice()) {
                 ("includes", [arg]) if is_status(arg) => match base {
-                    Expr::Array(items) => Some(Assertion::Status(items.iter().map(status_code).collect::<Option<Vec<_>>>()?)),
+                    Expr::Array(items) => Some(Assertion::Status(
+                        items.iter().map(status_code).collect::<Option<Vec<_>>>()?,
+                    )),
                     _ => None,
                 },
                 ("includes" | "startsWith" | "endsWith", [arg]) => {
-                    let op = if method == "includes" { "contains" } else { method };
+                    let op = if method == "includes" {
+                        "contains"
+                    } else {
+                        method
+                    };
                     target(base, op, value(arg)?)
                 }
                 ("test", [arg]) => match base {
-                    Expr::Regex(re, flags) if flags.is_empty() => target(arg, "matches", Value::String(re.clone())),
+                    Expr::Regex(re, flags) if flags.is_empty() => {
+                        target(arg, "matches", Value::String(re.clone()))
+                    }
                     _ => None,
                 },
-                ("isArray", [arg]) if matches!(base, Expr::Ident(n) if n == "Array") => target(arg, "type", json!("array")),
-                ("isInteger", [arg]) if matches!(base, Expr::Ident(n) if n == "Number") => target(arg, "type", json!("integer")),
+                ("isArray", [arg]) if matches!(base, Expr::Ident(n) if n == "Array") => {
+                    target(arg, "type", json!("array"))
+                }
+                ("isInteger", [arg]) if matches!(base, Expr::Ident(n) if n == "Number") => {
+                    target(arg, "type", json!("integer"))
+                }
                 _ => None,
             }
         }
@@ -531,7 +695,9 @@ fn cmp_assertion(op: &str, l: &Expr, r: &Expr) -> Option<Assertion> {
             ("===" | "==", "undefined") => target(inner, "exists", json!(false)),
             ("!==" | "!=", "undefined") => target(inner, "exists", json!(true)),
             // JS 的 typeof 没有 integer / null / array，'object' 还包括数组与 null：只翻译含义一致的
-            ("===" | "==", t @ ("string" | "number" | "boolean")) => target(inner, "type", json!(t)),
+            ("===" | "==", t @ ("string" | "number" | "boolean")) => {
+                target(inner, "type", json!(t))
+            }
             _ => None,
         };
     }
@@ -581,7 +747,8 @@ fn op_name(op: &str) -> Option<&'static str> {
 }
 
 fn is_placeholder(v: &Value) -> bool {
-    v.as_str().is_some_and(|s| s.starts_with("{{") && s.ends_with("}}") && s.matches("{{").count() == 1)
+    v.as_str()
+        .is_some_and(|s| s.starts_with("{{") && s.ends_with("}}") && s.matches("{{").count() == 1)
 }
 
 /// 断言对象：响应体路径或响应头
@@ -613,26 +780,37 @@ fn member(e: &Expr) -> Option<(&Expr, &str)> {
 
 /// 响应体路径：data.a.b / data['a'][0] / res.json().a / res.json('a.b.0')
 fn path_of(e: &Expr) -> Option<String> {
-    let key_ok = |k: &str| !k.is_empty() && k != "*" && !k.contains(['.', '[', ']']) && !k.starts_with('$');
+    let key_ok =
+        |k: &str| !k.is_empty() && k != "*" && !k.contains(['.', '[', ']']) && !k.starts_with('$');
     match e {
         Expr::Ident(n) if n == "data" => Some(String::new()),
-        Expr::Call(callee, args) if matches!(member(callee), Some((Expr::Ident(r), "json")) if r == "res") => match args.as_slice() {
-            [] => Some(String::new()),
-            [Expr::Str(p)] if p.split('.').all(key_ok) => Some(p.clone()),
-            _ => None,
-        },
+        Expr::Call(callee, args) if matches!(member(callee), Some((Expr::Ident(r), "json")) if r == "res") => {
+            match args.as_slice() {
+                [] => Some(String::new()),
+                [Expr::Str(p)] if p.split('.').all(key_ok) => Some(p.clone()),
+                _ => None,
+            }
+        }
         Expr::Member(base, k) => {
             let b = path_of(base)?;
             if !key_ok(k) || k == "length" {
                 return None;
             }
-            Some(if b.is_empty() { k.clone() } else { format!("{b}.{k}") })
+            Some(if b.is_empty() {
+                k.clone()
+            } else {
+                format!("{b}.{k}")
+            })
         }
         Expr::Index(base, idx) => {
             let b = path_of(base)?;
             match &**idx {
                 Expr::Num(n) if n.chars().all(|c| c.is_ascii_digit()) => Some(format!("{b}[{n}]")),
-                Expr::Str(k) if key_ok(k) => Some(if b.is_empty() { k.clone() } else { format!("{b}.{k}") }),
+                Expr::Str(k) if key_ok(k) => Some(if b.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{b}.{k}")
+                }),
                 _ => None,
             }
         }
@@ -642,7 +820,8 @@ fn path_of(e: &Expr) -> Option<String> {
 
 /// 响应头：res.headers['content-type'] / res.headers.etag
 fn header_of(e: &Expr) -> Option<String> {
-    let is_headers = |b: &Expr| matches!(member(b), Some((Expr::Ident(r), "headers")) if r == "res");
+    let is_headers =
+        |b: &Expr| matches!(member(b), Some((Expr::Ident(r), "headers")) if r == "res");
     match e {
         Expr::Index(b, k) if is_headers(b) => match &**k {
             Expr::Str(h) => Some(h.clone()),
@@ -661,16 +840,22 @@ fn value(e: &Expr) -> Option<Value> {
         Expr::Ident(n) if n == "true" => Some(json!(true)),
         Expr::Ident(n) if n == "false" => Some(json!(false)),
         Expr::Ident(n) if n == "null" => Some(Value::Null),
-        Expr::Member(b, k) if matches!(&**b, Expr::Ident(s) if s == "env" || s == "vars") => Some(Value::String(format!("{{{{{k}}}}}"))),
-        Expr::Index(b, k) if matches!(&**b, Expr::Ident(s) if s == "env" || s == "vars") => match &**k {
-            Expr::Str(k) => Some(Value::String(format!("{{{{{k}}}}}"))),
-            _ => None,
-        },
+        Expr::Member(b, k) if matches!(&**b, Expr::Ident(s) if s == "env" || s == "vars") => {
+            Some(Value::String(format!("{{{{{k}}}}}")))
+        }
+        Expr::Index(b, k) if matches!(&**b, Expr::Ident(s) if s == "env" || s == "vars") => {
+            match &**k {
+                Expr::Str(k) => Some(Value::String(format!("{{{{{k}}}}}"))),
+                _ => None,
+            }
+        }
         // Number(env.x) / String(env.x)：expect 里 "{{x}}" 与数字按文本比较，不需要转换
-        Expr::Call(f, args) if matches!(&**f, Expr::Ident(n) if n == "Number" || n == "String") => match args.as_slice() {
-            [a] => value(a).filter(is_placeholder),
-            _ => None,
-        },
+        Expr::Call(f, args) if matches!(&**f, Expr::Ident(n) if n == "Number" || n == "String") => {
+            match args.as_slice() {
+                [a] => value(a).filter(is_placeholder),
+                _ => None,
+            }
+        }
         Expr::Bin(op, l, r) if op == "+" => {
             let (l, r) = (value(l)?, value(r)?);
             match (l, r) {
@@ -678,7 +863,11 @@ fn value(e: &Expr) -> Option<Value> {
                 _ => None,
             }
         }
-        Expr::Array(items) => items.iter().map(value).collect::<Option<Vec<_>>>().map(Value::Array),
+        Expr::Array(items) => items
+            .iter()
+            .map(value)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
         _ => None,
     }
 }
@@ -686,7 +875,9 @@ fn value(e: &Expr) -> Option<Value> {
 /// `vars.x = <响应路径>` / `vars.x = res.headers['h']`
 fn translate_capture(stmt: &str) -> Option<(String, String)> {
     let e = Parser::parse(stmt)?;
-    let Expr::Assign(lhs, rhs) = e else { return None };
+    let Expr::Assign(lhs, rhs) = e else {
+        return None;
+    };
     let name = match &*lhs {
         Expr::Member(b, k) if matches!(&**b, Expr::Ident(v) if v == "vars") => k.clone(),
         _ => return None,
@@ -773,7 +964,10 @@ enum Tok {
 }
 
 fn lex(src: &str) -> Option<Vec<Tok>> {
-    const PUNCT: &[&str] = &["===", "!==", "==", "!=", ">=", "<=", "&&", "||", ">", "<", "(", ")", "[", "]", ".", ",", "+", "-", "=", "!"];
+    const PUNCT: &[&str] = &[
+        "===", "!==", "==", "!=", ">=", "<=", "&&", "||", ">", "<", "(", ")", "[", "]", ".", ",",
+        "+", "-", "=", "!",
+    ];
     let chars: Vec<char> = src.chars().collect();
     let mut toks = vec![];
     let mut i = 0;
@@ -786,7 +980,10 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
         if c.is_ascii_digit() {
             let start = i;
             // 小数点后必须是数字：data.items.0.id 里的 0 后面是成员访问
-            while i < chars.len() && (chars[i].is_ascii_digit() || (chars[i] == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))) {
+            while i < chars.len()
+                && (chars[i].is_ascii_digit()
+                    || (chars[i] == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+            {
                 i += 1;
             }
             toks.push(Tok::Num(chars[start..i].iter().collect()));
@@ -794,7 +991,9 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
         }
         if c.is_alphabetic() || c == '_' || c == '$' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
                 i += 1;
             }
             toks.push(Tok::Ident(chars[start..i].iter().collect()));
@@ -824,7 +1023,10 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
             continue;
         }
         // 正则字面量：出现在「值」的位置（开头 / 运算符或左括号之后）
-        if c == '/' && matches!(toks.last(), None | Some(Tok::Punct(_))) && !matches!(toks.last(), Some(Tok::Punct(")" | "]"))) {
+        if c == '/'
+            && matches!(toks.last(), None | Some(Tok::Punct(_)))
+            && !matches!(toks.last(), Some(Tok::Punct(")" | "]")))
+        {
             let mut re = String::new();
             i += 1;
             let mut class = false;
@@ -874,7 +1076,10 @@ struct Parser {
 
 impl Parser {
     fn parse(src: &str) -> Option<Expr> {
-        let mut p = Parser { toks: lex(src.trim().trim_end_matches(';'))?, pos: 0 };
+        let mut p = Parser {
+            toks: lex(src.trim().trim_end_matches(';'))?,
+            pos: 0,
+        };
         let e = p.assign()?;
         (p.pos == p.toks.len()).then_some(e)
     }
@@ -991,7 +1196,14 @@ impl Parser {
         let t = self.toks.get(self.pos).cloned()?;
         self.pos += 1;
         match t {
-            Tok::Ident(n) if matches!(n.as_str(), "function" | "new" | "return" | "const" | "let" | "var") => None,
+            Tok::Ident(n)
+                if matches!(
+                    n.as_str(),
+                    "function" | "new" | "return" | "const" | "let" | "var"
+                ) =>
+            {
+                None
+            }
             Tok::Ident(n) => Some(Expr::Ident(n)),
             Tok::Num(n) => Some(Expr::Num(n)),
             Tok::Str(s) => Some(Expr::Str(s)),
@@ -1025,7 +1237,13 @@ mod tests {
     use super::*;
 
     fn upgrade(doc: Value) -> (Value, Vec<Advice>) {
-        upgrade_case(&doc, &Context { base_urls: vec![("dev".into(), "http://127.0.0.1:8080".into())], pinned: vec![] })
+        upgrade_case(
+            &doc,
+            &Context {
+                base_urls: vec![("dev".into(), "http://127.0.0.1:8080".into())],
+                pinned: vec![],
+            },
+        )
     }
 
     fn rules(a: &[Advice]) -> Vec<&'static str> {
@@ -1034,27 +1252,85 @@ mod tests {
 
     #[test]
     fn translates_common_js_assertions() {
-        let t = |s: &str| translate_test(s).map(|v| v.iter().map(Assertion::snippet).collect::<Vec<_>>().join(" | "));
+        let t = |s: &str| {
+            translate_test(s).map(|v| {
+                v.iter()
+                    .map(Assertion::snippet)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+        };
         assert_eq!(t("res.status === 200").unwrap(), "status 200");
-        assert_eq!(t("[200, 201].includes(res.status)").unwrap(), "status [200, 201]");
-        assert_eq!(t("data.code === 0 && data.data.hasTeacherNote === true").unwrap(), r#""code": 0 | "data.hasTeacherNote": true"#);
-        assert_eq!(t("res.json().data.items.length === 2").unwrap(), r#""data.items": {"len": 2}"#);
-        assert_eq!(t("data.list.length > 0").unwrap(), r#""list": {"len": {"gt": 0}}"#);
-        assert_eq!(t("res.json('data.files.0.pageId') === 'p1'").unwrap(), r#""data.files.0.pageId": "p1""#);
-        assert_eq!(t("data['items'][0].id !== undefined").unwrap(), r#""items[0].id": {"exists": true}"#);
-        assert_eq!(t("data.a.gone === undefined").unwrap(), r#""a": {"exists": true} | "a": {"ne": null} | "a.gone": {"exists": false}"#);
-        assert_eq!(t("data.gone === undefined").unwrap(), r#""gone": {"exists": false}"#);
-        assert_eq!(t("typeof data.token === 'string'").unwrap(), r#""token": {"type": "string"}"#);
-        assert_eq!(t("Array.isArray(data.list)").unwrap(), r#""list": {"type": "array"}"#);
-        assert_eq!(t("Number.isInteger(data.id)").unwrap(), r#""id": {"type": "integer"}"#);
-        assert_eq!(t("data.url.startsWith(env.baseUrl + '/img?')").unwrap(), r#""url": {"startsWith": "{{baseUrl}}/img?"}"#);
-        assert_eq!(t("data.msg.includes('ok')").unwrap(), r#""msg": {"contains": "ok"}"#);
-        assert_eq!(t("/^\\d+$/.test(data.id)").unwrap(), r#""id": {"matches": "^\\d+$"}"#);
-        assert_eq!(t("data.total >= 1 && data.total < 100").unwrap(), r#""total": {"gte": 1} | "total": {"lt": 100}"#);
+        assert_eq!(
+            t("[200, 201].includes(res.status)").unwrap(),
+            "status [200, 201]"
+        );
+        assert_eq!(
+            t("data.code === 0 && data.data.hasTeacherNote === true").unwrap(),
+            r#""code": 0 | "data.hasTeacherNote": true"#
+        );
+        assert_eq!(
+            t("res.json().data.items.length === 2").unwrap(),
+            r#""data.items": {"len": 2}"#
+        );
+        assert_eq!(
+            t("data.list.length > 0").unwrap(),
+            r#""list": {"len": {"gt": 0}}"#
+        );
+        assert_eq!(
+            t("res.json('data.files.0.pageId') === 'p1'").unwrap(),
+            r#""data.files.0.pageId": "p1""#
+        );
+        assert_eq!(
+            t("data['items'][0].id !== undefined").unwrap(),
+            r#""items[0].id": {"exists": true}"#
+        );
+        assert_eq!(
+            t("data.a.gone === undefined").unwrap(),
+            r#""a": {"exists": true} | "a": {"ne": null} | "a.gone": {"exists": false}"#
+        );
+        assert_eq!(
+            t("data.gone === undefined").unwrap(),
+            r#""gone": {"exists": false}"#
+        );
+        assert_eq!(
+            t("typeof data.token === 'string'").unwrap(),
+            r#""token": {"type": "string"}"#
+        );
+        assert_eq!(
+            t("Array.isArray(data.list)").unwrap(),
+            r#""list": {"type": "array"}"#
+        );
+        assert_eq!(
+            t("Number.isInteger(data.id)").unwrap(),
+            r#""id": {"type": "integer"}"#
+        );
+        assert_eq!(
+            t("data.url.startsWith(env.baseUrl + '/img?')").unwrap(),
+            r#""url": {"startsWith": "{{baseUrl}}/img?"}"#
+        );
+        assert_eq!(
+            t("data.msg.includes('ok')").unwrap(),
+            r#""msg": {"contains": "ok"}"#
+        );
+        assert_eq!(
+            t("/^\\d+$/.test(data.id)").unwrap(),
+            r#""id": {"matches": "^\\d+$"}"#
+        );
+        assert_eq!(
+            t("data.total >= 1 && data.total < 100").unwrap(),
+            r#""total": {"gte": 1} | "total": {"lt": 100}"#
+        );
         assert_eq!(t("0 < data.total").unwrap(), r#""total": {"gt": 0}"#);
-        assert_eq!(t("data.count === Number(env.stemCount)").unwrap(), r#""count": "{{stemCount}}""#);
+        assert_eq!(
+            t("data.count === Number(env.stemCount)").unwrap(),
+            r#""count": "{{stemCount}}""#
+        );
         assert_eq!(t("data.uid === vars.uid").unwrap(), r#""uid": "{{uid}}""#);
-        assert_eq!(t("res.headers['content-type'].includes('json')").unwrap(), r#"header "content-type": {"contains": "json"}"#);
+        assert_eq!(
+            t("res.headers['content-type'].includes('json')").unwrap(),
+            r#"header "content-type": {"contains": "json"}"#
+        );
         assert_eq!(t("data.price === -1.5").unwrap(), r#""price": -1.5"#);
         // 不能逐字表达的保持 JS
         for keep in [
@@ -1084,12 +1360,29 @@ mod tests {
             "post": "vars.token = res.json('data.token');\nvars.trace = res.headers['x-trace-id']\nconst x = data.list.map(i => i.id); vars.ids = x.join(',')",
             "tests": ["data.code === 0", "data.total > 0 && data.total <= 10", "data.list.every(x => x.ok)", "res.status === 200"],
         }));
-        assert_eq!(rules(&adv), ["legacy-expect-status", "prefer-expect", "prefer-capture", "hardcoded-base-url"]);
+        assert_eq!(
+            rules(&adv),
+            [
+                "legacy-expect-status",
+                "prefer-expect",
+                "prefer-capture",
+                "hardcoded-base-url"
+            ]
+        );
         assert!(adv.iter().all(|a| a.fixable));
-        assert_eq!(doc["expect"], json!({"status": 200, "body": {"code": 0, "total": {"gt": 0, "lte": 10}}}));
+        assert_eq!(
+            doc["expect"],
+            json!({"status": 200, "body": {"code": 0, "total": {"gt": 0, "lte": 10}}})
+        );
         assert_eq!(doc["tests"], json!(["data.list.every(x => x.ok)"]));
-        assert_eq!(doc["capture"], json!({"token": "data.token", "trace": "header:x-trace-id"}));
-        assert_eq!(doc["post"], "const x = data.list.map(i => i.id)\nvars.ids = x.join(',')");
+        assert_eq!(
+            doc["capture"],
+            json!({"token": "data.token", "trace": "header:x-trace-id"})
+        );
+        assert_eq!(
+            doc["post"],
+            "const x = data.list.map(i => i.id)\nvars.ids = x.join(',')"
+        );
         assert_eq!(doc["request"]["url"], "{{baseUrl}}/api/x?a=1");
         assert!(doc.get("expectStatus").is_none());
         // 改写结果是合法用例，且已是最终形态（再跑一遍没有可改写项）
@@ -1111,7 +1404,8 @@ mod tests {
         assert_eq!(rules(&adv), ["long-js-test"]);
         assert!(!adv[0].fixable && adv[0].message.contains("第 3 条"));
         // 写死的域名不属于任何环境：只提示
-        let (_, adv) = upgrade(json!({"request": {"method": "GET", "url": "https://other.example.com/x"}}));
+        let (_, adv) =
+            upgrade(json!({"request": {"method": "GET", "url": "https://other.example.com/x"}}));
         assert_eq!(rules(&adv), ["hardcoded-base-url"]);
         assert!(!adv[0].fixable);
     }
@@ -1124,14 +1418,20 @@ mod tests {
             "cases": [{"n": 2}, {"n": 3}],
         }));
         assert!(rules(&adv).contains(&"redundant-number"));
-        assert_eq!(doc["tests"][0], "data.list.filter(x => x.ok).length === env.n");
+        assert_eq!(
+            doc["tests"][0],
+            "data.list.filter(x => x.ok).length === env.n"
+        );
         let (doc, adv) = upgrade(json!({
             "request": {"method": "GET", "url": "{{baseUrl}}/x"},
             "tests": ["data.list.filter(x => x.ok).length === Number(env.n)"],
             "cases": [{"n": "2"}],
         }));
         assert!(!rules(&adv).contains(&"redundant-number"));
-        assert_eq!(doc["tests"][0], "data.list.filter(x => x.ok).length === Number(env.n)");
+        assert_eq!(
+            doc["tests"][0],
+            "data.list.filter(x => x.ok).length === Number(env.n)"
+        );
     }
 
     #[test]
@@ -1143,14 +1443,25 @@ mod tests {
         let (_, adv) = upgrade_collection(&doc, &col, &Context::default());
         assert_eq!(rules(&adv), ["env-guard-script"]);
         assert!(!adv[0].fixable && adv[0].message.contains("workflows.<流程>.env"));
-        let ctx = Context { base_urls: vec![], pinned: vec![(std::fs::canonicalize(dir.path().join("fixtures")).unwrap(), "local".into(), "fx".into())] };
+        let ctx = Context {
+            base_urls: vec![],
+            pinned: vec![(
+                std::fs::canonicalize(dir.path().join("fixtures")).unwrap(),
+                "local".into(),
+                "fx".into(),
+            )],
+        };
         let (fixed, adv) = upgrade_collection(&doc, &col, &ctx);
         assert!(adv[0].fixable && adv[0].message.contains("流程 fx 已固定环境 local"));
         assert!(fixed.get("setup").is_none());
         let doc = json!({"setup": "if (env.name !== \"local\") { throw new Error(\"no\") }\nvars.seed = 1"});
         let (fixed, _) = upgrade_collection(&doc, &col, &ctx);
         assert_eq!(fixed["setup"], "vars.seed = 1");
-        let (_, adv) = upgrade_collection(&json!({"setup": "if (env.x === 'a') throw new Error('x')"}), &col, &ctx);
+        let (_, adv) = upgrade_collection(
+            &json!({"setup": "if (env.x === 'a') throw new Error('x')"}),
+            &col,
+            &ctx,
+        );
         assert!(adv.is_empty(), "不是「不等于就报错」的守卫不动");
     }
 
@@ -1198,8 +1509,13 @@ mod tests {
             r#"{"code":0,"data":{}}"#,
             r#"{"code":0}"#,
         ];
-        let env: BTreeMap<String, VarVal> = [("n", "2"), ("sku", "A1"), ("base", "http://h")].iter().map(|(k, v)| (k.to_string(), VarVal::Str(v.to_string()))).collect();
-        let captured: BTreeMap<String, VarVal> = [("uid".to_string(), VarVal::Num(7.0))].into_iter().collect();
+        let env: BTreeMap<String, VarVal> = [("n", "2"), ("sku", "A1"), ("base", "http://h")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), VarVal::Str(v.to_string())))
+            .collect();
+        let captured: BTreeMap<String, VarVal> = [("uid".to_string(), VarVal::Num(7.0))]
+            .into_iter()
+            .collect();
         let mut vars = Vars::new();
         vars.push_layer(env.clone());
         vars.push_layer(captured.clone());
@@ -1215,9 +1531,24 @@ mod tests {
             for body in bodies {
                 for (status, ctype) in [(200, "application/json"), (201, "text/plain")] {
                     let headers = vec![("Content-Type".to_string(), ctype.to_string())];
-                    let resp = RespData::http(status, 1, body.len() as u64, headers.clone(), body.into());
-                    let js = host.eval_tests(&resp, &captured, &env, &[expr.to_string()]).unwrap()[0].pass;
-                    let ours = crate::expect::evaluate(&e, &crate::expect::Actual { status, headers: &headers, body, protocol: crate::config::Protocol::Http }, &vars).iter().all(|o| o.pass);
+                    let resp =
+                        RespData::http(status, 1, body.len() as u64, headers.clone(), body.into());
+                    let js = host
+                        .eval_tests(&resp, &captured, &env, &[expr.to_string()])
+                        .unwrap()[0]
+                        .pass;
+                    let ours = crate::expect::evaluate(
+                        &e,
+                        &crate::expect::Actual {
+                            status,
+                            headers: &headers,
+                            body,
+                            protocol: crate::config::Protocol::Http,
+                        },
+                        &vars,
+                    )
+                    .iter()
+                    .all(|o| o.pass);
                     assert_eq!(ours, js, "{expr}\n响应 {status} {ctype} {body}");
                     compared += 1;
                 }
@@ -1230,23 +1561,52 @@ mod tests {
     #[test]
     fn repeated_first_step_suggests_a_shared_flow_with_commands() {
         use crate::config::{Project, Workflow, WorkflowStep};
-        let step = |run: &str| WorkflowStep { run: run.into(), ..Default::default() };
+        let step = |run: &str| WorkflowStep {
+            run: run.into(),
+            ..Default::default()
+        };
         let mut p = Project::default();
-        let wf = |steps: &[&str], needs: &[&str]| Workflow { steps: steps.iter().map(|r| step(r)).collect(), needs: needs.iter().map(|n| n.to_string()).collect(), ..Default::default() };
-        p.workflows.insert("order".into(), wf(&["collections/00-auth", "collections/10-order"], &[]));
-        p.workflows.insert("report".into(), wf(&["collections/00-auth", "collections/20-report"], &[]));
-        p.workflows.insert("other".into(), wf(&["collections/30-other"], &[]));
+        let wf = |steps: &[&str], needs: &[&str]| Workflow {
+            steps: steps.iter().map(|r| step(r)).collect(),
+            needs: needs.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        p.workflows.insert(
+            "order".into(),
+            wf(&["collections/00-auth", "collections/10-order"], &[]),
+        );
+        p.workflows.insert(
+            "report".into(),
+            wf(&["collections/00-auth", "collections/20-report"], &[]),
+        );
+        p.workflows
+            .insert("other".into(), wf(&["collections/30-other"], &[]));
         let a = project_advice(&p);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].rule, "shared-flow-prefix");
         assert!(!a[0].fixable && STYLE_RULES.contains(&a[0].rule));
         let m = &a[0].message;
-        assert!(m.contains("order、report") && m.contains("codebaby workflow new base-auth --step collections/00-auth"), "{m}");
-        assert!(m.contains("codebaby workflow step rm order 1") && m.contains("codebaby workflow needs report add base-auth"), "{m}");
+        assert!(
+            m.contains("order、report")
+                && m.contains("codebaby workflow new base-auth --step collections/00-auth"),
+            "{m}"
+        );
+        assert!(
+            m.contains("codebaby workflow step rm order 1")
+                && m.contains("codebaby workflow needs report add base-auth"),
+            "{m}"
+        );
         // 已经依赖了登录流程的不再提示
-        p.workflows.insert("base-auth".into(), wf(&["collections/00-auth"], &[]));
-        p.workflows.insert("order".into(), wf(&["collections/10-order"], &["base-auth"]));
-        p.workflows.insert("report".into(), wf(&["collections/20-report"], &["base-auth"]));
+        p.workflows
+            .insert("base-auth".into(), wf(&["collections/00-auth"], &[]));
+        p.workflows.insert(
+            "order".into(),
+            wf(&["collections/10-order"], &["base-auth"]),
+        );
+        p.workflows.insert(
+            "report".into(),
+            wf(&["collections/20-report"], &["base-auth"]),
+        );
         assert!(project_advice(&p).is_empty());
     }
 }

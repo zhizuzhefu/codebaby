@@ -2,16 +2,19 @@
 //! 检查 / 下载 / 校验 / 替换走 core::update 与 core::update_app（与 `codebaby upgrade` 同一实现）。
 //! 任何一步失败都保留当前版本，原因写进日志（~/Library/Logs/codebaby-update.log），下次启动告诉用户；
 //! 不能自动更新时（没有写权限 / 从 DMG 里运行 / 开发构建）退回「下载 DMG 手动拖拽」。
-use crate::updates::{INTERVAL_MS, Prefs};
+use crate::updates::{Prefs, INTERVAL_MS};
+use codebaby_core::update;
+use codebaby_core::update_app;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
-use gpui_kit::{AnyElement, AppContext as _, Context, IntoElement, WeakEntity, Window, prelude::FluentBuilder as _};
-use codebaby_core::update;
-use codebaby_core::update_app;
+use gpui_kit::{
+    prelude::FluentBuilder as _, AnyElement, AppContext as _, Context, IntoElement, WeakEntity,
+    Window,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -30,11 +33,18 @@ pub struct Updater {
 }
 
 /// 弹出菜单项：对更新状态执行一个操作
-fn item(view: &WeakEntity<Updater>, label: impl Into<gpui_kit::SharedString>, icon: IconName, f: impl Fn(&mut Updater, &mut Window, &mut Context<Updater>) + 'static) -> PopupMenuItem {
+fn item(
+    view: &WeakEntity<Updater>,
+    label: impl Into<gpui_kit::SharedString>,
+    icon: IconName,
+    f: impl Fn(&mut Updater, &mut Window, &mut Context<Updater>) + 'static,
+) -> PopupMenuItem {
     let view = view.clone();
-    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
-        let _ = view.update(cx, |u, cx| f(u, window, cx));
-    })
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .on_click(move |_, window, cx| {
+            let _ = view.update(cx, |u, cx| f(u, window, cx));
+        })
 }
 
 impl Updater {
@@ -44,17 +54,17 @@ impl Updater {
         if Prefs::load().auto_due() {
             self.check(false, window, cx);
         }
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(INTERVAL_MS)).await;
-                let alive = this.update_in(cx, |this, window, cx| {
-                    if Prefs::load().auto_due() {
-                        this.check(false, window, cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(INTERVAL_MS))
+                .await;
+            let alive = this.update_in(cx, |this, window, cx| {
+                if Prefs::load().auto_due() {
+                    this.check(false, window, cx);
                 }
+            });
+            if alive.is_err() {
+                break;
             }
         })
         .detach();
@@ -66,15 +76,28 @@ impl Updater {
             let mut prefs = Prefs::load();
             if o.ok {
                 prefs.failed_version = None;
-                window.push_notification(Notification::success(format!("已更新到 {}", o.version)), cx);
+                window.push_notification(
+                    Notification::success(format!("已更新到 {}", o.version)),
+                    cx,
+                );
             } else {
                 prefs.failed_version = Some(o.version.clone());
-                window.push_notification(Notification::error(format!("更新到 {} 失败，已保留当前版本 {}：{}", o.version, update::CURRENT, o.message)).autohide(false), cx);
+                window.push_notification(
+                    Notification::error(format!(
+                        "更新到 {} 失败，已保留当前版本 {}：{}",
+                        o.version,
+                        update::CURRENT,
+                        o.message
+                    ))
+                    .autohide(false),
+                    cx,
+                );
             }
             prefs.save();
         }
         self.ready = update_app::read_pending();
-        cx.background_spawn(async { update_app::cleanup_stale() }).detach();
+        cx.background_spawn(async { update_app::cleanup_stale() })
+            .detach();
         // 状态变了要通知界面（欢迎页 / 状态栏的入口）刷新
         cx.notify();
     }
@@ -123,7 +146,13 @@ impl Updater {
     }
 
     /// 后台下载并校验新版本，暂存在 App 旁边。不能自动更新时保持原来的「点状态栏手动下载 DMG」
-    fn stage_update(&mut self, rel: update::Release, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn stage_update(
+        &mut self,
+        rel: update::Release,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.staging {
             return;
         }
@@ -133,12 +162,25 @@ impl Updater {
         };
         if let Some(why) = blocker {
             if manual {
-                window.push_notification(Notification::info(format!("有新版本 {}，但不能自动更新：{why}。点状态栏「新版本」手动下载", rel.version)), cx);
+                window.push_notification(
+                    Notification::info(format!(
+                        "有新版本 {}，但不能自动更新：{why}。点状态栏「新版本」手动下载",
+                        rel.version
+                    )),
+                    cx,
+                );
             }
             return;
         }
         if manual {
-            window.push_notification(Notification::info(format!("发现新版本 {}（当前 {}），正在下载，完成后点「安装并更新」即可", rel.version, update::CURRENT)), cx);
+            window.push_notification(
+                Notification::info(format!(
+                    "发现新版本 {}（当前 {}），正在下载，完成后点「安装并更新」即可",
+                    rel.version,
+                    update::CURRENT
+                )),
+                cx,
+            );
         }
         self.staging = true;
         let root = self.root.clone();
@@ -177,35 +219,58 @@ impl Updater {
         let view = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
-            alert.title(format!("新版本 {version} 已下载")).description("安装后 codebaby 会自动重启并打开。").ok_text("安装并更新").on_ok(move |_, window, cx| {
-                let _ = view.update(cx, |u, cx| u.restart_to_update(window, cx));
-                true
-            })
+            alert
+                .title(format!("新版本 {version} 已下载"))
+                .description("安装后 codebaby 会自动重启并打开。")
+                .ok_text("安装并更新")
+                .on_ok(move |_, window, cx| {
+                    let _ = view.update(cx, |u, cx| u.restart_to_update(window, cx));
+                    true
+                })
         });
     }
 
     /// 立即重启并更新：把替换交给更新程序，本进程退出，替换完成后自动重新打开
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.ready.clone().filter(|p| update_app::read_pending().as_ref() == Some(p)) else {
+        let Some(p) = self
+            .ready
+            .clone()
+            .filter(|p| update_app::read_pending().as_ref() == Some(p))
+        else {
             self.ready = None;
-            window.push_notification(Notification::error("暂存的新版本已失效，下次检查时会重新下载"), cx);
+            window.push_notification(
+                Notification::error("暂存的新版本已失效，下次检查时会重新下载"),
+                cx,
+            );
             cx.notify();
             return;
         };
         match update_app::spawn_apply(&p, true, 180) {
             Ok(()) => cx.quit(),
-            Err(e) => window.push_notification(Notification::error(format!("无法开始更新，当前版本没有改动：{e:#}")), cx),
+            Err(e) => window.push_notification(
+                Notification::error(format!("无法开始更新，当前版本没有改动：{e:#}")),
+                cx,
+            ),
         }
     }
 
     /// 下载 DMG（校验 SHA256）到「下载」目录并打开：不能自动更新时，把 codebaby 拖进「应用程序」即可替换旧版本
     pub fn download_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rel) = self.update.clone() else { return };
+        let Some(rel) = self.update.clone() else {
+            return;
+        };
         let Some(asset) = rel.dmg_asset().cloned() else {
             cx.open_url(&rel.page);
             return;
         };
-        window.push_notification(Notification::info(format!("正在下载 {}（{:.0} MB）…", asset.name, asset.size as f64 / 1_048_576.0)), cx);
+        window.push_notification(
+            Notification::info(format!(
+                "正在下载 {}（{:.0} MB）…",
+                asset.name,
+                asset.size as f64 / 1_048_576.0
+            )),
+            cx,
+        );
         let root = self.root.clone();
         let task = cx.background_spawn(async move {
             let proxy = codebaby_core::protocols::default_proxy(root.as_deref())?;
@@ -245,7 +310,15 @@ impl Updater {
         }
         let rel = self.update.as_ref()?;
         if self.staging {
-            return Some(Button::new("update-badge").xsmall().outline().rounded(crate::style::PILL).label(format!("正在准备 {}…", rel.version)).disabled(true).into_any_element());
+            return Some(
+                Button::new("update-badge")
+                    .xsmall()
+                    .outline()
+                    .rounded(crate::style::PILL)
+                    .label(format!("正在准备 {}…", rel.version))
+                    .disabled(true)
+                    .into_any_element(),
+            );
         }
         let (version, page) = (rel.version.clone(), rel.page.clone());
         let notes: Vec<String> = rel.notes.lines().take(8).map(String::from).collect();
@@ -259,9 +332,22 @@ impl Updater {
                 .tooltip("无法自动更新：下载 DMG 手动替换，或 codebaby upgrade")
                 .dropdown_menu(move |menu, _, _| {
                     let page = page.clone();
-                    menu.item(item(&view, format!("下载 {version}（DMG）"), IconName::ArrowDown, |w, window, cx| w.download_update(window, cx)))
-                        .item(PopupMenuItem::new("查看更新说明").icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&page)))
-                        .when(!notes.is_empty(), |m| notes.iter().fold(m.separator(), |m, l| m.item(PopupMenuItem::label(l.clone()))))
+                    menu.item(item(
+                        &view,
+                        format!("下载 {version}（DMG）"),
+                        IconName::ArrowDown,
+                        |w, window, cx| w.download_update(window, cx),
+                    ))
+                    .item(
+                        PopupMenuItem::new("查看更新说明")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| cx.open_url(&page)),
+                    )
+                    .when(!notes.is_empty(), |m| {
+                        notes.iter().fold(m.separator(), |m, l| {
+                            m.item(PopupMenuItem::label(l.clone()))
+                        })
+                    })
                 })
                 .into_any_element(),
         )
@@ -274,12 +360,22 @@ impl Updater {
 
     /// 项目菜单：已有下载好的新版本时，立即重启并更新
     pub fn restart_item(view: &WeakEntity<Updater>, version: String) -> PopupMenuItem {
-        item(view, format!("安装并更新到 {version}"), IconName::RefreshCw, |u, window, cx| u.restart_to_update(window, cx))
+        item(
+            view,
+            format!("安装并更新到 {version}"),
+            IconName::RefreshCw,
+            |u, window, cx| u.restart_to_update(window, cx),
+        )
     }
 
     /// 项目菜单：手动检查
     pub fn check_item(view: &WeakEntity<Updater>) -> PopupMenuItem {
-        item(view, format!("检查更新…（当前 {}）", update::CURRENT), IconName::RefreshCw, |u, window, cx| u.check(true, window, cx))
+        item(
+            view,
+            format!("检查更新…（当前 {}）", update::CURRENT),
+            IconName::RefreshCw,
+            |u, window, cx| u.check(true, window, cx),
+        )
     }
 
     /// 项目菜单：自动检查开关
@@ -291,7 +387,14 @@ impl Updater {
                 let mut p = Prefs::load();
                 p.auto = !p.auto;
                 p.save();
-                window.push_notification(Notification::info(if p.auto { "已开启：后台检查并下载新版本，退出时自动安装" } else { "已关闭自动更新（仍可手动检查）" }), cx);
+                window.push_notification(
+                    Notification::info(if p.auto {
+                        "已开启：后台检查并下载新版本，退出时自动安装"
+                    } else {
+                        "已关闭自动更新（仍可手动检查）"
+                    }),
+                    cx,
+                );
             })
     }
 }

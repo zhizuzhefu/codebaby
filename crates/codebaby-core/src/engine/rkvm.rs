@@ -12,8 +12,8 @@ use super::ui::{Actionable, Artifact, Element, PageInfo, Shot, UiDriver};
 use crate::config::ui::{VncAuth, VncHost, VncKeyboard};
 use crate::config::{Locator, UiKind};
 use anyhow::{anyhow, bail, Context, Result};
-pub use rkvm::keysym::Keyboard;
 use rkvm::keysym;
+pub use rkvm::keysym::Keyboard;
 use rkvm::{button, Client, Credentials, Options, SecurityType};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,7 +25,9 @@ pub const ENV_PASSWORD: &str = "CODEBABY_VNC_PASSWORD";
 
 /// 环境变量名的写法：字母 / 数字 / 下划线，不以数字开头（防止把密码本身写进配置）
 pub fn check_env_name(field: &str, name: &str) -> Result<()> {
-    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+    let ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
     if !ok {
         bail!("{field} 写环境变量的名字（如 VNC_MINI_PASSWORD），不要写账号密码本身：codebaby 不保存账号密码");
     }
@@ -48,12 +50,20 @@ pub struct Target {
 
 impl Target {
     /// `host` 是 codebaby.json `vnc.hosts` 里的名字就用那里的配置，否则当作地址（账号密码取 CODEBABY_VNC_USER / CODEBABY_VNC_PASSWORD）
-    pub fn resolve(host: &str, hosts: &std::collections::BTreeMap<String, VncHost>, render: &dyn Fn(&str) -> String) -> Result<Target> {
+    pub fn resolve(
+        host: &str,
+        hosts: &std::collections::BTreeMap<String, VncHost>,
+        render: &dyn Fn(&str) -> String,
+    ) -> Result<Target> {
         let host = host.trim();
         if host.is_empty() {
             bail!("vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]");
         }
-        let opt = |o: &Option<String>| o.as_ref().map(|s| render(s).trim().to_string()).filter(|s| !s.is_empty());
+        let opt = |o: &Option<String>| {
+            o.as_ref()
+                .map(|s| render(s).trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         if let Some(h) = hosts.get(host) {
             let (u, p) = (opt(&h.username_env), opt(&h.password_env));
             if let Some(n) = &u {
@@ -62,13 +72,30 @@ impl Target {
             if let Some(n) = &p {
                 check_env_name(&format!("vnc.hosts.{host}.passwordEnv"), n)?;
             }
-            return Ok(Target { name: host.to_string(), address: render(&h.address), username_env: u, password_env: p, required: true, auth: h.auth, keyboard: h.keyboard });
+            return Ok(Target {
+                name: host.to_string(),
+                address: render(&h.address),
+                username_env: u,
+                password_env: p,
+                required: true,
+                auth: h.auth,
+                keyboard: h.keyboard,
+            });
         }
         if !hosts.is_empty() && !host.contains(['.', ':']) && host != "localhost" {
             let names: Vec<&str> = hosts.keys().map(|s| s.as_str()).collect();
-            bail!("codebaby.json 的 vnc.hosts 里没有「{host}」：已配置 {}", names.join(" / "));
+            bail!(
+                "codebaby.json 的 vnc.hosts 里没有「{host}」：已配置 {}",
+                names.join(" / ")
+            );
         }
-        Ok(Target { name: host.to_string(), address: host.to_string(), username_env: Some(ENV_USER.into()), password_env: Some(ENV_PASSWORD.into()), ..Default::default() })
+        Ok(Target {
+            name: host.to_string(),
+            address: host.to_string(),
+            username_env: Some(ENV_USER.into()),
+            password_env: Some(ENV_PASSWORD.into()),
+            ..Default::default()
+        })
     }
 
     /// 连接时从环境变量读账号 / 密码：先看本进程的环境；没有时问一次登录 shell（从程序坞 / Finder 打开的桌面端读不到 ~/.zshenv）
@@ -83,7 +110,10 @@ impl Target {
 
     fn options(&self, timeout: Duration) -> Result<Options> {
         Ok(Options {
-            credentials: Credentials { username: self.credential(&self.username_env, "账号")?, password: self.credential(&self.password_env, "密码")? },
+            credentials: Credentials {
+                username: self.credential(&self.username_env, "账号")?,
+                password: self.credential(&self.password_env, "密码")?,
+            },
             security: self.auth.map(|a| match a {
                 VncAuth::Ard => SecurityType::Ard,
                 VncAuth::Vnc => SecurityType::Vnc,
@@ -100,10 +130,19 @@ fn login_shell_env(name: &str) -> Option<String> {
     if check_env_name("", name).is_err() {
         return None;
     }
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into());
     // 前后加分隔符：交互 shell 的启动脚本可能往标准输出打印别的东西
     let script = format!("printf '\\036%s\\036' \"${name}\"");
-    let mut child = Command::new(shell).args(["-lic", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(shell)
+        .args(["-lic", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     // 启动脚本卡住（更新提示、网络调用）时不能把连接一起挂住：最多等 5 秒
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -144,7 +183,17 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(target: Target, timeout: Duration) -> Remote {
-        Remote { target, timeout, client: None, keyboard: Keyboard::Mac, last_point: None, seq_before: None, proxy: ProxyPolicy::Off, via: "直连".into(), notes: vec![] }
+        Remote {
+            target,
+            timeout,
+            client: None,
+            keyboard: Keyboard::Mac,
+            last_point: None,
+            seq_before: None,
+            proxy: ProxyPolicy::Off,
+            via: "直连".into(),
+            notes: vec![],
+        }
     }
 
     /// 按项目的代理规则连接（缺省直连）
@@ -156,8 +205,15 @@ impl Remote {
     /// 连接（已连着且没断就不动）
     pub fn connect(&mut self) -> Result<&Client> {
         if self.client.as_ref().is_some_and(|c| c.closed().is_some()) {
-            let why = self.client.as_ref().and_then(|c| c.closed()).unwrap_or_default();
-            self.notes.push(format!("与 {} 的连接断开（{why}），已重新连接", self.target.address));
+            let why = self
+                .client
+                .as_ref()
+                .and_then(|c| c.closed())
+                .unwrap_or_default();
+            self.notes.push(format!(
+                "与 {} 的连接断开（{why}），已重新连接",
+                self.target.address
+            ));
             self.client = None;
         }
         if self.client.is_none() {
@@ -165,14 +221,28 @@ impl Remote {
             let (host, port) = rkvm::parse_addr(&self.target.address)?;
             let label = format!("{host}:{port}");
             let route = self.proxy.route(&host, false);
-            self.via = route.as_ref().map(|p| format!("经代理 {}", p.display())).unwrap_or_else(|| "直连".into());
-            let stream = super::proxy::connect(&self.proxy, &host, port, false, self.timeout).with_context(|| format!("连接远程桌面 {label} 失败（{}；远端没开屏幕共享 / VNC，或网络不通）", self.via))?;
-            let c = Client::connect_stream(stream, &label, &opts).with_context(|| format!("连接远程桌面 {} 失败", self.target.address))?;
+            self.via = route
+                .as_ref()
+                .map(|p| format!("经代理 {}", p.display()))
+                .unwrap_or_else(|| "直连".into());
+            let stream = super::proxy::connect(&self.proxy, &host, port, false, self.timeout)
+                .with_context(|| {
+                    format!(
+                        "连接远程桌面 {label} 失败（{}；远端没开屏幕共享 / VNC，或网络不通）",
+                        self.via
+                    )
+                })?;
+            let c = Client::connect_stream(stream, &label, &opts)
+                .with_context(|| format!("连接远程桌面 {} 失败", self.target.address))?;
             self.keyboard = match self.target.keyboard {
                 Some(VncKeyboard::Mac) => Keyboard::Mac,
                 Some(VncKeyboard::Pc) => Keyboard::Pc,
                 // macOS 屏幕共享报 3.889，或者用了 ARD 认证
-                None if c.info().server_version == "003.889" || c.info().security == SecurityType::Ard => Keyboard::Mac,
+                None if c.info().server_version == "003.889"
+                    || c.info().security == SecurityType::Ard =>
+                {
+                    Keyboard::Mac
+                }
                 None => Keyboard::Pc,
             };
             self.client = Some(c);
@@ -233,9 +303,11 @@ pub fn default_notches(kb: Keyboard) -> u32 {
 
 /// 帧缓冲 → PNG
 pub fn encode_png(f: rkvm::Frame) -> Result<Vec<u8>> {
-    let img = image::RgbImage::from_raw(f.width, f.height, f.rgb).ok_or_else(|| anyhow!("画面数据不完整"))?;
+    let img = image::RgbImage::from_raw(f.width, f.height, f.rgb)
+        .ok_or_else(|| anyhow!("画面数据不完整"))?;
     let mut out = vec![];
-    image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
     Ok(out)
 }
 
@@ -250,7 +322,10 @@ impl UiDriver for Remote {
 
     fn page(&mut self) -> Result<PageInfo> {
         let c = self.c()?;
-        Ok(PageInfo { location: c.info().addr.clone(), title: c.info().name.clone() })
+        Ok(PageInfo {
+            location: c.info().addr.clone(),
+            title: c.info().name.clone(),
+        })
     }
 
     fn actionable(&mut self, el: &Element) -> Result<Actionable> {
@@ -286,7 +361,11 @@ impl UiDriver for Remote {
             Keyboard::Pc => "Control+a",
         };
         self.press(select_all)?;
-        let r = if value.is_empty() { self.press("Backspace") } else { self.input(value) };
+        let r = if value.is_empty() {
+            self.press("Backspace")
+        } else {
+            self.input(value)
+        };
         // settle 要等的是整个填写引起的变化，从点击之前算起
         self.seq_before = Some(before);
         r
@@ -313,7 +392,9 @@ impl UiDriver for Remote {
             "down" => button::WHEEL_UP,
             "left" => button::WHEEL_RIGHT,
             "right" => button::WHEEL_LEFT,
-            other => bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}"),
+            other => {
+                bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}")
+            }
         };
         let (w, h) = self.c()?.size();
         let (x, y) = self.last_point.unwrap_or((w / 2, h / 2));
@@ -350,14 +431,22 @@ impl UiDriver for Remote {
         if let Ok(c) = self.c() {
             let max = timeout.min(Duration::from_secs(3));
             let _ = match before {
-                Some(seq) => c.wait_settled(seq, Duration::from_millis(700), Duration::from_millis(300), max),
+                Some(seq) => c.wait_settled(
+                    seq,
+                    Duration::from_millis(700),
+                    Duration::from_millis(300),
+                    max,
+                ),
                 None => c.wait_quiet(Duration::from_millis(300), max),
             };
         }
     }
 
     fn screenshot(&mut self) -> Result<Shot> {
-        Ok(Shot { bytes: self.png()?, scale: 1.0 })
+        Ok(Shot {
+            bytes: self.png()?,
+            scale: 1.0,
+        })
     }
 
     fn attr(&mut self, _el: &Element, _name: &str) -> Result<Option<String>> {
@@ -368,7 +457,10 @@ impl UiDriver for Remote {
         let mut out = vec![];
         if let Ok(png) = self.png() {
             if crate::fsx::write(dir.join("screen.png"), &png).is_ok() {
-                out.push(Artifact { label: "远端整屏（原始分辨率）".into(), file: "screen.png".into() });
+                out.push(Artifact {
+                    label: "远端整屏（原始分辨率）".into(),
+                    file: "screen.png".into(),
+                });
             }
         }
         if let Some(c) = &self.client {
@@ -381,15 +473,36 @@ impl UiDriver for Remote {
 
     fn environment(&mut self) -> Vec<(String, String)> {
         let kb = self.keyboard;
-        let Some(c) = &self.client else { return vec![("远端".into(), self.target.address.clone())] };
+        let Some(c) = &self.client else {
+            return vec![("远端".into(), self.target.address.clone())];
+        };
         let i = c.info();
         let (w, h) = c.size();
         vec![
-            ("远端".into(), format!("{}（{}，{}）", self.target.name, i.addr, self.via)),
+            (
+                "远端".into(),
+                format!("{}（{}，{}）", self.target.name, i.addr, self.via),
+            ),
             ("桌面".into(), i.name.clone()),
             ("分辨率".into(), format!("{w}×{h}")),
-            ("协议".into(), format!("RFB {}（按 {}.{} 通信）· {}", i.server_version, i.protocol.0, i.protocol.1, i.security.label())),
-            ("键盘".into(), if kb == Keyboard::Mac { "mac".into() } else { "pc".into() }),
+            (
+                "协议".into(),
+                format!(
+                    "RFB {}（按 {}.{} 通信）· {}",
+                    i.server_version,
+                    i.protocol.0,
+                    i.protocol.1,
+                    i.security.label()
+                ),
+            ),
+            (
+                "键盘".into(),
+                if kb == Keyboard::Mac {
+                    "mac".into()
+                } else {
+                    "pc".into()
+                },
+            ),
         ]
     }
 
@@ -418,7 +531,13 @@ pub fn probe(target: &Target, proxy: &ProxyPolicy, timeout: Duration) -> Result<
     }
     let png = r.png()?;
     let info = r.client.as_ref().map(|c| c.info().clone()).expect("已连接");
-    Ok(Probe { info, keyboard: r.keyboard, via: r.via.clone(), connect_ms, png })
+    Ok(Probe {
+        info,
+        keyboard: r.keyboard,
+        via: r.via.clone(),
+        connect_ms,
+        png,
+    })
 }
 
 #[cfg(test)]
@@ -429,20 +548,45 @@ mod tests {
     #[test]
     fn resolves_named_hosts_and_raw_addresses() {
         let mut hosts = BTreeMap::new();
-        hosts.insert("mini".to_string(), VncHost { address: "10.0.0.8".into(), username_env: Some("RKVM_T_USER".into()), password_env: Some("RKVM_T_PASS_UNSET".into()), ..Default::default() });
+        hosts.insert(
+            "mini".to_string(),
+            VncHost {
+                address: "10.0.0.8".into(),
+                username_env: Some("RKVM_T_USER".into()),
+                password_env: Some("RKVM_T_PASS_UNSET".into()),
+                ..Default::default()
+            },
+        );
         let render = |s: &str| s.to_string();
         let t = Target::resolve("mini", &hosts, &render).unwrap();
-        assert_eq!((t.address.as_str(), t.username_env.as_deref(), t.required), ("10.0.0.8", Some("RKVM_T_USER"), true));
+        assert_eq!(
+            (t.address.as_str(), t.username_env.as_deref(), t.required),
+            ("10.0.0.8", Some("RKVM_T_USER"), true)
+        );
         // 配置了变量名但没设置：连接时报错，说清楚是哪个变量
         let e = t.options(Duration::from_secs(1)).unwrap_err().to_string();
-        assert!(e.contains("RKVM_T_USER") || e.contains("RKVM_T_PASS_UNSET"), "{e}");
+        assert!(
+            e.contains("RKVM_T_USER") || e.contains("RKVM_T_PASS_UNSET"),
+            "{e}"
+        );
         // 不是名字但像地址：直接连，缺省变量没设置 = 不带账号密码
         let raw = Target::resolve("10.0.0.9:5901", &hosts, &render).unwrap();
-        assert_eq!((raw.address.as_str(), raw.required), ("10.0.0.9:5901", false));
+        assert_eq!(
+            (raw.address.as_str(), raw.required),
+            ("10.0.0.9:5901", false)
+        );
         // 像名字却没配置：报错并列出已有的
-        assert!(Target::resolve("mni", &hosts, &render).unwrap_err().to_string().contains("mini"));
+        assert!(Target::resolve("mni", &hosts, &render)
+            .unwrap_err()
+            .to_string()
+            .contains("mini"));
         assert!(Target::resolve(" ", &hosts, &render).is_err());
-        assert_eq!(Target::resolve("lab-mac", &BTreeMap::new(), &render).unwrap().address, "lab-mac");
+        assert_eq!(
+            Target::resolve("lab-mac", &BTreeMap::new(), &render)
+                .unwrap()
+                .address,
+            "lab-mac"
+        );
     }
 
     #[test]
@@ -452,8 +596,18 @@ mod tests {
             assert!(check_env_name("passwordEnv", bad).is_err(), "{bad}");
         }
         let mut hosts = BTreeMap::new();
-        hosts.insert("mini".to_string(), VncHost { address: "h".into(), password_env: Some("hunter2!".into()), ..Default::default() });
-        assert!(Target::resolve("mini", &hosts, &|s: &str| s.to_string()).unwrap_err().to_string().contains("不要写账号密码本身"));
+        hosts.insert(
+            "mini".to_string(),
+            VncHost {
+                address: "h".into(),
+                password_env: Some("hunter2!".into()),
+                ..Default::default()
+            },
+        );
+        assert!(Target::resolve("mini", &hosts, &|s: &str| s.to_string())
+            .unwrap_err()
+            .to_string()
+            .contains("不要写账号密码本身"));
     }
 }
 
@@ -464,7 +618,12 @@ mod driver_tests {
     use rkvm::mock::{MockConfig, MockServer};
 
     fn remote(m: &MockServer, kb: VncKeyboard) -> Remote {
-        let t = Target { name: "mock".into(), address: m.addr.clone(), keyboard: Some(kb), ..Default::default() };
+        let t = Target {
+            name: "mock".into(),
+            address: m.addr.clone(),
+            keyboard: Some(kb),
+            ..Default::default()
+        };
         let mut r = Remote::new(t, Duration::from_secs(3));
         r.attach().unwrap();
         r
@@ -485,23 +644,44 @@ mod driver_tests {
         r.type_text("Ab 中").unwrap();
         r.press("Meta+s").unwrap();
         // ASCII 不按 Shift；中文走 Unicode keysym；⌘ = Super_L
-        assert_eq!(wait_keys(&m, 6), vec!['A' as u32, 'b' as u32, ' ' as u32, 0x0100_4e2d, keysym::SUPER_L, 's' as u32]);
+        assert_eq!(
+            wait_keys(&m, 6),
+            vec![
+                'A' as u32,
+                'b' as u32,
+                ' ' as u32,
+                0x0100_4e2d,
+                keysym::SUPER_L,
+                's' as u32
+            ]
+        );
     }
 
     #[test]
     fn settle_waits_for_the_reaction_to_an_action() {
-        let m = MockServer::start(MockConfig { react_after: Some(Duration::from_millis(250)), ..Default::default() });
+        let m = MockServer::start(MockConfig {
+            react_after: Some(Duration::from_millis(250)),
+            ..Default::default()
+        });
         let mut r = remote(&m, VncKeyboard::Mac);
         let t = Instant::now();
         r.press("Enter").unwrap();
         r.settle(Duration::from_secs(5));
         // 反应 250ms 后才到，之后还要静默 300ms
         assert_eq!(m.reactions().len(), 1);
-        assert!(t.elapsed() >= Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
         let png = r.screenshot().unwrap().bytes;
         let img = image::load_from_memory(&png).unwrap().to_rgb8();
         assert_eq!((img.width(), img.height()), (64, 48));
-        assert_eq!(img.get_pixel(0, 0).0, [0xff, 0, 0], "截到的是反应之后的画面");
+        assert_eq!(
+            img.get_pixel(0, 0).0,
+            [0xff, 0, 0],
+            "截到的是反应之后的画面"
+        );
     }
 
     /// 最小 SOCKS5 服务端（无认证）：记下请求的目标，一律转到 `to`
@@ -536,7 +716,9 @@ mod driver_tests {
                 };
                 let mut port = [0u8; 2];
                 c.read_exact(&mut port).unwrap();
-                log.lock().unwrap().push(format!("{host}:{}", u16::from_be_bytes(port)));
+                log.lock()
+                    .unwrap()
+                    .push(format!("{host}:{}", u16::from_be_bytes(port)));
                 let up = std::net::TcpStream::connect(&to).unwrap();
                 c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
                 let (mut a, mut b2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
@@ -553,35 +735,78 @@ mod driver_tests {
         let m = MockServer::start(MockConfig::default());
         let (proxy_addr, seen) = socks5(m.addr.clone());
         let p = crate::engine::proxy::Proxy::parse(&format!("socks5h://{proxy_addr}")).unwrap();
-        let t = Target { name: "box".into(), address: "vnc-box.example:5901".into(), keyboard: Some(VncKeyboard::Pc), ..Default::default() };
+        let t = Target {
+            name: "box".into(),
+            address: "vnc-box.example:5901".into(),
+            keyboard: Some(VncKeyboard::Pc),
+            ..Default::default()
+        };
         let mut r = Remote::new(t, Duration::from_secs(3)).with_proxy(ProxyPolicy::On(p));
         r.attach().unwrap();
         r.press("Enter").unwrap();
         assert_eq!(wait_keys(&m, 1), vec![keysym::RETURN]);
         // 主机名交给代理解析（socks5h），本机不解析
-        assert_eq!(seen.lock().unwrap().clone(), vec!["vnc-box.example:5901".to_string()]);
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["vnc-box.example:5901".to_string()]
+        );
         let env = r.environment();
-        assert!(env.iter().any(|(k, v)| k == "远端" && v.contains("经代理")), "{env:?}");
+        assert!(
+            env.iter().any(|(k, v)| k == "远端" && v.contains("经代理")),
+            "{env:?}"
+        );
     }
 
     #[test]
     fn click_fill_and_failure_scene() {
         let m = MockServer::start(MockConfig::default());
         let mut r = remote(&m, VncKeyboard::Pc);
-        let el = Element { rect: crate::engine::ui::Rect { x: 10.0, y: 10.0, w: 20.0, h: 10.0 }, visible: true, visual: true, ..Default::default() };
+        let el = Element {
+            rect: crate::engine::ui::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 20.0,
+                h: 10.0,
+            },
+            visible: true,
+            visual: true,
+            ..Default::default()
+        };
         r.fill(&el, "x").unwrap();
         // 点中心 → Ctrl+A → 输入
         let ev = m.events();
-        assert!(ev.contains(&rkvm::mock::Event::Pointer { x: 20, y: 15, buttons: 1 }), "{ev:?}");
-        assert_eq!(wait_keys(&m, 3), vec![keysym::CONTROL_L, 'a' as u32, 'x' as u32]);
+        assert!(
+            ev.contains(&rkvm::mock::Event::Pointer {
+                x: 20,
+                y: 15,
+                buttons: 1
+            }),
+            "{ev:?}"
+        );
+        assert_eq!(
+            wait_keys(&m, 3),
+            vec![keysym::CONTROL_L, 'a' as u32, 'x' as u32]
+        );
         // 屏幕外的元素明确报错
-        let off = Element { rect: crate::engine::ui::Rect { x: 500.0, y: 500.0, w: 1.0, h: 1.0 }, tag: "屏幕文字「远」".into(), ..Default::default() };
+        let off = Element {
+            rect: crate::engine::ui::Rect {
+                x: 500.0,
+                y: 500.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            tag: "屏幕文字「远」".into(),
+            ..Default::default()
+        };
         assert!(r.click(&off).unwrap_err().to_string().contains("在屏幕外"));
         let dir = tempfile::tempdir().unwrap();
         let arts = r.failure_scene(dir.path());
         assert_eq!(arts.len(), 1);
         assert!(dir.path().join("screen.png").is_file());
         let env: Vec<String> = r.environment().into_iter().map(|(k, _)| k).collect();
-        assert!(env.contains(&"分辨率".to_string()) && env.contains(&"协议".to_string()), "{env:?}");
+        assert!(
+            env.contains(&"分辨率".to_string()) && env.contains(&"协议".to_string()),
+            "{env:?}"
+        );
     }
 }

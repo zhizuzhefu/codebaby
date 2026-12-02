@@ -1,15 +1,15 @@
 //! 步骤截图查看器：接近整个窗口大小，左侧是全部步骤（缩略图 + 标题，几十步也能一眼定位并点选），
 //! 右侧是大图；可「适应窗口」「原始大小」（1 个图片像素 = 1 个逻辑像素，与浏览器 100% 一致）和任意缩放，← → 翻页。
+use codebaby_core::engine::ui::UiStepStatus;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
-    v_flex,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
 };
 use gpui_kit::{
-    Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
-    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
+    div, img, prelude::FluentBuilder as _, px, Context, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
-use codebaby_core::engine::ui::UiStepStatus;
 use std::path::PathBuf;
 
 /// 侧栏宽度
@@ -41,7 +41,12 @@ pub struct StepViewer {
 }
 
 impl StepViewer {
-    pub fn new(steps: Vec<ViewerStep>, start: usize, size: (Pixels, Pixels), cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        steps: Vec<ViewerStep>,
+        start: usize,
+        size: (Pixels, Pixels),
+        cx: &mut Context<Self>,
+    ) -> Self {
         let this = Self {
             steps,
             cur: start,
@@ -78,7 +83,9 @@ impl StepViewer {
 
     /// 适应窗口时的实际缩放比例（相对原始大小）
     fn fit_scale(&self) -> f32 {
-        let Some((w, h)) = self.real_size() else { return 1. };
+        let Some((w, h)) = self.real_size() else {
+            return 1.;
+        };
         let (aw, ah) = (self.size.0 - LIST_W - 24., self.size.1 - CHROME_H);
         (aw / w).min(ah / h).clamp(0.05, 8.)
     }
@@ -125,12 +132,20 @@ impl Focusable for StepViewer {
 
 impl Render for StepViewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (muted, border, radius, danger) = (cx.theme().muted_foreground, cx.theme().border, cx.theme().radius, cx.theme().danger);
+        let (muted, border, radius, danger) = (
+            cx.theme().muted_foreground,
+            cx.theme().border,
+            cx.theme().radius,
+            cx.theme().danger,
+        );
         let accent = cx.theme().primary;
         let st = &self.steps[self.cur];
         let (mark, mark_color) = Self::mark(st.status, cx);
         let last = self.steps.len() - 1;
-        let first_failed = self.steps.iter().position(|s| s.status == UiStepStatus::Failed);
+        let first_failed = self
+            .steps
+            .iter()
+            .position(|s| s.status == UiStepStatus::Failed);
         let zoom_label = match self.zoom {
             None => format!("适应窗口 {:.0}%", self.fit_scale() * 100.),
             Some(k) => format!("{:.0}%", k * 100.),
@@ -147,26 +162,70 @@ impl Render for StepViewer {
                 .rounded(radius)
                 .cursor_pointer()
                 .border_1()
-                .border_color(if cur { accent } else { gpui_kit::transparent_black() })
+                .border_color(if cur {
+                    accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .when(cur, |d| d.bg(cx.theme().table_active))
                 .hover(|d| d.bg(cx.theme().table_hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(ix, cx)))
-                .child(div().w(px(84.)).h(px(53.)).flex_none().rounded(px(3.)).overflow_hidden().border_1().border_color(if s.status == UiStepStatus::Failed { danger } else { border }).child(img(s.file.clone()).w(px(82.)).h(px(51.)).object_fit(ObjectFit::Cover)))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .h(px(53.))
+                        .flex_none()
+                        .rounded(px(3.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(if s.status == UiStepStatus::Failed {
+                            danger
+                        } else {
+                            border
+                        })
+                        .child(
+                            img(s.file.clone())
+                                .w(px(82.))
+                                .h(px(51.))
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(h_flex().gap_1().text_xs().child(div().text_color(c).child(m)).child(div().text_color(muted).child(format!("#{}", s.index))))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .text_xs()
+                                .child(div().text_color(c).child(m))
+                                .child(div().text_color(muted).child(format!("#{}", s.index))),
+                        )
                         .child(div().text_xs().line_clamp(2).child(s.title.clone())),
                 )
         });
 
-        let stage = div().id("viewer-stage").flex_1().min_h_0().rounded(radius).border_1().border_color(border).cursor_pointer();
+        let stage = div()
+            .id("viewer-stage")
+            .flex_1()
+            .min_h_0()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .cursor_pointer();
         let stage = match (self.zoom, self.real_size()) {
-            (Some(k), Some((w, h))) => stage
-                .overflow_scroll()
-                .child(img(st.file.clone()).w(px(w * k)).h(px(h * k)).flex_none().object_fit(ObjectFit::Fill)),
-            _ => stage.overflow_hidden().child(img(st.file.clone()).size_full().object_fit(ObjectFit::Contain)),
+            (Some(k), Some((w, h))) => stage.overflow_scroll().child(
+                img(st.file.clone())
+                    .w(px(w * k))
+                    .h(px(h * k))
+                    .flex_none()
+                    .object_fit(ObjectFit::Fill),
+            ),
+            _ => stage.overflow_hidden().child(
+                img(st.file.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
         }
         .on_click(cx.listener(|this, _, _, cx| {
             let z = if this.zoom.is_none() { Some(1.) } else { None };

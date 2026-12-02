@@ -61,7 +61,10 @@ impl Project {
     }
 
     pub fn name(&self) -> String {
-        self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into())
+        self.root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into())
     }
 
     pub fn config(&self) -> &ProjectConfig {
@@ -94,13 +97,20 @@ impl Project {
 
     /// 相对项目根的路径（展示 / 等价命令用）
     pub fn rel_of(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
     }
 
     /// collections/ 下全部集合目录（相对项目根，含 collections 自身）
     pub fn collection_dirs(&self) -> Vec<String> {
         let mut dirs = vec!["collections".to_string()];
-        for e in walkdir::WalkDir::new(self.collections_dir()).min_depth(1).into_iter().flatten() {
+        for e in walkdir::WalkDir::new(self.collections_dir())
+            .min_depth(1)
+            .into_iter()
+            .flatten()
+        {
             if e.file_type().is_dir() && !e.file_name().to_string_lossy().starts_with('.') {
                 dirs.push(self.rel_of(e.path()));
             }
@@ -124,8 +134,10 @@ impl Project {
     }
 
     pub fn reload_history(&mut self) {
-        let mut known: HashMap<(PathBuf, u64), RunReport> =
-            std::mem::take(&mut self.history_paths).into_iter().zip(std::mem::take(&mut self.history)).collect();
+        let mut known: HashMap<(PathBuf, u64), RunReport> = std::mem::take(&mut self.history_paths)
+            .into_iter()
+            .zip(std::mem::take(&mut self.history))
+            .collect();
         for path in history::list_paths(&self.root) {
             let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let key = (path, len);
@@ -179,16 +191,30 @@ pub fn status_of(r: &CaseReport) -> CaseStatus {
 }
 
 fn case_info(rel: String, path: PathBuf) -> CaseInfo {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     match load_strict::<TestCase>(&path) {
         Ok(c) => CaseInfo {
             rel,
-            name: if c.name.is_empty() { stem } else { c.name.clone() },
+            name: if c.name.is_empty() {
+                stem
+            } else {
+                c.name.clone()
+            },
             method: c.summary().0,
             url: c.summary().1,
             parse_error: None,
             path,
         },
-        Err(e) => CaseInfo { rel, path, name: stem, method: "-".into(), url: String::new(), parse_error: Some(format!("{e:#}")) },
+        Err(e) => CaseInfo {
+            rel,
+            path,
+            name: stem,
+            method: "-".into(),
+            url: String::new(),
+            parse_error: Some(format!("{e:#}")),
+        },
     }
 }

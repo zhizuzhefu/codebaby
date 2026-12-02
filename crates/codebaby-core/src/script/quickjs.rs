@@ -1,7 +1,7 @@
 use super::{ReqData, RespData, ScriptHost, ScriptOutcome, TestOutcome};
+use crate::vars::VarVal;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
-use crate::vars::VarVal;
 use rquickjs::{Context, Ctx, Function, Runtime};
 use std::collections::BTreeMap;
 
@@ -154,9 +154,9 @@ fn install_common(ctx: &Ctx<'_>, proxy: &crate::engine::proxy::ProxyPolicy) -> R
 
 /// Rust 侧同步执行一次 curl（脚本级 http.request 后端）
 fn do_curl(opts_json: &str, proxy: &crate::engine::proxy::ProxyPolicy) -> String {
-    use crate::engine::{CurlTransport, ResolvedRequest};
     #[allow(unused_imports)]
     use crate::engine::Transport;
+    use crate::engine::{CurlTransport, ResolvedRequest};
     let Ok(v) = serde_json::from_str::<serde_json::Value>(opts_json) else {
         return r#"{"error":"bad opts"}"#.into();
     };
@@ -165,9 +165,16 @@ fn do_curl(opts_json: &str, proxy: &crate::engine::proxy::ProxyPolicy) -> String
         url: v["url"].as_str().unwrap_or_default().to_string(),
         headers: v["headers"]
             .as_object()
-            .map(|m| m.iter().map(|(k, x)| (k.clone(), x.as_str().unwrap_or_default().to_string())).collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, x)| (k.clone(), x.as_str().unwrap_or_default().to_string()))
+                    .collect()
+            })
             .unwrap_or_default(),
-        body: v["body"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        body: v["body"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         timeout_ms: v["timeoutMs"].as_u64().unwrap_or(10_000),
         retry: v["retry"].as_u64().unwrap_or(0) as u32,
         insecure: v["insecure"].as_bool().unwrap_or(false),
@@ -199,8 +206,7 @@ fn do_curl(opts_json: &str, proxy: &crate::engine::proxy::ProxyPolicy) -> String
 }
 
 fn crypto_module<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
-    let m = rquickjs::Object::new(ctx.clone())
-        .map_err(|e| anyhow!("创建 crypto 对象失败: {e}"))?;
+    let m = rquickjs::Object::new(ctx.clone()).map_err(|e| anyhow!("创建 crypto 对象失败: {e}"))?;
     macro_rules! reg {
         ($name:expr, $f:expr, $what:expr) => {
             m.set($name, Function::new(ctx.clone(), $f))
@@ -231,8 +237,8 @@ fn crypto_module<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
         "hmacSha256",
         |key: String, msg: String| -> String {
             use hmac::Mac;
-            let mut mac = <hmac::Hmac<sha2::Sha256>>::new_from_slice(key.as_bytes())
-                .expect("hmac key");
+            let mut mac =
+                <hmac::Hmac<sha2::Sha256>>::new_from_slice(key.as_bytes()).expect("hmac key");
             mac.update(msg.as_bytes());
             hex(&mac.finalize().into_bytes())
         },
@@ -240,9 +246,7 @@ fn crypto_module<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
     );
     reg!(
         "base64Encode",
-        |s: String| -> String {
-            base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
-        },
+        |s: String| -> String { base64::engine::general_purpose::STANDARD.encode(s.as_bytes()) },
         "base64Encode"
     );
     reg!(
@@ -265,11 +269,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// 注入 vars / env（VarVal 保留原生类型：number/bool 还原，非字符串加引号）
-fn inject_scope(ctx: &Ctx<'_>, vars: &BTreeMap<String, VarVal>, env: &BTreeMap<String, VarVal>) -> Result<()> {
+fn inject_scope(
+    ctx: &Ctx<'_>,
+    vars: &BTreeMap<String, VarVal>,
+    env: &BTreeMap<String, VarVal>,
+) -> Result<()> {
     let to_js_obj = |m: &BTreeMap<String, VarVal>| -> String {
         let inner: Vec<String> = m
             .iter()
-            .map(|(k, v)| format!("{}: {}", serde_json::to_string(k).unwrap(), v.to_js_literal()))
+            .map(|(k, v)| {
+                format!(
+                    "{}: {}",
+                    serde_json::to_string(k).unwrap(),
+                    v.to_js_literal()
+                )
+            })
             .collect();
         format!("{{{}}}", inner.join(", "))
     };
@@ -533,7 +547,13 @@ mod tests {
     use super::*;
 
     fn resp() -> RespData {
-        RespData::http(201, 45, 58, vec![("Content-Type".into(), "application/json".into())], r#"{"data":{"id":42,"sku":"A1"}}"#.into())
+        RespData::http(
+            201,
+            45,
+            58,
+            vec![("Content-Type".into(), "application/json".into())],
+            r#"{"data":{"id":42,"sku":"A1"}}"#.into(),
+        )
     }
 
     #[test]
@@ -565,7 +585,12 @@ mod tests {
     fn post_captures_var() {
         let host = QuickJsHost::new();
         let out = host
-            .run_post(&resp(), &BTreeMap::new(), &BTreeMap::new(), "vars.orderId = res.json().data.id")
+            .run_post(
+                &resp(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                "vars.orderId = res.json().data.id",
+            )
             .unwrap();
         assert_eq!(out.vars.get("orderId").unwrap(), &VarVal::Num(42.0));
     }
@@ -626,7 +651,10 @@ mod tests {
                 "vars.h = crypto.md5('abc'); vars.b = crypto.base64Encode('hi')",
             )
             .unwrap();
-        assert_eq!(out.vars.get("h").unwrap(), &VarVal::Str("900150983cd24fb0d6963f7d28e17f72".into()));
+        assert_eq!(
+            out.vars.get("h").unwrap(),
+            &VarVal::Str("900150983cd24fb0d6963f7d28e17f72".into())
+        );
         assert_eq!(out.vars.get("b").unwrap(), &VarVal::Str("aGk=".into()));
     }
 
@@ -642,7 +670,12 @@ mod tests {
         let host = QuickJsHost::new();
         let out = host
             .run_pre(
-                ReqData { method: "GET".into(), url: "u".into(), headers: BTreeMap::new(), body: None },
+                ReqData {
+                    method: "GET".into(),
+                    url: "u".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                },
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 "vars.ok = 1\nconst x = null\nx.field = 2",

@@ -4,36 +4,41 @@
 //!
 //! 文件是唯一事实：表单只覆盖它认识的字段，其余字段（skip、cases、timeoutMs…）原样保留；
 //! 保存走 core 的规范化格式（与 `codebaby fmt` 字节一致），随后立即跑 `validate`。
-use crate::style;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Icon, IconName, IndexPath, Sizable as _, h_flex,
-    button::{Button, ButtonGroup, ButtonVariants as _},
-    input::{Editor, EditorState, Input, InputEvent, InputState},
-    radio::RadioGroup,
-    switch::Switch,
-    label::Label,
-    select::{Select, SelectEvent, SelectState},
-    tab::{Tab, TabBar},
-    tag::Tag,
-    v_flex,
-};
-use gpui_kit::{
-    AnyElement,    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
-};
 use crate::case_form::{BodyForm, CaseForm, GrpcForm, StepForm, UiForm, WsForm};
 use crate::expect_table::{ExpectTable, ExpectTableEvent};
 use crate::kv_table::{KvMode, KvTable, KvTableEvent, ReadonlyRow};
+use crate::style;
 use codebaby_core::config::Protocol;
 use codebaby_core::engine::grpc::MethodInfo;
 use codebaby_core::suggest::Addition;
+use gpui_kit::component::{
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
+    input::{Editor, EditorState, Input, InputEvent, InputState},
+    label::Label,
+    radio::RadioGroup,
+    select::{Select, SelectEvent, SelectState},
+    switch::Switch,
+    tab::{Tab, TabBar},
+    tag::Tag,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _,
+    Sizable as _,
+};
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, AnyElement, App, AppContext as _, Context, Entity,
+    EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+};
 
 #[path = "case_editor_proto.rs"]
 mod proto;
 #[path = "case_editor_ui.rs"]
 mod ui;
-use codebaby_core::{fmt, inspect::{Segment, VarsPreview}, validate::ValidationIssue};
+use codebaby_core::{
+    fmt,
+    inspect::{Segment, VarsPreview},
+    validate::ValidationIssue,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -51,7 +56,14 @@ pub enum EditorTab {
 }
 
 impl EditorTab {
-    const ALL: [EditorTab; 6] = [EditorTab::Request, EditorTab::Expect, EditorTab::Scripts, EditorTab::Advanced, EditorTab::Vars, EditorTab::Json];
+    const ALL: [EditorTab; 6] = [
+        EditorTab::Request,
+        EditorTab::Expect,
+        EditorTab::Scripts,
+        EditorTab::Advanced,
+        EditorTab::Vars,
+        EditorTab::Json,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -71,7 +83,10 @@ pub enum CaseEditorEvent {
     /// 请求发送当前用例（保存后发送）
     Send,
     /// 编辑某个变量：defined_in 为定义它的文件（相对项目根）；None = 未定义，需新增
-    EditVar { name: String, defined_in: Option<String> },
+    EditVar {
+        name: String,
+        defined_in: Option<String>,
+    },
     /// 打开变量面板
     OpenVars,
 }
@@ -179,7 +194,12 @@ pub struct CaseEditor {
 
 impl EventEmitter<CaseEditorEvent> for CaseEditor {}
 
-fn code_editor(language: &str, placeholder: &str, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
+fn code_editor(
+    language: &str,
+    placeholder: &str,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> EditorState {
     EditorState::new(window, cx)
         .language(language.to_string())
         .line_number(true)
@@ -191,48 +211,107 @@ impl CaseEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("用例名（缺省为文件名）"));
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("{{baseUrl}}/path"));
-        let expect_status = cx.new(|cx| InputState::new(window, cx).placeholder("200 / 200, 201 / {{status}}"));
+        let expect_status =
+            cx.new(|cx| InputState::new(window, cx).placeholder("200 / 200, 201 / {{status}}"));
         let methods: Vec<SharedString> = METHODS.iter().map(|m| SharedString::from(*m)).collect();
         let method = cx.new(|cx| SelectState::new(methods, Some(IndexPath::new(0)), window, cx));
         let headers = cx.new(|_| KvTable::new(KvMode::Toggle, "请求头名"));
         let query = cx.new(|_| KvTable::new(KvMode::Toggle, "参数名"));
         let form = cx.new(|_| KvTable::new(KvMode::Plain, "字段名"));
         let multipart = cx.new(|_| KvTable::new(KvMode::Multipart, "字段名"));
-        let expect_body = cx.new(|_| ExpectTable::new("字段路径", "code / data.items[0].id / data.list[*].price"));
+        let expect_body = cx
+            .new(|_| ExpectTable::new("字段路径", "code / data.items[0].id / data.list[*].price"));
         let expect_headers = cx.new(|_| ExpectTable::new("响应头", "Content-Type"));
-        let capture = cx.new(|_| KvTable::new(KvMode::Plain, "变量名").value_label("来源：data.token 或 header:X-Trace-Id"));
-        let body = cx.new(|cx| code_editor("json", "JSON 请求体；非 JSON 文本按原样发送", window, cx));
+        let capture = cx.new(|_| {
+            KvTable::new(KvMode::Plain, "变量名")
+                .value_label("来源：data.token 或 header:X-Trace-Id")
+        });
+        let body =
+            cx.new(|cx| code_editor("json", "JSON 请求体；非 JSON 文本按原样发送", window, cx));
         let tests = cx.new(|cx| code_editor("javascript", "每行一条 JS 断言（「断言」页写不出的复杂判断才用这里），如 data.list.every(x => x.price > 0)", window, cx));
         let pre = cx.new(|cx| code_editor("javascript", "请求前执行，可改写 req", window, cx));
         let post = cx.new(|cx| code_editor("javascript", "响应后执行（取变量优先用「断言」页的捕获），如 vars.ids = data.list.map(x => x.id).join(',')", window, cx));
         let json = cx.new(|cx| code_editor("json", "", window, cx));
-        let tags = cx.new(|cx| InputState::new(window, cx).placeholder("smoke, auth（逗号分隔，与集合标签合并）"));
+        let tags = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("smoke, auth（逗号分隔，与集合标签合并）")
+        });
         let timeout = cx.new(|cx| InputState::new(window, cx).placeholder("缺省用项目 timeoutMs"));
         let retry = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
-        let cases_inline = cx.new(|cx| code_editor("json", "[{\"label\": \"正常\", \"sku\": \"A1\"}]", window, cx));
-        let cases_file = cx.new(|cx| InputState::new(window, cx).placeholder("./data/users.csv（相对用例目录；CSV 首行表头或 JSON 数组）"));
-        let protocols: Vec<SharedString> = Protocol::ALL.iter().map(|p| SharedString::from(p.label())).collect();
-        let protocol_select = cx.new(|cx| SelectState::new(protocols, Some(IndexPath::new(0)), window, cx));
-        let grpc_target = cx.new(|cx| InputState::new(window, cx).placeholder("{{grpcTarget}}（host:port；TLS 写 grpcs://host:port）"));
-        let grpc_method = cx.new(|cx| InputState::new(window, cx).placeholder("包.服务/方法，如 user.v1.UserService/GetUser"));
-        let grpc_message = cx.new(|cx| code_editor("json", "请求消息（JSON；字段名同 .proto）；选好方法后点「生成骨架」自动填写", window, cx));
+        let cases_inline = cx.new(|cx| {
+            code_editor(
+                "json",
+                "[{\"label\": \"正常\", \"sku\": \"A1\"}]",
+                window,
+                cx,
+            )
+        });
+        let cases_file = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("./data/users.csv（相对用例目录；CSV 首行表头或 JSON 数组）")
+        });
+        let protocols: Vec<SharedString> = Protocol::ALL
+            .iter()
+            .map(|p| SharedString::from(p.label()))
+            .collect();
+        let protocol_select =
+            cx.new(|cx| SelectState::new(protocols, Some(IndexPath::new(0)), window, cx));
+        let grpc_target = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{{grpcTarget}}（host:port；TLS 写 grpcs://host:port）")
+        });
+        let grpc_method = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("包.服务/方法，如 user.v1.UserService/GetUser")
+        });
+        let grpc_message = cx.new(|cx| {
+            code_editor(
+                "json",
+                "请求消息（JSON；字段名同 .proto）；选好方法后点「生成骨架」自动填写",
+                window,
+                cx,
+            )
+        });
         let grpc_metadata = cx.new(|_| KvTable::new(KvMode::Toggle, "元数据名（小写）"));
-        let ws_url = cx.new(|cx| InputState::new(window, cx).placeholder("{{wsBase}}/path（ws:// 或 wss://）"));
+        let ws_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("{{wsBase}}/path（ws:// 或 wss://）")
+        });
         let ws_headers = cx.new(|_| KvTable::new(KvMode::Toggle, "请求头名"));
         let ws_query = cx.new(|_| KvTable::new(KvMode::Toggle, "参数名"));
-        let ws_subprotocols = cx.new(|cx| InputState::new(window, cx).placeholder("chat.v1（服务端要求子协议时填写，逗号分隔）"));
-        let ui_target = cx.new(|cx| InputState::new(window, cx).placeholder("{{webBase}}/login（要打开的页面）"));
-        let ui_window = cx.new(|cx| InputState::new(window, cx).placeholder("如 Untitled（窗口标题里的一段文字）"));
+        let ws_subprotocols = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("chat.v1（服务端要求子协议时填写，逗号分隔）")
+        });
+        let ui_target = cx
+            .new(|cx| InputState::new(window, cx).placeholder("{{webBase}}/login（要打开的页面）"));
+        let ui_window = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("如 Untitled（窗口标题里的一段文字）")
+        });
         let ui_activity = cx.new(|cx| InputState::new(window, cx).placeholder(".MainActivity"));
         let ui_apk = cx.new(|cx| InputState::new(window, cx).placeholder("build/app-debug.apk"));
 
         let mut subs = vec![];
-        for input in [&name, &url, &expect_status, &tags, &timeout, &retry, &cases_file, &grpc_target, &grpc_method, &ws_url, &ws_subprotocols, &ui_target, &ui_window, &ui_activity, &ui_apk] {
-            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.refresh_dirty(cx);
-                }
-            }));
+        for input in [
+            &name,
+            &url,
+            &expect_status,
+            &tags,
+            &timeout,
+            &retry,
+            &cases_file,
+            &grpc_target,
+            &grpc_method,
+            &ws_url,
+            &ws_subprotocols,
+            &ui_target,
+            &ui_window,
+            &ui_activity,
+            &ui_apk,
+        ] {
+            subs.push(
+                cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.refresh_dirty(cx);
+                    }
+                }),
+            );
         }
         for table in [&expect_body, &expect_headers] {
             subs.push(cx.subscribe(table, |this, _, _: &ExpectTableEvent, cx| {
@@ -240,29 +319,56 @@ impl CaseEditor {
                 cx.notify();
             }));
         }
-        for table in [&headers, &query, &form, &multipart, &capture, &grpc_metadata, &ws_headers, &ws_query] {
+        for table in [
+            &headers,
+            &query,
+            &form,
+            &multipart,
+            &capture,
+            &grpc_metadata,
+            &ws_headers,
+            &ws_query,
+        ] {
             subs.push(cx.subscribe(table, |this, _, _: &KvTableEvent, cx| {
                 this.refresh_dirty(cx);
                 cx.notify();
             }));
         }
-        for editor in [&body, &tests, &pre, &post, &json, &cases_inline, &grpc_message] {
-            subs.push(cx.subscribe_in(editor, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.refresh_dirty(cx);
-                }
-            }));
+        for editor in [
+            &body,
+            &tests,
+            &pre,
+            &post,
+            &json,
+            &cases_inline,
+            &grpc_message,
+        ] {
+            subs.push(
+                cx.subscribe_in(editor, window, |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.refresh_dirty(cx);
+                    }
+                }),
+            );
         }
-        subs.push(cx.subscribe_in(&method, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            this.refresh_dirty(cx);
-        }));
-        subs.push(cx.subscribe_in(&protocol_select, window, |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
-            if let SelectEvent::Confirm(Some(label)) = ev {
-                if let Some(p) = Protocol::ALL.iter().find(|p| p.label() == label.as_ref()) {
-                    this.set_protocol(*p, window, cx);
+        subs.push(cx.subscribe_in(
+            &method,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                this.refresh_dirty(cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &protocol_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
+                if let SelectEvent::Confirm(Some(label)) = ev {
+                    if let Some(p) = Protocol::ALL.iter().find(|p| p.label() == label.as_ref()) {
+                        this.set_protocol(*p, window, cx);
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         Self {
             session_vars: BTreeMap::new(),
@@ -370,8 +476,12 @@ impl CaseEditor {
     /// 追加断言 / 捕获到编辑中的内容（同一路径 / 变量名覆盖），切到「断言」页展示
     pub fn append(&mut self, add: &Addition, window: &mut Window, cx: &mut Context<Self>) {
         match add {
-            Addition::Expect { path, matcher } => self.expect_body.update(cx, |t, cx| t.upsert(path, matcher.clone(), window, cx)),
-            Addition::Capture { name, from } => self.capture.update(cx, |t, cx| t.upsert(name, Value::String(from.clone()), window, cx)),
+            Addition::Expect { path, matcher } => self
+                .expect_body
+                .update(cx, |t, cx| t.upsert(path, matcher.clone(), window, cx)),
+            Addition::Capture { name, from } => self.capture.update(cx, |t, cx| {
+                t.upsert(name, Value::String(from.clone()), window, cx)
+            }),
         }
         self.set_tab(EditorTab::Expect, window, cx);
         self.refresh_dirty(cx);
@@ -379,24 +489,39 @@ impl CaseEditor {
     }
 
     /// 打开用例文件（未保存的修改由调用方先确认）
-    pub fn open(&mut self, rel: String, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(
+        &mut self,
+        rel: String,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         // 集合链继承的请求头（浅 → 深，深层同名覆盖浅层）：在请求头表格下方只读展示
-        self.inherited_headers = codebaby_core::runner::discover::discover(std::slice::from_ref(&path))
-            .ok()
-            .and_then(|v| v.into_iter().next())
-            .map(|dc| {
-                let mut rows: Vec<ReadonlyRow> = vec![];
-                for c in &dc.chain {
-                    let source = if c.name.is_empty() { "继承自集合".to_string() } else { format!("继承自集合 {}", c.name) };
-                    for (k, v) in codebaby_core::config::enabled_kv(&c.headers) {
-                        rows.retain(|r| !r.key.eq_ignore_ascii_case(k));
-                        rows.push(ReadonlyRow { key: k.clone(), value: v.to_string(), source: source.clone() });
+        self.inherited_headers =
+            codebaby_core::runner::discover::discover(std::slice::from_ref(&path))
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|dc| {
+                    let mut rows: Vec<ReadonlyRow> = vec![];
+                    for c in &dc.chain {
+                        let source = if c.name.is_empty() {
+                            "继承自集合".to_string()
+                        } else {
+                            format!("继承自集合 {}", c.name)
+                        };
+                        for (k, v) in codebaby_core::config::enabled_kv(&c.headers) {
+                            rows.retain(|r| !r.key.eq_ignore_ascii_case(k));
+                            rows.push(ReadonlyRow {
+                                key: k.clone(),
+                                value: v.to_string(),
+                                source: source.clone(),
+                            });
+                        }
                     }
-                }
-                rows
-            })
-            .unwrap_or_default();
+                    rows
+                })
+                .unwrap_or_default();
         let dir = path.parent().map(|p| p.to_path_buf());
         self.multipart.update(cx, |t, _| t.set_base_dir(dir));
         self.rel = Some(rel);
@@ -442,7 +567,9 @@ impl CaseEditor {
             return false;
         }
         let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
-        let canonical = serde_json::from_str::<Value>(&on_disk).map(|v| fmt::canonical_case_text(&v)).unwrap_or(on_disk);
+        let canonical = serde_json::from_str::<Value>(&on_disk)
+            .map(|v| fmt::canonical_case_text(&v))
+            .unwrap_or(on_disk);
         if canonical == self.saved_text {
             return false;
         }
@@ -457,17 +584,30 @@ impl CaseEditor {
     fn load_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let f = CaseForm::from_doc(&self.base);
         self.legacy_status = f.legacy_status;
-        self.expect_body.update(cx, |t, cx| t.load(Some(&f.expect_body), window, cx));
-        self.expect_headers.update(cx, |t, cx| t.load(Some(&f.expect_headers), window, cx));
-        self.capture.update(cx, |t, cx| t.load(Some(&f.capture), window, cx));
+        self.expect_body
+            .update(cx, |t, cx| t.load(Some(&f.expect_body), window, cx));
+        self.expect_headers
+            .update(cx, |t, cx| t.load(Some(&f.expect_headers), window, cx));
+        self.capture
+            .update(cx, |t, cx| t.load(Some(&f.capture), window, cx));
         self.raw_json = f.body.raw_json;
         self.body_mode = f.body.mode;
         // 打开用例时落在最有内容的子页：有请求体 → 请求体；有参数 → 参数；否则请求头
-        self.req_tab = if f.body.mode != 0 { 2 } else if !f.query.is_empty() { 0 } else { 1 };
-        self.headers.update(cx, |t, cx| t.load(Some(&f.headers), window, cx));
-        self.query.update(cx, |t, cx| t.load(Some(&f.query), window, cx));
-        self.form.update(cx, |t, cx| t.load(Some(&f.body.form), window, cx));
-        self.multipart.update(cx, |t, cx| t.load(Some(&f.body.multipart), window, cx));
+        self.req_tab = if f.body.mode != 0 {
+            2
+        } else if !f.query.is_empty() {
+            0
+        } else {
+            1
+        };
+        self.headers
+            .update(cx, |t, cx| t.load(Some(&f.headers), window, cx));
+        self.query
+            .update(cx, |t, cx| t.load(Some(&f.query), window, cx));
+        self.form
+            .update(cx, |t, cx| t.load(Some(&f.body.form), window, cx));
+        self.multipart
+            .update(cx, |t, cx| t.load(Some(&f.body.multipart), window, cx));
         self.sync_header_hints(cx);
         self.skip = f.skip;
         self.insecure = f.insecure;
@@ -484,16 +624,28 @@ impl CaseEditor {
         ] {
             input.update(cx, |st, cx| st.set_value(value.clone(), window, cx));
         }
-        for (editor, value) in [(&self.body, &f.body.text), (&self.tests, &f.tests), (&self.pre, &f.pre), (&self.post, &f.post), (&self.cases_inline, &f.cases_inline)] {
+        for (editor, value) in [
+            (&self.body, &f.body.text),
+            (&self.tests, &f.tests),
+            (&self.pre, &f.pre),
+            (&self.post, &f.post),
+            (&self.cases_inline, &f.cases_inline),
+        ] {
             editor.update(cx, |st, cx| st.set_value(value.clone(), window, cx));
         }
-        let method: SharedString = if f.method.is_empty() { "GET".into() } else { f.method.clone().into() };
-        self.method.update(cx, |st, cx| st.set_selected_value(&method, window, cx));
+        let method: SharedString = if f.method.is_empty() {
+            "GET".into()
+        } else {
+            f.method.clone().into()
+        };
+        self.method
+            .update(cx, |st, cx| st.set_selected_value(&method, window, cx));
         // 协议相关
         let protocol_changed = self.protocol != f.protocol;
         self.protocol = f.protocol;
         let label: SharedString = f.protocol.label().into();
-        self.protocol_select.update(cx, |st, cx| st.set_selected_value(&label, window, cx));
+        self.protocol_select
+            .update(cx, |st, cx| st.set_selected_value(&label, window, cx));
         for (input, value) in [
             (&self.grpc_target, &f.grpc.target),
             (&self.grpc_method, &f.grpc.method),
@@ -506,11 +658,16 @@ impl CaseEditor {
         ] {
             input.update(cx, |st, cx| st.set_value(value.clone(), window, cx));
         }
-        self.grpc_message.update(cx, |st, cx| st.set_value(f.grpc.message.clone(), window, cx));
+        self.grpc_message.update(cx, |st, cx| {
+            st.set_value(f.grpc.message.clone(), window, cx)
+        });
         self.grpc_streaming = f.grpc.streaming;
-        self.grpc_metadata.update(cx, |t, cx| t.load(Some(&f.grpc.metadata), window, cx));
-        self.ws_headers.update(cx, |t, cx| t.load(Some(&f.ws.headers), window, cx));
-        self.ws_query.update(cx, |t, cx| t.load(Some(&f.ws.query), window, cx));
+        self.grpc_metadata
+            .update(cx, |t, cx| t.load(Some(&f.grpc.metadata), window, cx));
+        self.ws_headers
+            .update(cx, |t, cx| t.load(Some(&f.ws.headers), window, cx));
+        self.ws_query
+            .update(cx, |t, cx| t.load(Some(&f.ws.query), window, cx));
         self.set_steps(&f.ws.steps, window, cx);
         self.ui_clear_data = f.ui.clear_data;
         self.ui_attach = f.ui.attach;
@@ -535,14 +692,21 @@ impl CaseEditor {
     /// 当前编辑内容 → 文档（JSON 视图以文本为准；其余视图只改动过的字段，见 case_form）
     fn collect(&self, cx: &App) -> Result<Value, String> {
         if self.tab == EditorTab::Json {
-            return serde_json::from_str::<Value>(&self.json.read(cx).value()).map_err(|e| format!("JSON 解析失败: {e}"));
+            return serde_json::from_str::<Value>(&self.json.read(cx).value())
+                .map_err(|e| format!("JSON 解析失败: {e}"));
         }
         let input = |e: &Entity<InputState>| e.read(cx).value().to_string();
         let editor = |e: &Entity<EditorState>| e.read(cx).value().to_string();
         let steps: Vec<StepForm> = self
             .ws_steps
             .iter()
-            .map(|r| StepForm { action: r.action, content: input(&r.content), capture: input(&r.capture), timeout: input(&r.timeout), raw: r.raw.clone() })
+            .map(|r| StepForm {
+                action: r.action,
+                content: input(&r.content),
+                capture: input(&r.capture),
+                timeout: input(&r.timeout),
+                raw: r.raw.clone(),
+            })
             .collect();
         let form = CaseForm {
             name: input(&self.name),
@@ -571,7 +735,12 @@ impl CaseEditor {
                 attach: self.ui_attach,
                 steps: self.current_ui_steps(cx),
             },
-            method: self.method.read(cx).selected_value().map(|m| m.to_string()).unwrap_or_else(|| "GET".into()),
+            method: self
+                .method
+                .read(cx)
+                .selected_value()
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "GET".into()),
             url: input(&self.url),
             status: input(&self.expect_status),
             legacy_status: self.legacy_status,
@@ -687,12 +856,19 @@ impl CaseEditor {
 
     /// 后台计算（全项目上下文，项目大时不卡界面）；新的一次替换旧任务，切换文件后旧结果作废
     fn validate_now(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.path.clone() else { return };
-        let env = if self.env.is_empty() { "dev".to_string() } else { self.env.clone() };
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let env = if self.env.is_empty() {
+            "dev".to_string()
+        } else {
+            self.env.clone()
+        };
         let target = path.clone();
         let task = cx.background_spawn(async move {
             let issues = codebaby_core::validate::validate_file(&path, &env).unwrap_or_default();
-            let preview = codebaby_core::inspect::case_vars(&path, &env).map_err(|e| format!("{e:#}"));
+            let preview =
+                codebaby_core::inspect::case_vars(&path, &env).map_err(|e| format!("{e:#}"));
             (issues, preview)
         });
         self._validate_task = Some(cx.spawn(async move |this, cx| {
@@ -710,7 +886,11 @@ impl CaseEditor {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rel = self.rel.clone().unwrap_or_default();
         let errors = self.issues.iter().filter(|i| i.level == "error").count();
-        let warns = self.issues.iter().filter(|i| i.level != "error" && !i.is_style()).count();
+        let warns = self
+            .issues
+            .iter()
+            .filter(|i| i.level != "error" && !i.is_style())
+            .count();
         h_flex()
             .px_4()
             .py_2()
@@ -718,40 +898,66 @@ impl CaseEditor {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .id("case-title")
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(rel.clone())
-                                    .tooltip({
-                                        let rel = rel.clone();
-                                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(rel.clone()).build(window, cx)
-                                    }),
+                v_flex().flex_1().min_w_0().child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id("case-title")
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(rel.clone())
+                                .tooltip({
+                                    let rel = rel.clone();
+                                    move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(rel.clone())
+                                            .build(window, cx)
+                                    }
+                                }),
+                        )
+                        .child(
+                            crate::style::cli_button(
+                                "case-cli",
+                                format!("codebaby send {rel} -e {}", self.env),
                             )
-                            .child(crate::style::cli_button("case-cli", format!("codebaby send {rel} -e {}", self.env)).flex_shrink_0())
-                            .when(self.dirty, |this| {
-                                this.child(Tag::warning().outline().xsmall().flex_shrink_0().child("未保存"))
-                            }),
-                    ),
+                            .flex_shrink_0(),
+                        )
+                        .when(self.dirty, |this| {
+                            this.child(
+                                Tag::warning()
+                                    .outline()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .child("未保存"),
+                            )
+                        }),
+                ),
             )
             .child(
                 h_flex()
                     .flex_shrink_0()
                     .gap_2()
-                    .when(errors > 0, |this| this.child(Tag::danger().outline().xsmall().child(format!("{errors} 个错误"))))
-                    .when(warns > 0, |this| this.child(Tag::warning().outline().xsmall().child(format!("{warns} 个警告"))))
+                    .when(errors > 0, |this| {
+                        this.child(
+                            Tag::danger()
+                                .outline()
+                                .xsmall()
+                                .child(format!("{errors} 个错误")),
+                        )
+                    })
+                    .when(warns > 0, |this| {
+                        this.child(
+                            Tag::warning()
+                                .outline()
+                                .xsmall()
+                                .child(format!("{warns} 个警告")),
+                        )
+                    })
                     .when(errors == 0 && warns == 0 && self.rel.is_some(), |this| {
                         this.child(Tag::success().outline().xsmall().child("校验通过"))
                     })
@@ -786,7 +992,13 @@ impl CaseEditor {
     fn render_request(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let preview = self.render_var_preview(cx);
         let muted = cx.theme().muted_foreground;
-        let label = |text: &'static str| div().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted).child(text);
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted)
+                .child(text)
+        };
         // 整页滚动：参数 / 请求头表格变长、变量提示换行时不挤压，也不盖住下方的校验栏
         v_flex()
             .id("request-page")
@@ -797,32 +1009,70 @@ impl CaseEditor {
             .gap_3()
             .child(self.render_address_bar(cx))
             .child(preview)
-            .child(v_flex().gap_1().child(label("名称")).child(Input::new(&self.name).small()))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("名称"))
+                    .child(Input::new(&self.name).small()),
+            )
             .map(|this| match self.protocol {
                 Protocol::Http => this.child(self.render_request_parts(cx).into_any_element()),
                 Protocol::Grpc => this.child(self.render_grpc_parts(cx)),
                 Protocol::Ws => this.child(self.render_ws_parts(cx)),
-                Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => this.child(self.render_ui_parts(cx)),
+                Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+                    this.child(self.render_ui_parts(cx))
+                }
             })
     }
 
     /// 顶部地址栏：协议 + （HTTP：方法 + URL / gRPC：地址 + 方法 / WebSocket：地址）
     fn render_address_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bar = h_flex().gap_2().child(div().w(px(140.)).child(Select::new(&self.protocol_select).small()));
+        let bar = h_flex().gap_2().child(
+            div()
+                .w(px(140.))
+                .child(Select::new(&self.protocol_select).small()),
+        );
         match self.protocol {
             Protocol::Http => bar
                 .child(div().w(px(110.)).child(Select::new(&self.method).small()))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.url).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.url).small()),
+                )
                 .into_any_element(),
             Protocol::Grpc => bar
                 // 方法名通常比地址长：地址固定窄一些，方法占剩余宽度
-                .child(div().w(px(180.)).flex_shrink_0().child(Input::new(&self.grpc_target).small()))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.grpc_method).small()))
+                .child(
+                    div()
+                        .w(px(180.))
+                        .flex_shrink_0()
+                        .child(Input::new(&self.grpc_target).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.grpc_method).small()),
+                )
                 .child(self.render_method_picker(cx))
                 .into_any_element(),
-            Protocol::Ws => bar.child(div().flex_1().min_w_0().child(Input::new(&self.ws_url).small())).into_any_element(),
+            Protocol::Ws => bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.ws_url).small()),
+                )
+                .into_any_element(),
             Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => bar
-                .child(div().flex_1().min_w_0().child(Input::new(&self.ui_target).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.ui_target).small()),
+                )
                 .child(self.render_snapshot_button(cx))
                 .child(self.render_ocr_button(cx))
                 .into_any_element(),
@@ -835,7 +1085,9 @@ impl CaseEditor {
             Protocol::Http => self.url.read(cx).value().to_string(),
             Protocol::Grpc => self.grpc_target.read(cx).value().to_string(),
             Protocol::Ws => self.ws_url.read(cx).value().to_string(),
-            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => self.ui_target.read(cx).value().to_string(),
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+                self.ui_target.read(cx).value().to_string()
+            }
         }
     }
 
@@ -843,20 +1095,39 @@ impl CaseEditor {
     fn request_texts(&self, cx: &App) -> String {
         match self.protocol {
             Protocol::Grpc => {
-                return [self.grpc_method.read(cx).value().to_string(), self.grpc_metadata.read(cx).texts(cx), self.grpc_message.read(cx).value().to_string()].join("\n");
+                return [
+                    self.grpc_method.read(cx).value().to_string(),
+                    self.grpc_metadata.read(cx).texts(cx),
+                    self.grpc_message.read(cx).value().to_string(),
+                ]
+                .join("\n");
             }
             Protocol::Ws => {
-                let mut t = vec![self.ws_headers.read(cx).texts(cx), self.ws_query.read(cx).texts(cx)];
-                t.extend(self.ws_steps.iter().map(|r| r.content.read(cx).value().to_string()));
+                let mut t = vec![
+                    self.ws_headers.read(cx).texts(cx),
+                    self.ws_query.read(cx).texts(cx),
+                ];
+                t.extend(
+                    self.ws_steps
+                        .iter()
+                        .map(|r| r.content.read(cx).value().to_string()),
+                );
                 return t.join("\n");
             }
             Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
-                let t: Vec<String> = self.current_ui_steps(cx).into_iter().flat_map(|s| [s.target, s.value, s.capture]).collect();
+                let t: Vec<String> = self
+                    .current_ui_steps(cx)
+                    .into_iter()
+                    .flat_map(|s| [s.target, s.value, s.capture])
+                    .collect();
                 return t.join("\n");
             }
             Protocol::Http => {}
         }
-        let mut t = vec![self.headers.read(cx).texts(cx), self.query.read(cx).texts(cx)];
+        let mut t = vec![
+            self.headers.read(cx).texts(cx),
+            self.query.read(cx).texts(cx),
+        ];
         match self.body_mode {
             1 => t.push(self.body.read(cx).value().to_string()),
             2 => t.push(self.form.read(cx).texts(cx)),
@@ -877,7 +1148,11 @@ impl CaseEditor {
         };
         if let Some(ct) = auto {
             rows.retain(|r| !r.key.eq_ignore_ascii_case("content-type"));
-            rows.push(ReadonlyRow { key: "Content-Type".into(), value: ct.into(), source: "按请求体自动".into() });
+            rows.push(ReadonlyRow {
+                key: "Content-Type".into(),
+                value: ct.into(),
+                source: "按请求体自动".into(),
+            });
         }
         self.headers.update(cx, |t, cx| t.set_readonly(rows, cx));
     }
@@ -902,7 +1177,8 @@ impl CaseEditor {
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
                 let pretty = serde_json::to_string_pretty(&v).unwrap_or(text);
-                self.body.update(cx, |s, cx| s.set_value(pretty, window, cx));
+                self.body
+                    .update(cx, |s, cx| s.set_value(pretty, window, cx));
             }
             Err(e) => {
                 self.error = Some(format!("不是合法 JSON，无法格式化：{e}"));
@@ -914,7 +1190,12 @@ impl CaseEditor {
     /// 参数 / 请求头 / 请求体 子页（参照 Postman：标签带计数，请求体按类型切换）
     fn render_request_parts(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, success, border, radius) = (theme.muted_foreground, theme.success, theme.border, theme.radius);
+        let (muted, success, border, radius) = (
+            theme.muted_foreground,
+            theme.success,
+            theme.border,
+            theme.radius,
+        );
         let badge = |n: usize| div().text_xs().text_color(success).child(format!("{n}"));
         let dot = || div().size(px(6.)).rounded_full().bg(success);
         let query_n = self.query.read(cx).active_count(cx);
@@ -923,18 +1204,35 @@ impl CaseEditor {
         let hint = |t: &'static str| div().text_xs().text_color(muted).child(t);
         // 显示顺序与 Postman 一致：none / form-data / x-www-form-urlencoded / raw；值为内部 body_mode
         const BODY_ORDER: [usize; 4] = [0, 3, 2, 1];
-        let body_ix = BODY_ORDER.iter().position(|m| *m == self.body_mode).unwrap_or(0);
+        let body_ix = BODY_ORDER
+            .iter()
+            .position(|m| *m == self.body_mode)
+            .unwrap_or(0);
         let raw_text = self.body.read(cx).value().to_string();
-        let invalid_json =
-            self.body_mode == 1 && self.raw_json && !raw_text.trim().is_empty() && serde_json::from_str::<Value>(&raw_text).is_err();
+        let invalid_json = self.body_mode == 1
+            && self.raw_json
+            && !raw_text.trim().is_empty()
+            && serde_json::from_str::<Value>(&raw_text).is_err();
 
         let tabs = TabBar::new("req-parts")
             .underline()
             .small()
             .selected_index(self.req_tab)
-            .child(Tab::new().label("参数").when(query_n > 0, |t| t.suffix(badge(query_n))))
-            .child(Tab::new().label("请求头").when(header_n > 0, |t| t.suffix(badge(header_n))))
-            .child(Tab::new().label("请求体").when(has_body, |t| t.suffix(dot())))
+            .child(
+                Tab::new()
+                    .label("参数")
+                    .when(query_n > 0, |t| t.suffix(badge(query_n))),
+            )
+            .child(
+                Tab::new()
+                    .label("请求头")
+                    .when(header_n > 0, |t| t.suffix(badge(header_n))),
+            )
+            .child(
+                Tab::new()
+                    .label("请求体")
+                    .when(has_body, |t| t.suffix(dot())),
+            )
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.req_tab = *ix;
                 cx.notify();
@@ -1038,12 +1336,16 @@ impl CaseEditor {
 
     /// URL 解析预览 + 请求中引用的变量（值、来源；点击跳到定义处）
     fn render_var_preview(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Ok(p)) = &self.vars_preview else { return div().into_any_element() };
+        let Some(Ok(p)) = &self.vars_preview else {
+            return div().into_any_element();
+        };
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let url = self.address(cx);
         let url_segments = p.segments(&url);
-        if !url_segments.iter().any(|s| !matches!(s, Segment::Text { .. }))
+        if !url_segments
+            .iter()
+            .any(|s| !matches!(s, Segment::Text { .. }))
             && !self.request_texts(cx).contains("{{")
         {
             return div().into_any_element();
@@ -1064,7 +1366,11 @@ impl CaseEditor {
                 let text = match s {
                     Segment::Text { text } => text.clone(),
                     Segment::Var { value, .. } => value.clone(),
-                    Segment::Runtime { name, .. } => self.session_vars.get(name).cloned().unwrap_or_else(|| format!("{{{{{name}}}}}")),
+                    Segment::Runtime { name, .. } => self
+                        .session_vars
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{{{{{name}}}}}")),
                     Segment::Undefined { name } => format!("{{{{{name}}}}}"),
                     Segment::Process { name, .. } => format!("${name}"),
                 };
@@ -1079,7 +1385,9 @@ impl CaseEditor {
             for s in p.segments(t) {
                 let name = match &s {
                     Segment::Text { .. } => continue,
-                    Segment::Var { name, .. } | Segment::Runtime { name, .. } | Segment::Undefined { name } => name.clone(),
+                    Segment::Var { name, .. }
+                    | Segment::Runtime { name, .. }
+                    | Segment::Undefined { name } => name.clone(),
                     Segment::Process { name, .. } => format!("%{name}"),
                 };
                 if !seen.contains(&name) {
@@ -1090,13 +1398,45 @@ impl CaseEditor {
         }
         let chips = refs.into_iter().enumerate().map(|(ix, s)| {
             let (name, detail, defined_in) = match &s {
-                Segment::Var { name, value, source, defined_in } => (name.clone(), format!("= {value} · {source}"), Some(Some(defined_in.clone()))),
+                Segment::Var {
+                    name,
+                    value,
+                    source,
+                    defined_in,
+                } => (
+                    name.clone(),
+                    format!("= {value} · {source}"),
+                    Some(Some(defined_in.clone())),
+                ),
                 Segment::Runtime { name, writers } => match self.session_vars.get(name) {
-                    Some(v) => (name.clone(), format!("= {v} · 本次会话捕获，发送时带上"), None),
-                    None => (name.clone(), format!("运行时捕获 ← {}（发送本用例时会自动先运行它）", writers.join(", ")), None),
+                    Some(v) => (
+                        name.clone(),
+                        format!("= {v} · 本次会话捕获，发送时带上"),
+                        None,
+                    ),
+                    None => (
+                        name.clone(),
+                        format!(
+                            "运行时捕获 ← {}（发送本用例时会自动先运行它）",
+                            writers.join(", ")
+                        ),
+                        None,
+                    ),
                 },
-                Segment::Undefined { name } => (name.clone(), "未定义 · 点击添加到当前环境".to_string(), Some(None)),
-                Segment::Process { name, set } => (format!("%{name}"), if *set { "进程环境变量".into() } else { "进程环境变量未设置".into() }, None),
+                Segment::Undefined { name } => (
+                    name.clone(),
+                    "未定义 · 点击添加到当前环境".to_string(),
+                    Some(None),
+                ),
+                Segment::Process { name, set } => (
+                    format!("%{name}"),
+                    if *set {
+                        "进程环境变量".into()
+                    } else {
+                        "进程环境变量未设置".into()
+                    },
+                    None,
+                ),
                 Segment::Text { .. } => unreachable!("已过滤"),
             };
             let c = color(&s);
@@ -1108,13 +1448,21 @@ impl CaseEditor {
                 .border_1()
                 .border_color(c.opacity(0.4))
                 .text_xs()
-                .child(div().font_family(mono.clone()).text_color(c).child(name.clone()))
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_color(c)
+                        .child(name.clone()),
+                )
                 .child(div().text_color(muted).child(detail))
                 .when_some(defined_in, |this, defined_in| {
                     this.cursor_pointer()
                         .hover(|d| d.bg(cx.theme().table_hover))
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(CaseEditorEvent::EditVar { name: name.clone(), defined_in: defined_in.clone() })
+                            cx.emit(CaseEditorEvent::EditVar {
+                                name: name.clone(),
+                                defined_in: defined_in.clone(),
+                            })
                         }))
                 })
         });
@@ -1133,11 +1481,26 @@ impl CaseEditor {
             h_flex()
                 .gap_2()
                 .items_baseline()
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().font_family(mono.clone()).text_color(muted).child(field))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(muted)
+                        .child(field),
+                )
                 .child(div().text_xs().text_color(muted).child(hint))
         };
-        let status_field = if self.legacy_status { "expectStatus（旧写法）" } else { "expect.status" };
+        let status_field = if self.legacy_status {
+            "expectStatus（旧写法）"
+        } else {
+            "expect.status"
+        };
         let (status_title, status_hint, body_title, body_hint, head_title, head_hint) = match self.protocol {
             Protocol::Http => ("状态码", "多个可接受的写成 200, 201；数据驱动按行不同写 {{status}}；留空则不检查", "响应体", "路径从响应体根写起；[*] 表示每个元素都要满足；值可以写 {{变量}}", "响应头", "名称不区分大小写"),
             Protocol::Grpc => ("gRPC 状态", "OK / NOT_FOUND / UNAUTHENTICATED…，多个写 OK, NOT_FOUND；留空则不检查", "响应消息", "字段名同 .proto；服务端流 / 双向流时是消息数组：[0].id、[*].state、$ 长度", "响应元数据", "headers + trailers；错误说明在 grpc-message"),
@@ -1190,8 +1553,19 @@ impl CaseEditor {
         let label = |text: &'static str, hint: &'static str| {
             h_flex()
                 .gap_2()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(cx.theme().muted_foreground).child(text))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                )
         };
         v_flex()
             .flex_1()
@@ -1222,9 +1596,23 @@ impl CaseEditor {
 
     fn render_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let label = |text: &'static str| div().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted).child(text);
-        let switch = |id: &'static str, which: &'static str, checked: bool, text: &'static str, cx: &mut Context<Self>| {
-            Switch::new(id).small().label(text).checked(checked).on_change(cx.listener(move |this, v: &bool, _, cx| this.toggle(which, *v, cx)))
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted)
+                .child(text)
+        };
+        let switch = |id: &'static str,
+                      which: &'static str,
+                      checked: bool,
+                      text: &'static str,
+                      cx: &mut Context<Self>| {
+            Switch::new(id)
+                .small()
+                .label(text)
+                .checked(checked)
+                .on_change(cx.listener(move |this, v: &bool, _, cx| this.toggle(which, *v, cx)))
         };
         v_flex()
             .id("case-advanced")
@@ -1233,31 +1621,80 @@ impl CaseEditor {
             .overflow_y_scroll()
             .p_4()
             .gap_4()
-            .child(v_flex().gap_1().child(label("标签")).child(Input::new(&self.tags).small()))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("标签"))
+                    .child(Input::new(&self.tags).small()),
+            )
             .child(
                 h_flex()
                     .gap_3()
-                    .child(v_flex().w(px(200.)).gap_1().child(label(match self.protocol {
-                        Protocol::Ws => "连接与每次等待的超时 timeoutMs",
-                        Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => "每步超时 timeout（如 15s）",
-                        _ => "超时 timeoutMs",
-                    })).child(Input::new(&self.timeout).small()))
-                    .when(self.protocol == Protocol::Http, |this| this.child(v_flex().w(px(200.)).gap_1().child(label("传输层重试 retry")).child(Input::new(&self.retry).small()))),
+                    .child(
+                        v_flex()
+                            .w(px(200.))
+                            .gap_1()
+                            .child(label(match self.protocol {
+                                Protocol::Ws => "连接与每次等待的超时 timeoutMs",
+                                Protocol::Web
+                                | Protocol::Android
+                                | Protocol::Desktop
+                                | Protocol::Vnc => "每步超时 timeout（如 15s）",
+                                _ => "超时 timeoutMs",
+                            }))
+                            .child(Input::new(&self.timeout).small()),
+                    )
+                    .when(self.protocol == Protocol::Http, |this| {
+                        this.child(
+                            v_flex()
+                                .w(px(200.))
+                                .gap_1()
+                                .child(label("传输层重试 retry"))
+                                .child(Input::new(&self.retry).small()),
+                        )
+                    }),
             )
             .when(self.protocol == Protocol::Ws, |this| {
-                this.child(v_flex().gap_1().child(label("子协议 subprotocols")).child(Input::new(&self.ws_subprotocols).small()))
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(label("子协议 subprotocols"))
+                        .child(Input::new(&self.ws_subprotocols).small()),
+                )
             })
             .child(
                 v_flex()
                     .gap_2()
-                    .child(switch("case-skip", "skip", self.skip, "跳过该用例（保留在计划中，不执行）", cx))
-                    .child(switch("case-insecure", "insecure", self.insecure, "跳过 TLS 证书校验（自签证书的测试环境）", cx))
-                    .when(self.protocol == Protocol::Http, |this| this.child(switch("case-follow", "follow", self.follow_redirects, "跟随 3xx 重定向", cx))),
+                    .child(switch(
+                        "case-skip",
+                        "skip",
+                        self.skip,
+                        "跳过该用例（保留在计划中，不执行）",
+                        cx,
+                    ))
+                    .child(switch(
+                        "case-insecure",
+                        "insecure",
+                        self.insecure,
+                        "跳过 TLS 证书校验（自签证书的测试环境）",
+                        cx,
+                    ))
+                    .when(self.protocol == Protocol::Http, |this| {
+                        this.child(switch(
+                            "case-follow",
+                            "follow",
+                            self.follow_redirects,
+                            "跟随 3xx 重定向",
+                            cx,
+                        ))
+                    }),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(label("数据驱动 cases：用例 × 每行数据 = 一个实例，行变量优先级最高"))
+                    .child(label(
+                        "数据驱动 cases：用例 × 每行数据 = 一个实例，行变量优先级最高",
+                    ))
                     .child(
                         RadioGroup::horizontal("data-mode")
                             .children(["不使用", "内联数据", "数据文件"])
@@ -1268,16 +1705,28 @@ impl CaseEditor {
                                 cx.notify();
                             })),
                     )
-                    .when(self.data_mode == 1, |this| this.child(Editor::new(&self.cases_inline).h(px(160.))))
-                    .when(self.data_mode == 2, |this| this.child(Input::new(&self.cases_file).small())),
+                    .when(self.data_mode == 1, |this| {
+                        this.child(Editor::new(&self.cases_inline).h(px(160.)))
+                    })
+                    .when(self.data_mode == 2, |this| {
+                        this.child(Input::new(&self.cases_file).small())
+                    }),
             )
     }
 
     fn render_vars(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = match &self.vars_preview {
-            None => div().text_xs().text_color(muted).child("保存后计算").into_any_element(),
-            Some(Err(e)) => div().text_xs().text_color(cx.theme().danger).child(e.clone()).into_any_element(),
+            None => div()
+                .text_xs()
+                .text_color(muted)
+                .child("保存后计算")
+                .into_any_element(),
+            Some(Err(e)) => div()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child(e.clone())
+                .into_any_element(),
             Some(Ok(p)) => {
                 let mono = cx.theme().mono_font_family.clone();
                 let used_color = cx.theme().primary;
@@ -1298,7 +1747,16 @@ impl CaseEditor {
                         let chain = if e.overridden.is_empty() {
                             e.source.clone()
                         } else {
-                            format!("{} ← {}", e.source, e.overridden.iter().rev().cloned().collect::<Vec<_>>().join(" ← "))
+                            format!(
+                                "{} ← {}",
+                                e.source,
+                                e.overridden
+                                    .iter()
+                                    .rev()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(" ← ")
+                            )
                         };
                         h_flex()
                             .gap_3()
@@ -1307,24 +1765,73 @@ impl CaseEditor {
                             .text_xs()
                             .border_b_1()
                             .border_color(cx.theme().table_row_border)
-                            .child(div().w(px(14.)).child(if e.used { Icon::new(IconName::Check).xsmall().text_color(used_color).into_any_element() } else { div().into_any_element() }))
-                            .child(div().w(px(160.)).font_family(mono.clone()).child(e.name.clone()))
-                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().font_family(mono.clone()).child(e.value.clone()))
+                            .child(div().w(px(14.)).child(if e.used {
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(used_color)
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }))
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .font_family(mono.clone())
+                                    .child(e.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .font_family(mono.clone())
+                                    .child(e.value.clone()),
+                            )
                             .child(div().w(px(200.)).text_color(muted).child(chain))
                     }))
                     .when(!p.runtime.is_empty(), |this| {
-                        this.child(div().pt_3().text_xs().font_weight(FontWeight::MEDIUM).child("运行时捕获（脚本写入 vars.x，按执行顺序在运行时生效）"))
-                            .children(p.runtime.iter().map(|r| {
-                                h_flex()
-                                    .gap_3()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .child(div().w(px(14.)).child(if r.used { Icon::new(IconName::Check).xsmall().text_color(used_color).into_any_element() } else { div().into_any_element() }))
-                                    .child(div().w(px(160.)).font_family(mono.clone()).child(r.name.clone()))
-                                    .child(div().flex_1().text_color(muted).child(format!("写入方：{}", r.writers.join(", "))))
-                                    .when(r.shadows_static, |this| this.child(div().text_color(cx.theme().warning).child("运行时会覆盖同名静态变量")))
-                            }))
+                        this.child(
+                            div()
+                                .pt_3()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("运行时捕获（脚本写入 vars.x，按执行顺序在运行时生效）"),
+                        )
+                        .children(p.runtime.iter().map(|r| {
+                            h_flex()
+                                .gap_3()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .child(div().w(px(14.)).child(if r.used {
+                                    Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(used_color)
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(160.))
+                                        .font_family(mono.clone())
+                                        .child(r.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_color(muted)
+                                        .child(format!("写入方：{}", r.writers.join(", "))),
+                                )
+                                .when(r.shadows_static, |this| {
+                                    this.child(
+                                        div()
+                                            .text_color(cx.theme().warning)
+                                            .child("运行时会覆盖同名静态变量"),
+                                    )
+                                })
+                        }))
                     })
                     .children(p.process_env.iter().map(|(n, set)| {
                         h_flex()
@@ -1332,8 +1839,22 @@ impl CaseEditor {
                             .pt_2()
                             .text_xs()
                             .text_color(if *set { muted } else { cx.theme().warning })
-                            .child(Icon::new(if *set { IconName::Check } else { IconName::TriangleAlert }).xsmall())
-                            .child(format!("{{{{%{n}}}}} 进程环境变量{}", if *set { "已设置" } else { "未设置：运行时将报错" }))
+                            .child(
+                                Icon::new(if *set {
+                                    IconName::Check
+                                } else {
+                                    IconName::TriangleAlert
+                                })
+                                .xsmall(),
+                            )
+                            .child(format!(
+                                "{{{{%{n}}}}} 进程环境变量{}",
+                                if *set {
+                                    "已设置"
+                                } else {
+                                    "未设置：运行时将报错"
+                                }
+                            ))
                     }))
                     .children(p.undefined.iter().map(|u| {
                         h_flex()
@@ -1410,7 +1931,8 @@ impl CaseEditor {
     fn render_issues(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let fixable = self.issues.iter().filter(|i| i.fixable).count();
         // 自动改写不了的写法建议：不逐条列给人，复制成修改指令交给 AI
-        let for_ai: Vec<ValidationIssue> = self.issues.iter().filter(|i| !i.fixable).cloned().collect();
+        let for_ai: Vec<ValidationIssue> =
+            self.issues.iter().filter(|i| !i.fixable).cloned().collect();
         let notice = style::style_notice("case-ai-brief", &for_ai, "", cx);
         v_flex()
             .px_4()
@@ -1424,7 +1946,9 @@ impl CaseEditor {
                         .gap_2()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(div().flex_1().min_w_0().child(format!("{fixable} 条写法建议可以自动改写（语义不变，改完检查后保存）")))
+                        .child(div().flex_1().min_w_0().child(format!(
+                            "{fixable} 条写法建议可以自动改写（语义不变，改完检查后保存）"
+                        )))
                         .child(
                             Button::new("apply-fixes")
                                 .xsmall()
@@ -1432,7 +1956,9 @@ impl CaseEditor {
                                 .icon(IconName::Replace)
                                 .label("一键改写")
                                 .tooltip("等价命令：codebaby fmt --fix <用例文件>")
-                                .on_click(cx.listener(|this, _, window, cx| this.apply_fixes(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.apply_fixes(window, cx)),
+                                ),
                         ),
                 )
             })
@@ -1447,21 +1973,40 @@ impl CaseEditor {
                         .child(e),
                 )
             })
-            .children(self.issues.iter().filter(|i| !i.is_style()).enumerate().map(|(ix, i)| {
-                let color = if i.level == "error" { cx.theme().danger } else { cx.theme().warning };
-                h_flex()
-                    .id(("issue", ix))
-                    .items_start()
-                    .gap_2()
-                    .text_xs()
-                    .child(
-                        Icon::new(if i.level == "error" { IconName::CircleX } else { IconName::TriangleAlert })
-                            .xsmall()
-                            .text_color(color),
-                    )
-                    .child(div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(format!("[{}]", i.rule)))
-                    .child(div().flex_1().min_w_0().child(i.message.clone()))
-            }))
+            .children(
+                self.issues
+                    .iter()
+                    .filter(|i| !i.is_style())
+                    .enumerate()
+                    .map(|(ix, i)| {
+                        let color = if i.level == "error" {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().warning
+                        };
+                        h_flex()
+                            .id(("issue", ix))
+                            .items_start()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                Icon::new(if i.level == "error" {
+                                    IconName::CircleX
+                                } else {
+                                    IconName::TriangleAlert
+                                })
+                                .xsmall()
+                                .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("[{}]", i.rule)),
+                            )
+                            .child(div().flex_1().min_w_0().child(i.message.clone()))
+                    }),
+            )
     }
 }
 
@@ -1476,10 +2021,17 @@ impl Render for CaseEditor {
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::FileText).large())
                 .child(Label::new("在左侧选择一个用例"))
-                .child(div().text_xs().child("用例即文件：这里的每次保存都等同于 AI 或你在编辑器里改了 JSON"))
+                .child(
+                    div()
+                        .text_xs()
+                        .child("用例即文件：这里的每次保存都等同于 AI 或你在编辑器里改了 JSON"),
+                )
                 .into_any_element();
         }
-        let selected = EditorTab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+        let selected = EditorTab::ALL
+            .iter()
+            .position(|t| *t == self.tab)
+            .unwrap_or(0);
         let has_footer = self.error.is_some() || !self.issues.is_empty();
         v_flex()
             .size_full()
@@ -1503,7 +2055,11 @@ impl Render for CaseEditor {
                 EditorTab::Advanced => this.child(self.render_advanced(cx)),
                 EditorTab::Vars => this.child(self.render_vars(cx)),
                 EditorTab::Json => this.child(
-                    div().flex_1().min_h_0().p_4().child(Editor::new(&self.json).h_full()),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_4()
+                        .child(Editor::new(&self.json).h_full()),
                 ),
             })
             .when(has_footer, |this| this.child(self.render_issues(cx)))

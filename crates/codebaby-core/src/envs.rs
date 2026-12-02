@@ -33,12 +33,21 @@ pub fn list(root: &Path) -> Result<Vec<EnvInfo>> {
     Ok(config::list_envs(root)
         .into_iter()
         .map(|name| {
-            let (vars, base_url, error) = match load_strict::<EnvFile>(&config::env_path(root, &name)) {
-                Ok(f) => (f.vars.len(), f.vars.get("baseUrl").map(|v| v.value.clone()), None),
-                Err(e) => (0, None, Some(format!("{e:#}"))),
-            };
+            let (vars, base_url, error) =
+                match load_strict::<EnvFile>(&config::env_path(root, &name)) {
+                    Ok(f) => (
+                        f.vars.len(),
+                        f.vars.get("baseUrl").map(|v| v.value.clone()),
+                        None,
+                    ),
+                    Err(e) => (0, None, Some(format!("{e:#}"))),
+                };
             let local = config::local_env_path(root, &name);
-            let local_vars = local.exists().then(|| load_strict::<EnvFile>(&local).map(|f| f.vars.len()).unwrap_or(0));
+            let local_vars = local.exists().then(|| {
+                load_strict::<EnvFile>(&local)
+                    .map(|f| f.vars.len())
+                    .unwrap_or(0)
+            });
             EnvInfo {
                 is_default: project.default_env == name,
                 pinned_by: pinned_by(&project, &name),
@@ -73,13 +82,19 @@ pub fn rename(root: &Path, old: &str, new_name: &str) -> Result<()> {
     if new_name == old {
         return Ok(());
     }
-    if config::env_path(root, new_name).exists() || config::local_env_path(root, new_name).exists() {
+    if config::env_path(root, new_name).exists() || config::local_env_path(root, new_name).exists()
+    {
         bail!("环境已存在: {new_name}");
     }
-    std::fs::rename(config::env_path(root, old), config::env_path(root, new_name)).with_context(|| format!("重命名环境 {old} 失败"))?;
+    std::fs::rename(
+        config::env_path(root, old),
+        config::env_path(root, new_name),
+    )
+    .with_context(|| format!("重命名环境 {old} 失败"))?;
     let local = config::local_env_path(root, old);
     if local.exists() {
-        std::fs::rename(&local, config::local_env_path(root, new_name)).with_context(|| format!("重命名本机覆盖 {} 失败", local.display()))?;
+        std::fs::rename(&local, config::local_env_path(root, new_name))
+            .with_context(|| format!("重命名本机覆盖 {} 失败", local.display()))?;
     }
     workflow::edit_project(root, |doc| {
         if doc.get("defaultEnv").and_then(|v| v.as_str()) == Some(old) {
@@ -105,7 +120,10 @@ pub fn delete(root: &Path, name: &str) -> Result<Deleted> {
     }
     let pinned = pinned_by(&project, name);
     if !pinned.is_empty() {
-        bail!("流程 {} 固定在环境 {name}，不能删除：先修改这些流程的运行环境", pinned.join("、"));
+        bail!(
+            "流程 {} 固定在环境 {name}，不能删除：先修改这些流程的运行环境",
+            pinned.join("、")
+        );
     }
     let how = scaffold::delete(&config::env_path(root, name))?;
     let local = config::local_env_path(root, name);
@@ -137,16 +155,29 @@ fn ensure_exists(root: &Path, name: &str) -> Result<()> {
         return Ok(());
     }
     let known = config::list_envs(root);
-    Err(anyhow!("环境不存在: {name}（现有：{}）", if known.is_empty() { "无".into() } else { known.join("、") }))
+    Err(anyhow!(
+        "环境不存在: {name}（现有：{}）",
+        if known.is_empty() {
+            "无".into()
+        } else {
+            known.join("、")
+        }
+    ))
 }
 
 fn load_project(root: &Path) -> Result<Project> {
-    let pf = discover::project_file(root).ok_or_else(|| anyhow!("缺少 codebaby.json（{}）", root.display()))?;
+    let pf = discover::project_file(root)
+        .ok_or_else(|| anyhow!("缺少 codebaby.json（{}）", root.display()))?;
     load_strict::<Project>(&pf).context("项目配置错误")
 }
 
 fn pinned_by(project: &Project, env: &str) -> Vec<String> {
-    project.workflows.iter().filter(|(_, w)| w.env.as_deref() == Some(env)).map(|(k, _)| k.clone()).collect()
+    project
+        .workflows
+        .iter()
+        .filter(|(_, w)| w.env.as_deref() == Some(env))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -168,36 +199,73 @@ mod tests {
         let dir = project();
         let root = dir.path();
         // 复制：变量跟着走，本机覆盖不复制
-        std::fs::write(config::local_env_path(root, "dev"), r#"{"vars":{"token":"t"}}"#).unwrap();
+        std::fs::write(
+            config::local_env_path(root, "dev"),
+            r#"{"vars":{"token":"t"}}"#,
+        )
+        .unwrap();
         duplicate(root, "dev", "staging").unwrap();
-        let staging = list(root).unwrap().into_iter().find(|e| e.name == "staging").unwrap();
+        let staging = list(root)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "staging")
+            .unwrap();
         assert_eq!((staging.vars, staging.local_vars), (1, None));
-        assert!(duplicate(root, "dev", "staging").unwrap_err().to_string().contains("已存在"));
+        assert!(duplicate(root, "dev", "staging")
+            .unwrap_err()
+            .to_string()
+            .contains("已存在"));
         assert!(create(root, "x.local", None).is_err());
-        assert!(create(root, "y", Some("nope")).unwrap_err().to_string().contains("环境不存在"));
+        assert!(create(root, "y", Some("nope"))
+            .unwrap_err()
+            .to_string()
+            .contains("环境不存在"));
 
         // 固定在 dev 的流程 + dev 是默认 → 重命名后引用全部跟着改
-        workflow::save(root, None, "fx", &crate::config::Workflow {
-            env: Some("dev".into()),
-            steps: vec![crate::config::WorkflowStep { run: "collections/demo".into(), ..Default::default() }],
-            ..Default::default()
-        })
+        workflow::save(
+            root,
+            None,
+            "fx",
+            &crate::config::Workflow {
+                env: Some("dev".into()),
+                steps: vec![crate::config::WorkflowStep {
+                    run: "collections/demo".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
         .unwrap();
         rename(root, "dev", "local").unwrap();
         let d = doc(root);
         assert_eq!(d["defaultEnv"], "local");
         assert_eq!(d["workflows"]["fx"]["env"], "local");
-        assert!(config::local_env_path(root, "local").exists() && !config::env_path(root, "dev").exists());
-        assert!(rename(root, "local", "prod").unwrap_err().to_string().contains("已存在"));
+        assert!(
+            config::local_env_path(root, "local").exists()
+                && !config::env_path(root, "dev").exists()
+        );
+        assert!(rename(root, "local", "prod")
+            .unwrap_err()
+            .to_string()
+            .contains("已存在"));
 
         // 删除：默认环境、被固定的环境拒绝；普通环境连同本机覆盖一起删
-        assert!(delete(root, "local").unwrap_err().to_string().contains("默认环境"));
+        assert!(delete(root, "local")
+            .unwrap_err()
+            .to_string()
+            .contains("默认环境"));
         set_default(root, "prod").unwrap();
         assert_eq!(doc(root)["defaultEnv"], "prod");
-        assert!(delete(root, "local").unwrap_err().to_string().contains("流程 fx"));
+        assert!(delete(root, "local")
+            .unwrap_err()
+            .to_string()
+            .contains("流程 fx"));
         workflow::delete(root, "fx").unwrap();
         delete(root, "local").unwrap();
-        assert!(!config::env_path(root, "local").exists() && !config::local_env_path(root, "local").exists());
+        assert!(
+            !config::env_path(root, "local").exists()
+                && !config::local_env_path(root, "local").exists()
+        );
         let names: Vec<String> = list(root).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["prod", "staging"]);
         assert!(set_default(root, "nope").is_err());

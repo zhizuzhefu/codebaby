@@ -28,7 +28,12 @@ pub struct MockConfig {
 
 impl Default for MockConfig {
     fn default() -> Self {
-        MockConfig { width: 64, height: 48, color: [0x80, 0x80, 0x80], react_after: None }
+        MockConfig {
+            width: 64,
+            height: 48,
+            color: [0x80, 0x80, 0x80],
+            react_after: None,
+        }
     }
 }
 
@@ -55,12 +60,21 @@ impl MockServer {
                 });
             }
         });
-        MockServer { addr, events, reactions }
+        MockServer {
+            addr,
+            events,
+            reactions,
+        }
     }
 
     /// 到目前为止收到的消息
     pub fn events(&self) -> Vec<Event> {
-        self.events.lock().unwrap().iter().map(|(_, e)| e.clone()).collect()
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 
     /// 按下的按键（keysym，按顺序）
@@ -100,7 +114,12 @@ fn update(x: u16, y: u16, w: u16, h: u16, rgb: [u8; 3]) -> Vec<u8> {
     b
 }
 
-fn serve(mut s: TcpStream, cfg: &MockConfig, events: &Mutex<Vec<(Instant, Event)>>, reactions: &Arc<Mutex<Vec<Instant>>>) -> std::io::Result<()> {
+fn serve(
+    mut s: TcpStream,
+    cfg: &MockConfig,
+    events: &Mutex<Vec<(Instant, Event)>>,
+    reactions: &Arc<Mutex<Vec<Instant>>>,
+) -> std::io::Result<()> {
     s.write_all(b"RFB 003.008\n")?;
     read_exact(&mut s, 12)?;
     s.write_all(&[1, 1])?;
@@ -134,22 +153,37 @@ fn serve(mut s: TcpStream, cfg: &MockConfig, events: &Mutex<Vec<(Instant, Event)
                 // 全量请求回整屏；增量请求挂起（画面没变）
                 if b[0] == 0 || !sent_first {
                     sent_first = true;
-                    writer.lock().unwrap().write_all(&update(0, 0, cfg.width, cfg.height, cfg.color))?;
+                    writer
+                        .lock()
+                        .unwrap()
+                        .write_all(&update(0, 0, cfg.width, cfg.height, cfg.color))?;
                 }
                 continue;
             }
             4 => {
                 let b = read_exact(&mut s, 7)?;
-                Event::Key { keysym: u32::from_be_bytes([b[3], b[4], b[5], b[6]]), down: b[0] == 1 }
+                Event::Key {
+                    keysym: u32::from_be_bytes([b[3], b[4], b[5], b[6]]),
+                    down: b[0] == 1,
+                }
             }
             5 => {
                 let b = read_exact(&mut s, 5)?;
-                Event::Pointer { x: u16::from_be_bytes([b[1], b[2]]), y: u16::from_be_bytes([b[3], b[4]]), buttons: b[0] }
+                Event::Pointer {
+                    x: u16::from_be_bytes([b[1], b[2]]),
+                    y: u16::from_be_bytes([b[3], b[4]]),
+                    buttons: b[0],
+                }
             }
             6 => {
                 let h = read_exact(&mut s, 7)?;
                 let n = u32::from_be_bytes([h[3], h[4], h[5], h[6]]) as usize;
-                Event::Cut(read_exact(&mut s, n)?.into_iter().map(|c| c as char).collect())
+                Event::Cut(
+                    read_exact(&mut s, n)?
+                        .into_iter()
+                        .map(|c| c as char)
+                        .collect(),
+                )
             }
             _ => return Ok(()),
         };
@@ -160,7 +194,11 @@ fn serve(mut s: TcpStream, cfg: &MockConfig, events: &Mutex<Vec<(Instant, Event)
             let (w, re) = (writer.clone(), reactions.clone());
             std::thread::spawn(move || {
                 std::thread::sleep(after);
-                if w.lock().unwrap().write_all(&update(0, 0, 1, 1, [0xff, 0, 0])).is_ok() {
+                if w.lock()
+                    .unwrap()
+                    .write_all(&update(0, 0, 1, 1, [0xff, 0, 0]))
+                    .is_ok()
+                {
                     re.lock().unwrap().push(Instant::now());
                 }
             });

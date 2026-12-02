@@ -11,11 +11,13 @@ use tools::*;
 
 use clap::{Args, Parser, Subcommand};
 use codebaby_core::varstore::{self, VarDef, VarScope};
-use codebaby_core::{config, doctor, envs, fmt, guide, history, importer, inspect, protocols, report, runner, scaffold, session, validate, verify, workflow};
+use codebaby_core::{
+    config, doctor, envs, fmt, guide, history, importer, inspect, protocols, report, runner,
+    scaffold, session, validate, verify, workflow,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -39,27 +41,56 @@ fn main() -> ExitCode {
             0
         }
         Cmd::Upgrade { check } => cmd_upgrade(check),
-        Cmd::ApplyUpdate { pid, app, staged, version, relaunch, wait_secs } => {
-            match codebaby_core::update_app::apply(&codebaby_core::update_app::ApplyArgs { pid, app, staged, version, relaunch, wait_secs }) {
+        Cmd::ApplyUpdate {
+            pid,
+            app,
+            staged,
+            version,
+            relaunch,
+            wait_secs,
+        } => {
+            match codebaby_core::update_app::apply(&codebaby_core::update_app::ApplyArgs {
+                pid,
+                app,
+                staged,
+                version,
+                relaunch,
+                wait_secs,
+            }) {
                 Ok(()) => 0,
                 Err(_) => 1,
             }
         }
         Cmd::Env { action } => cmd_env(action.unwrap_or(EnvCmd::List { json: false })),
-        Cmd::Case { action: CaseCmd::New(a) } => cmd_new(NewCmd::Case(a)),
+        Cmd::Case {
+            action: CaseCmd::New(a),
+        } => cmd_new(NewCmd::Case(a)),
         Cmd::Case { action } => cmd_item(action.into()),
-        Cmd::Collection { action: CollectionCmd::New(a) } => cmd_new(NewCmd::Collection(a)),
+        Cmd::Collection {
+            action: CollectionCmd::New(a),
+        } => cmd_new(NewCmd::Collection(a)),
         Cmd::Collection { action } => cmd_item(action.into()),
         Cmd::Fmt { paths, check, fix } => cmd_fmt(&paths, check, fix),
         Cmd::Doctor { env, json } => cmd_doctor(env.as_deref(), json),
-        Cmd::Guide { init: true, update, claude_rules, .. } => cmd_guide_init(update, claude_rules),
-        Cmd::Guide { topic, init: false, .. } => match guide::topic(topic.as_deref().unwrap_or_default()) {
+        Cmd::Guide {
+            init: true,
+            update,
+            claude_rules,
+            ..
+        } => cmd_guide_init(update, claude_rules),
+        Cmd::Guide {
+            topic, init: false, ..
+        } => match guide::topic(topic.as_deref().unwrap_or_default()) {
             Some(text) => {
                 println!("{text}");
                 0
             }
             None => {
-                eprintln!("没有主题 {}，可选：\n{}", topic.unwrap_or_default(), guide::topic_list());
+                eprintln!(
+                    "没有主题 {}，可选：\n{}",
+                    topic.unwrap_or_default(),
+                    guide::topic_list()
+                );
                 2
             }
         },
@@ -79,16 +110,62 @@ fn main() -> ExitCode {
             }
             0
         }
-        Cmd::Validate { paths, env, report } => cmd_validate(&paths, env.as_deref(), report.as_deref()),
+        Cmd::Validate { paths, env, report } => {
+            cmd_validate(&paths, env.as_deref(), report.as_deref())
+        }
         Cmd::List { paths } => cmd_list(&paths),
-        Cmd::Vars { action: Some(a), .. } => cmd_vars_edit(a),
-        Cmd::Vars { action: None, case: Some(case), env, json } => cmd_vars(&case, env.as_deref(), json),
-        Cmd::Vars { action: None, case: None, json, .. } => cmd_vars_matrix(json),
-        Cmd::Import { spec, curl, out, env } => cmd_import(spec.as_deref(), curl.as_deref(), out.as_deref(), env.as_deref()),
-        Cmd::Send { case, env, suggest, save_body, headed } => cmd_send(&case, env.as_deref(), suggest, save_body.as_deref(), headed),
-        Cmd::Workflow { action: Some(a), .. } => cmd_workflow_manage(a),
-        Cmd::Workflow { action: None, name: None, .. } => cmd_workflow_manage(WorkflowCmd::List { json: false }),
-        Cmd::Workflow { action: None, name: Some(name), env, dry_run, verbose, report, json_stream, no_history, no_needs } => cmd_workflow(WorkflowArgs {
+        Cmd::Vars {
+            action: Some(a), ..
+        } => cmd_vars_edit(a),
+        Cmd::Vars {
+            action: None,
+            case: Some(case),
+            env,
+            json,
+        } => cmd_vars(&case, env.as_deref(), json),
+        Cmd::Vars {
+            action: None,
+            case: None,
+            json,
+            ..
+        } => cmd_vars_matrix(json),
+        Cmd::Import {
+            spec,
+            curl,
+            out,
+            env,
+        } => cmd_import(
+            spec.as_deref(),
+            curl.as_deref(),
+            out.as_deref(),
+            env.as_deref(),
+        ),
+        Cmd::Send {
+            case,
+            env,
+            suggest,
+            save_body,
+            headed,
+        } => cmd_send(&case, env.as_deref(), suggest, save_body.as_deref(), headed),
+        Cmd::Workflow {
+            action: Some(a), ..
+        } => cmd_workflow_manage(a),
+        Cmd::Workflow {
+            action: None,
+            name: None,
+            ..
+        } => cmd_workflow_manage(WorkflowCmd::List { json: false }),
+        Cmd::Workflow {
+            action: None,
+            name: Some(name),
+            env,
+            dry_run,
+            verbose,
+            report,
+            json_stream,
+            no_history,
+            no_needs,
+        } => cmd_workflow(WorkflowArgs {
             no_needs,
             name,
             env,
@@ -98,23 +175,86 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
         }),
-        Cmd::Verify { env, workflow, required_cases, plan, report, output, json_stream, no_history } => {
-            let selection = verify::Selection { workflow, required_cases };
+        Cmd::Verify {
+            env,
+            workflow,
+            required_cases,
+            plan,
+            report,
+            output,
+            json_stream,
+            no_history,
+        } => {
+            let selection = verify::Selection {
+                workflow,
+                required_cases,
+            };
             if plan {
                 cmd_verify_plan(env.as_deref(), report.as_deref(), &selection)
             } else {
-                cmd_verify(env, report.as_deref(), output, json_stream, no_history, selection)
+                cmd_verify(
+                    env,
+                    report.as_deref(),
+                    output,
+                    json_stream,
+                    no_history,
+                    selection,
+                )
             }
         }
-        Cmd::Watch { paths, env, tag, name } => cmd_watch(&paths, env.as_deref(), tag, name.as_deref()),
-        Cmd::Run { paths, env, tag, name, failed, fail_fast, dry_run, verbose, output, parallel, report, json_stream, no_history, headed } => {
-            let req = session::RunRequest { paths, env, tags: tag, name, failed, fail_fast, dry_run, verbose, parallel, output, headed };
+        Cmd::Watch {
+            paths,
+            env,
+            tag,
+            name,
+        } => cmd_watch(&paths, env.as_deref(), tag, name.as_deref()),
+        Cmd::Run {
+            paths,
+            env,
+            tag,
+            name,
+            failed,
+            fail_fast,
+            dry_run,
+            verbose,
+            output,
+            parallel,
+            report,
+            json_stream,
+            no_history,
+            headed,
+        } => {
+            let req = session::RunRequest {
+                paths,
+                env,
+                tags: tag,
+                name,
+                failed,
+                fail_fast,
+                dry_run,
+                verbose,
+                parallel,
+                output,
+                headed,
+            };
             cmd_run(req, report.as_deref(), json_stream, no_history)
         }
-        Cmd::Export { id, env, collection, format, output } => cmd_export(id, env, collection, &format, output),
+        Cmd::Export {
+            id,
+            env,
+            collection,
+            format,
+            output,
+        } => cmd_export(id, env, collection, &format, output),
         Cmd::Open { path } => cmd_open(path.as_deref()),
-        Cmd::History { action: Some(a), .. } => cmd_history_clean(a),
-        Cmd::History { action: None, limit, json } => cmd_history(limit, json),
+        Cmd::History {
+            action: Some(a), ..
+        } => cmd_history_clean(a),
+        Cmd::History {
+            action: None,
+            limit,
+            json,
+        } => cmd_history(limit, json),
     };
     ExitCode::from(code)
 }
@@ -130,11 +270,12 @@ fn fatal(e: impl std::fmt::Display) -> u8 {
     2
 }
 
-
-
-
-
-fn cmd_run(req: session::RunRequest, report: Option<&str>, json_stream: bool, no_history: bool) -> u8 {
+fn cmd_run(
+    req: session::RunRequest,
+    report: Option<&str>,
+    json_stream: bool,
+    no_history: bool,
+) -> u8 {
     let fmt = report.unwrap_or("term");
     if let Err(e) = check_report_format(fmt) {
         return err(e);
@@ -170,7 +311,11 @@ fn cmd_run(req: session::RunRequest, report: Option<&str>, json_stream: bool, no
         emit_report(fmt, &out.results, &out.report, req.verbose || req.dry_run);
         term::print_notices(&out.notices);
     }
-    if out.report.failed > 0 { 1 } else { 0 }
+    if out.report.failed > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 struct WorkflowArgs {
@@ -232,7 +377,14 @@ fn cmd_workflow(a: WorkflowArgs) -> u8 {
                 if !info.name_filter.is_empty() {
                     extra.push_str(&format!(" --name {}", info.name_filter));
                 }
-                println!("\x1b[2m── step {}/{}: {}{} ({})\x1b[0m", info.index + 1, info.total, info.label, extra, info.planned);
+                println!(
+                    "\x1b[2m── step {}/{}: {}{} ({})\x1b[0m",
+                    info.index + 1,
+                    info.total,
+                    info.label,
+                    extra,
+                    info.planned
+                );
             }
             workflow::StepPhase::Finished(_, results) => term::print_results(results, verbose),
         }
@@ -248,7 +400,11 @@ fn cmd_workflow(a: WorkflowArgs) -> u8 {
         if is_term {
             term::print_summary(&out.results, out.report.compare.as_ref());
             term::print_notices(&out.notices);
-            eprintln!("\x1b[31m流程在步骤 {}/{} 失败中止\x1b[0m", ix + 1, out.steps.len());
+            eprintln!(
+                "\x1b[31m流程在步骤 {}/{} 失败中止\x1b[0m",
+                ix + 1,
+                out.steps.len()
+            );
         } else {
             emit_report(fmt, &out.results, &out.report, verbose);
         }
@@ -260,9 +416,12 @@ fn cmd_workflow(a: WorkflowArgs) -> u8 {
         emit_report(fmt, &out.results, &out.report, verbose);
     }
     term::print_notices(&out.notices);
-    if out.report.failed > 0 { 1 } else { 0 }
+    if out.report.failed > 0 {
+        1
+    } else {
+        0
+    }
 }
-
 
 fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::Selection) -> u8 {
     let root = match project_root_or_err() {
@@ -271,7 +430,9 @@ fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::
     };
     let fmt = report.unwrap_or("term");
     if !matches!(fmt, "term" | "json") {
-        return fatal(format!("不支持的报告格式 {fmt}（verify --plan 可选 term / json）"));
+        return fatal(format!(
+            "不支持的报告格式 {fmt}（verify --plan 可选 term / json）"
+        ));
     }
     let plan = match verify::preview(&root, env, selection) {
         Ok(plan) => plan,
@@ -285,13 +446,26 @@ fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::
     } else {
         term::print_verify_plan(&plan);
     }
-    if plan.blocked.is_some() { 2 } else { 0 }
+    if plan.blocked.is_some() {
+        2
+    } else {
+        0
+    }
 }
 
-fn cmd_verify(env: Option<String>, report: Option<&str>, output: Option<String>, json_stream: bool, no_history: bool, selection: verify::Selection) -> u8 {
+fn cmd_verify(
+    env: Option<String>,
+    report: Option<&str>,
+    output: Option<String>,
+    json_stream: bool,
+    no_history: bool,
+    selection: verify::Selection,
+) -> u8 {
     let fmt = report.unwrap_or("term");
     if !matches!(fmt, "term" | "json" | "junit") {
-        return fatal(format!("不支持的报告格式 {fmt}（verify 可选 term / json / junit）"));
+        return fatal(format!(
+            "不支持的报告格式 {fmt}（verify 可选 term / json / junit）"
+        ));
     }
     let root = match project_root_or_err() {
         Ok(r) => r,
@@ -341,22 +515,42 @@ fn print_suggestions(status: &str, body: &str, is_bad: bool) {
     }
     if fields.is_empty() {
         println!("{dim}── 建议断言：响应体不是 JSON，可断言状态码与整个响应体{reset}");
-        println!("  \"expect\": {{\"status\": {status}, \"body\": {{\"$\": {{\"contains\": \"…\"}}}}}}");
+        println!(
+            "  \"expect\": {{\"status\": {status}, \"body\": {{\"$\": {{\"contains\": \"…\"}}}}}}"
+        );
         return;
     }
     println!("{dim}── 建议断言：粘贴进用例的 \"expect\": {{\"status\": {status}, \"body\": {{ … }}}}（值每次会变的 id / 时间 / token 用右侧的类型断言）{reset}");
     for f in &fields {
         let alt = f.type_expect().snippet();
         let alt = alt.split_once(": ").map(|(_, m)| m).unwrap_or_default();
-        println!("  {:<56} {dim}// 或 {alt}{reset}", format!("{},", f.value_expect().snippet()));
+        println!(
+            "  {:<56} {dim}// 或 {alt}{reset}",
+            format!("{},", f.value_expect().snippet())
+        );
     }
     println!("{dim}── 建议捕获：粘贴进 \"capture\": {{ … }}，后续用例用 {{{{名称}}}} 引用{reset}");
-    for f in fields.iter().filter(|f| !matches!(f.value, serde_json::Value::Object(_) | serde_json::Value::Array(_))).take(12) {
+    for f in fields
+        .iter()
+        .filter(|f| {
+            !matches!(
+                f.value,
+                serde_json::Value::Object(_) | serde_json::Value::Array(_)
+            )
+        })
+        .take(12)
+    {
         println!("  {},", f.capture(&f.var_name()).snippet());
     }
 }
 
-fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str>, headed: bool) -> u8 {
+fn cmd_send(
+    case: &str,
+    env: Option<&str>,
+    suggest: bool,
+    save_body: Option<&str>,
+    headed: bool,
+) -> u8 {
     let path = PathBuf::from(case);
     if !path.exists() {
         return err(format!("用例不存在 {case}"));
@@ -368,7 +562,11 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
         Err(e) => return err(format!("{e:#}")),
     };
     // 自动补跑的前置用例排在前面：只汇报它们的结论，详情看目标用例
-    let Some(res) = out.results.iter().find(|r| !out.prerequisites.contains(&r.rel)) else {
+    let Some(res) = out
+        .results
+        .iter()
+        .find(|r| !out.prerequisites.contains(&r.rel))
+    else {
         return err("未发现用例");
     };
 
@@ -377,12 +575,32 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
     let dim = "\x1b[2m";
     let bold = "\x1b[1m";
     let reset = "\x1b[0m";
-    for n in out.notices.iter().filter(|n| n.starts_with("先运行前置用例")) {
+    for n in out
+        .notices
+        .iter()
+        .filter(|n| n.starts_with("先运行前置用例"))
+    {
         println!("{dim}↪ {n}{reset}");
     }
-    for p in out.results.iter().filter(|r| out.prerequisites.contains(&r.rel)) {
-        let mark = if p.passed() { format!("{green}✔{reset}") } else { "\x1b[31m✘\x1b[0m".to_string() };
-        println!("  {mark} {dim}{} {}{reset}{}", p.status_text(), p.rel, p.error.as_ref().map(|e| format!("  {e}")).unwrap_or_default());
+    for p in out
+        .results
+        .iter()
+        .filter(|r| out.prerequisites.contains(&r.rel))
+    {
+        let mark = if p.passed() {
+            format!("{green}✔{reset}")
+        } else {
+            "\x1b[31m✘\x1b[0m".to_string()
+        };
+        println!(
+            "  {mark} {dim}{} {}{reset}{}",
+            p.status_text(),
+            p.rel,
+            p.error
+                .as_ref()
+                .map(|e| format!("  {e}"))
+                .unwrap_or_default()
+        );
     }
     println!("{bold}{cyan}{} {reset}{bold}{}{reset}", res.method, res.url);
     if let Some(e) = &res.error {
@@ -390,8 +608,17 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
     }
     if let Some(resp) = &res.full_response {
         use codebaby_core::config::Protocol;
-        let code = if res.status_is_bad() { "\x1b[31m" } else { green };
-        println!("{dim}──{reset} 状态 {code}{bold}{}{reset} {dim}· {}ms · {} bytes{reset}", res.status_text(), resp.time_ms, resp.size);
+        let code = if res.status_is_bad() {
+            "\x1b[31m"
+        } else {
+            green
+        };
+        println!(
+            "{dim}──{reset} 状态 {code}{bold}{}{reset} {dim}· {}ms · {} bytes{reset}",
+            res.status_text(),
+            resp.time_ms,
+            resp.size
+        );
         let (head_title, body_title) = match resp.protocol {
             Protocol::Http => ("响应头", "响应体"),
             Protocol::Grpc => ("响应元数据", "响应消息"),
@@ -407,7 +634,15 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
             println!("{dim}──{reset} 步骤 {dim}（截图在 {}）{reset}", ev.dir);
             term::print_ui_steps(ev, "  ");
             if !ev.environment.is_empty() {
-                println!("{dim}── 环境 {}{reset}", ev.environment.iter().filter(|(k, _)| k != "User-Agent").map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(" · "));
+                println!(
+                    "{dim}── 环境 {}{reset}",
+                    ev.environment
+                        .iter()
+                        .filter(|(k, _)| k != "User-Agent")
+                        .map(|(k, v)| format!("{k} {v}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                );
             }
             for a in &ev.artifacts {
                 println!("{dim}── 失败现场 {}：{}/{}{reset}", a.label, ev.dir, a.file);
@@ -423,33 +658,62 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
         if resp.protocol == Protocol::Ws && !resp.frames.is_empty() {
             println!("{dim}──{reset} 对话");
             for f in &resp.frames {
-                let arrow = if f.sent { format!("{cyan}→{reset}") } else { format!("{green}←{reset}") };
-                let kind = if f.kind == "text" { String::new() } else { format!("{dim}[{}]{reset} ", f.kind) };
+                let arrow = if f.sent {
+                    format!("{cyan}→{reset}")
+                } else {
+                    format!("{green}←{reset}")
+                };
+                let kind = if f.kind == "text" {
+                    String::new()
+                } else {
+                    format!("{dim}[{}]{reset} ", f.kind)
+                };
                 println!("  {arrow} {dim}{:>6}ms{reset} {kind}{}", f.at_ms, f.data);
             }
         }
         println!("{dim}──{reset} {body_title}");
         match &res.raw_body {
-            Some(raw) => println!("{dim}<二进制响应 {} 字节；用 --save-body <文件> 保存>{reset}", raw.len()),
+            Some(raw) => println!(
+                "{dim}<二进制响应 {} 字节；用 --save-body <文件> 保存>{reset}",
+                raw.len()
+            ),
             None => println!("{}", pretty_json_colored(&resp.body)),
         }
         if let Some(file) = save_body {
-            let bytes: &[u8] = res.raw_body.as_deref().map(|b| b.as_slice()).unwrap_or(resp.body.as_bytes());
+            let bytes: &[u8] = res
+                .raw_body
+                .as_deref()
+                .map(|b| b.as_slice())
+                .unwrap_or(resp.body.as_bytes());
             match codebaby_core::fsx::write(file, bytes) {
-                Ok(()) => println!("{green}✔{reset} 响应体已保存 {file}（{} 字节）", bytes.len()),
+                Ok(()) => println!(
+                    "{green}✔{reset} 响应体已保存 {file}（{} 字节）",
+                    bytes.len()
+                ),
                 Err(e) => eprintln!("\x1b[31m保存失败 {file}: {e}{reset}"),
             }
         }
         if suggest {
-            let status = if resp.protocol == codebaby_core::config::Protocol::Grpc { format!("\"{}\"", res.status_text()) } else { resp.status.to_string() };
+            let status = if resp.protocol == codebaby_core::config::Protocol::Grpc {
+                format!("\"{}\"", res.status_text())
+            } else {
+                resp.status.to_string()
+            };
             print_suggestions(&status, &resp.body, res.status_is_bad());
         }
     }
     if !res.tests.is_empty() {
         let passed = res.tests.iter().filter(|t| t.pass).count();
-        println!("{dim}──{reset} 断言 {green}{passed}{reset}/{dim}{}{reset}", res.tests.len());
+        println!(
+            "{dim}──{reset} 断言 {green}{passed}{reset}/{dim}{}{reset}",
+            res.tests.len()
+        );
         for t in &res.tests {
-            let sym = if t.pass { format!("{green}✔{reset}") } else { format!("\x1b[31m✘{reset}") };
+            let sym = if t.pass {
+                format!("{green}✔{reset}")
+            } else {
+                format!("\x1b[31m✘{reset}")
+            };
             println!("  {sym} {}", t.expr);
         }
     }
@@ -459,12 +723,19 @@ fn cmd_send(case: &str, env: Option<&str>, suggest: bool, save_body: Option<&str
             println!("  {dim}{l}{reset}");
         }
     }
-    if res.passed() { 0 } else { 1 }
+    if res.passed() {
+        0
+    } else {
+        1
+    }
 }
 
-
 fn cmd_fmt(paths: &[String], check: bool, fix: bool) -> u8 {
-    let paths: Vec<String> = if paths.is_empty() { vec!["collections".into()] } else { paths.to_vec() };
+    let paths: Vec<String> = if paths.is_empty() {
+        vec!["collections".into()]
+    } else {
+        paths.to_vec()
+    };
     let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let report = match fmt::format_paths(&pb, check, fix) {
         Ok(r) => r,
@@ -477,9 +748,19 @@ fn cmd_fmt(paths: &[String], check: bool, fix: bool) -> u8 {
         match c {
             fmt::FmtChange::Case(f) if check => println!("\x1b[33m可精简\x1b[0m {}", f.display()),
             fmt::FmtChange::Case(f) => println!("\x1b[32m已格式化\x1b[0m {}", f.display()),
-            fmt::FmtChange::HoistedHeaders(f) => println!("\x1b[32m已上提 headers\x1b[0m {}", f.display()),
+            fmt::FmtChange::HoistedHeaders(f) => {
+                println!("\x1b[32m已上提 headers\x1b[0m {}", f.display())
+            }
             fmt::FmtChange::Upgraded(f, applied) => {
-                println!("{} {}", if check { "\x1b[33m可改写\x1b[0m" } else { "\x1b[32m已改写\x1b[0m" }, f.display());
+                println!(
+                    "{} {}",
+                    if check {
+                        "\x1b[33m可改写\x1b[0m"
+                    } else {
+                        "\x1b[32m已改写\x1b[0m"
+                    },
+                    f.display()
+                );
                 for a in applied {
                     println!("  \x1b[2m· {a}\x1b[0m");
                 }
@@ -489,7 +770,11 @@ fn cmd_fmt(paths: &[String], check: bool, fix: bool) -> u8 {
     if report.case_changes() == 0 {
         println!("\x1b[32m✔ 已是精简形态\x1b[0m");
     }
-    if check && report.case_changes() > 0 { 1 } else { 0 }
+    if check && report.case_changes() > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 fn cmd_doctor(env: Option<&str>, json: bool) -> u8 {
@@ -507,7 +792,11 @@ fn cmd_doctor(env: Option<&str>, json: bool) -> u8 {
             println!("  {mark} {}", c.message);
         }
     }
-    if r.ok() { 0 } else { 2 }
+    if r.ok() {
+        0
+    } else {
+        2
+    }
 }
 
 fn default_env_of(paths: &[PathBuf]) -> Option<String> {
@@ -517,7 +806,11 @@ fn default_env_of(paths: &[PathBuf]) -> Option<String> {
 fn cmd_validate(paths: &[String], env: Option<&str>, report: Option<&str>) -> u8 {
     let json = report.map(|r| r == "json").unwrap_or(false);
     let explicit: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let probe = if explicit.is_empty() { vec![PathBuf::from(".")] } else { explicit.clone() };
+    let probe = if explicit.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        explicit.clone()
+    };
     let env = env
         .map(String::from)
         .or_else(|| default_env_of(&probe))
@@ -548,8 +841,19 @@ fn cmd_validate(paths: &[String], env: Option<&str>, report: Option<&str>) -> u8
                 return if errors > 0 { 2 } else { 0 };
             }
             for i in &issues {
-                let (color, sym) = if i.level == "error" { ("\x1b[31m", "✘") } else { ("\x1b[33m", "⚠") };
-                println!("{color}{sym}\x1b[0m {file} [{rule}]: {msg}", sym = sym, color = color, file = i.file, rule = i.rule, msg = i.message);
+                let (color, sym) = if i.level == "error" {
+                    ("\x1b[31m", "✘")
+                } else {
+                    ("\x1b[33m", "⚠")
+                };
+                println!(
+                    "{color}{sym}\x1b[0m {file} [{rule}]: {msg}",
+                    sym = sym,
+                    color = color,
+                    file = i.file,
+                    rule = i.rule,
+                    msg = i.message
+                );
             }
             if issues.is_empty() {
                 println!("\x1b[32m✔ 全部通过\x1b[0m");
@@ -560,7 +864,11 @@ fn cmd_validate(paths: &[String], env: Option<&str>, report: Option<&str>) -> u8
                 if fixable > 0 {
                     println!("\x1b[2m{fixable} 条写法建议可自动改写（语义不变）：codebaby fmt --fix [目录]\x1b[0m");
                 }
-                if errors > 0 { 2 } else { 0 }
+                if errors > 0 {
+                    2
+                } else {
+                    0
+                }
             }
         }
         Err(e) => {
@@ -571,7 +879,11 @@ fn cmd_validate(paths: &[String], env: Option<&str>, report: Option<&str>) -> u8
 }
 
 fn cmd_list(paths: &[String]) -> u8 {
-    let paths: Vec<String> = if paths.is_empty() { vec!["collections".into()] } else { paths.to_vec() };
+    let paths: Vec<String> = if paths.is_empty() {
+        vec!["collections".into()]
+    } else {
+        paths.to_vec()
+    };
     let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     match runner::discover::discover(&pb) {
         Ok(cases) => {
@@ -593,7 +905,6 @@ fn cmd_list(paths: &[String]) -> u8 {
     }
 }
 
-
 fn cmd_import(spec: Option<&str>, curl: Option<&str>, out: Option<&str>, env: Option<&str>) -> u8 {
     let out_dir = std::path::PathBuf::from(out.unwrap_or("imported"));
     let env_name = env.unwrap_or("dev");
@@ -604,7 +915,11 @@ fn cmd_import(spec: Option<&str>, curl: Option<&str>, out: Option<&str>, env: Op
                 let dir = out_dir.join("collections");
                 let _ = std::fs::create_dir_all(&dir);
                 let file = dir.join("01-imported-from-curl.json");
-                codebaby_core::fsx::write(&file, serde_json::to_vec_pretty(&case).unwrap_or_default()).ok();
+                codebaby_core::fsx::write(
+                    &file,
+                    serde_json::to_vec_pretty(&case).unwrap_or_default(),
+                )
+                .ok();
                 println!("\x1b[32m✔\x1b[0m curl 命令已导入: {}", file.display());
                 0
             }
@@ -630,7 +945,10 @@ fn cmd_import(spec: Option<&str>, curl: Option<&str>, out: Option<&str>, env: Op
             for w in &sum.warnings {
                 println!("\x1b[33m⚠\x1b[0m {w}");
             }
-            println!("\n下一步: cd {} && codebaby run collections --dry-run", sum.out_dir.display());
+            println!(
+                "\n下一步: cd {} && codebaby run collections --dry-run",
+                sum.out_dir.display()
+            );
             0
         }
         Err(e) => {
@@ -641,7 +959,11 @@ fn cmd_import(spec: Option<&str>, curl: Option<&str>, out: Option<&str>, env: Op
 }
 
 fn cmd_watch(paths: &[String], env: Option<&str>, tags: Vec<String>, name: Option<&str>) -> u8 {
-    let paths: Vec<String> = if paths.is_empty() { vec!["collections".into()] } else { paths.to_vec() };
+    let paths: Vec<String> = if paths.is_empty() {
+        vec!["collections".into()]
+    } else {
+        paths.to_vec()
+    };
     let pb: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     // watch 目标 = 用例 + 项目/集合/环境配置
     let mut watch_files: Vec<PathBuf> = pb.clone();
@@ -665,7 +987,10 @@ fn cmd_watch(paths: &[String], env: Option<&str>, tags: Vec<String>, name: Optio
         }
     }
 
-    eprintln!("\x1b[2mwatching {} 个文件，变更自动重跑（Ctrl-C 退出）\x1b[0m", watch_files.len());
+    eprintln!(
+        "\x1b[2mwatching {} 个文件，变更自动重跑（Ctrl-C 退出）\x1b[0m",
+        watch_files.len()
+    );
     let mut args: Vec<String> = vec!["run".into()];
     args.extend(pb.iter().map(|p| p.display().to_string()));
     if let Some(e) = env {
@@ -698,7 +1023,11 @@ fn cmd_watch(paths: &[String], env: Option<&str>, tags: Vec<String>, name: Optio
             let _ = watcher.watch(f, notify::RecursiveMode::NonRecursive);
         }
         // 父目录监听捕获新建文件（新增用例）
-        for f in watch_files.iter().filter_map(|p| p.parent()).collect::<std::collections::BTreeSet<_>>() {
+        for f in watch_files
+            .iter()
+            .filter_map(|p| p.parent())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             let _ = watcher.watch(f, notify::RecursiveMode::NonRecursive);
         }
         let _ = rx.recv();
@@ -708,8 +1037,15 @@ fn cmd_watch(paths: &[String], env: Option<&str>, tags: Vec<String>, name: Optio
 /// 桌面端可执行文件：与 CLI 同目录优先，其次 PATH
 /// 查找桌面端：同目录（开发构建）→ macOS 已安装的 codebaby.app → PATH
 fn desktop_exe() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "codebaby-desktop.exe" } else { "codebaby-desktop" };
-    if let Some(sibling) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name))) {
+    let name = if cfg!(windows) {
+        "codebaby-desktop.exe"
+    } else {
+        "codebaby-desktop"
+    };
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+    {
         if sibling.is_file() {
             return Some(sibling);
         }
@@ -717,12 +1053,20 @@ fn desktop_exe() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         let bundle = PathBuf::from("Applications/codebaby.app/Contents/MacOS").join(name);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let app = [Some(PathBuf::from("/")), home].into_iter().flatten().map(|base| base.join(&bundle)).find(|p| p.is_file());
+        let app = [Some(PathBuf::from("/")), home]
+            .into_iter()
+            .flatten()
+            .map(|base| base.join(&bundle))
+            .find(|p| p.is_file());
         if app.is_some() {
             return app;
         }
     }
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    })
 }
 
 fn cmd_open(path: Option<&str>) -> u8 {
@@ -747,7 +1091,13 @@ fn cmd_open(path: Option<&str>) -> u8 {
     }
 }
 
-fn cmd_export(id: Option<String>, env: Option<String>, collection: Vec<String>, format: &str, output: Option<String>) -> u8 {
+fn cmd_export(
+    id: Option<String>,
+    env: Option<String>,
+    collection: Vec<String>,
+    format: &str,
+    output: Option<String>,
+) -> u8 {
     use codebaby_core::export;
     let root = match project_root_or_err() {
         Ok(r) => r,
@@ -758,12 +1108,20 @@ fn cmd_export(id: Option<String>, env: Option<String>, collection: Vec<String>, 
         Err(e) => return fatal(e),
     };
     if id.is_some() && !collection.is_empty() {
-        return fatal("运行 ID 与 --collection 不能同时指定：--collection 取的是该集合每个用例的最新结果");
+        return fatal(
+            "运行 ID 与 --collection 不能同时指定：--collection 取的是该集合每个用例的最新结果",
+        );
     }
-    let collection: Vec<String> = collection.iter().map(|c| export::normalize_collection(&root, c)).collect();
+    let collection: Vec<String> = collection
+        .iter()
+        .map(|c| export::normalize_collection(&root, c))
+        .collect();
     let scope = match id {
         Some(id) => export::Scope::Run(id),
-        None => export::Scope::Latest { env: session::resolve_env(std::slice::from_ref(&root), env.as_deref()), collections: collection.clone() },
+        None => export::Scope::Latest {
+            env: session::resolve_env(std::slice::from_ref(&root), env.as_deref()),
+            collections: collection.clone(),
+        },
     };
     let report = match export::collect(&root, &scope) {
         Ok(r) => r,
@@ -779,7 +1137,11 @@ fn cmd_export(id: Option<String>, env: Option<String>, collection: Vec<String>, 
         return err(format!("写入 {} 失败: {e:#}", path.display()));
     }
     let overview = export::Overview::of(&report, &root, &collection);
-    println!("\x1b[32m✔\x1b[0m 已导出 {}（{}）", path.display(), overview.headline());
+    println!(
+        "\x1b[32m✔\x1b[0m 已导出 {}（{}）",
+        path.display(),
+        overview.headline()
+    );
     for note in overview.notes() {
         println!("\x1b[33m!\x1b[0m {note}");
     }
@@ -794,17 +1156,27 @@ fn cmd_history(limit: usize, json: bool) -> u8 {
     let entries: Vec<history::RunEntry> = history::list(&root).into_iter().take(limit).collect();
     if json {
         let reports: Vec<&report::RunReport> = entries.iter().map(|e| &e.report).collect();
-        println!("{}", serde_json::to_string_pretty(&reports).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).unwrap_or_default()
+        );
         return 0;
     }
     if entries.is_empty() {
-        println!("\x1b[2m暂无运行历史（{}）\x1b[0m", history::runs_dir(&root).display());
+        println!(
+            "\x1b[2m暂无运行历史（{}）\x1b[0m",
+            history::runs_dir(&root).display()
+        );
         return 0;
     }
     for e in &entries {
         let r = &e.report;
         let m = r.meta.clone().unwrap_or_default();
-        let mark = if r.failed > 0 { "\x1b[31m✘\x1b[0m" } else { "\x1b[32m✔\x1b[0m" };
+        let mark = if r.failed > 0 {
+            "\x1b[31m✘\x1b[0m"
+        } else {
+            "\x1b[32m✔\x1b[0m"
+        };
         println!(
             "{mark} \x1b[2m{}\x1b[0m {:<8} env={:<6} {}/{} passed  \x1b[2m{}\x1b[0m",
             m.id, m.source, m.env, r.passed, r.total, m.command
@@ -825,13 +1197,31 @@ fn cmd_history_clean(action: HistoryCmd) -> u8 {
             }
             Ok(format!("已删除 {} 条运行记录", ids.len()))
         }
-        HistoryCmd::Clear { all: false, keep: None, older_than: None } => {
+        HistoryCmd::Clear {
+            all: false,
+            keep: None,
+            older_than: None,
+        } => {
             anyhow::bail!("请指定清理范围：--all（全部）/ --keep <N> / --older-than <7d>")
         }
-        HistoryCmd::Clear { keep, older_than, .. } => {
-            let older_than_ms = older_than.as_deref().map(history::parse_duration_ms).transpose()?;
-            let n = history::clean(&root, history::Clean { keep, older_than_ms })?;
-            Ok(format!("已清理 {n} 条运行记录（剩余 {} 条）", history::list_paths(&root).len()))
+        HistoryCmd::Clear {
+            keep, older_than, ..
+        } => {
+            let older_than_ms = older_than
+                .as_deref()
+                .map(history::parse_duration_ms)
+                .transpose()?;
+            let n = history::clean(
+                &root,
+                history::Clean {
+                    keep,
+                    older_than_ms,
+                },
+            )?;
+            Ok(format!(
+                "已清理 {n} 条运行记录（剩余 {} 条）",
+                history::list_paths(&root).len()
+            ))
         }
     })();
     match r {

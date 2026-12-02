@@ -70,7 +70,15 @@ impl Protocol {
         }
     }
 
-    pub const ALL: [Protocol; 7] = [Protocol::Http, Protocol::Grpc, Protocol::Ws, Protocol::Web, Protocol::Android, Protocol::Desktop, Protocol::Vnc];
+    pub const ALL: [Protocol; 7] = [
+        Protocol::Http,
+        Protocol::Grpc,
+        Protocol::Ws,
+        Protocol::Web,
+        Protocol::Android,
+        Protocol::Desktop,
+        Protocol::Vnc,
+    ];
 }
 
 /// gRPC 调用
@@ -110,7 +118,11 @@ impl GrpcSpec {
 
     pub fn texts(&self) -> Vec<String> {
         let mut t = vec![self.target.clone(), self.method.clone()];
-        t.extend(self.metadata.iter().flat_map(|(k, v)| [k.clone(), v.value().to_string()]));
+        t.extend(
+            self.metadata
+                .iter()
+                .flat_map(|(k, v)| [k.clone(), v.value().to_string()]),
+        );
         t.extend(self.outgoing().iter().map(|m| m.to_string()));
         t
     }
@@ -146,7 +158,11 @@ impl WsSpec {
     pub fn texts(&self) -> Vec<String> {
         let mut t = vec![self.url.clone()];
         t.extend(self.headers.values().map(|v| v.value().to_string()));
-        t.extend(self.query.iter().flat_map(|(k, v)| [k.clone(), v.value().to_string()]));
+        t.extend(
+            self.query
+                .iter()
+                .flat_map(|(k, v)| [k.clone(), v.value().to_string()]),
+        );
         for s in &self.steps {
             if let Some(v) = &s.send {
                 t.push(v.to_string());
@@ -163,7 +179,10 @@ impl WsSpec {
 
     /// 步骤里 capture 的变量名
     pub fn captures(&self) -> Vec<String> {
-        self.steps.iter().flat_map(|s| s.capture.keys().cloned()).collect()
+        self.steps
+            .iter()
+            .flat_map(|s| s.capture.keys().cloned())
+            .collect()
     }
 }
 
@@ -225,7 +244,14 @@ pub enum WsAction {
 }
 
 impl WsAction {
-    pub const ALL: [WsAction; 6] = [WsAction::Send, WsAction::SendBinary, WsAction::Receive, WsAction::WaitFor, WsAction::Wait, WsAction::Close];
+    pub const ALL: [WsAction; 6] = [
+        WsAction::Send,
+        WsAction::SendBinary,
+        WsAction::Receive,
+        WsAction::WaitFor,
+        WsAction::Wait,
+        WsAction::Close,
+    ];
 
     pub fn key(&self) -> &'static str {
         match self {
@@ -305,7 +331,10 @@ pub const GRPC_CODES: [&str; 17] = [
 ];
 
 pub fn grpc_code_name(code: u16) -> String {
-    GRPC_CODES.get(code as usize).map(|s| s.to_string()).unwrap_or_else(|| format!("CODE_{code}"))
+    GRPC_CODES
+        .get(code as usize)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("CODE_{code}"))
 }
 
 /// "NOT_FOUND" / "not_found" / "5" → 5
@@ -314,7 +343,10 @@ pub fn parse_grpc_code(text: &str) -> Option<u16> {
     if let Ok(n) = t.parse::<u16>() {
         return (n < 17).then_some(n);
     }
-    GRPC_CODES.iter().position(|c| c.eq_ignore_ascii_case(t)).map(|i| i as u16)
+    GRPC_CODES
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(t))
+        .map(|i| i as u16)
 }
 
 #[cfg(test)]
@@ -335,7 +367,9 @@ mod tests {
     fn ws_step_has_exactly_one_action() {
         let s: WsStep = serde_json::from_str(r#"{"send":{"type":"join"}}"#).unwrap();
         assert_eq!(s.action(), Some(WsAction::Send));
-        let s: WsStep = serde_json::from_str(r#"{"receive":{"type":"joined"},"capture":{"sid":"sid"}}"#).unwrap();
+        let s: WsStep =
+            serde_json::from_str(r#"{"receive":{"type":"joined"},"capture":{"sid":"sid"}}"#)
+                .unwrap();
         assert_eq!(s.action(), Some(WsAction::Receive));
         let s: WsStep = serde_json::from_str(r#"{"send":"a","wait":10}"#).unwrap();
         assert_eq!(s.action(), None);

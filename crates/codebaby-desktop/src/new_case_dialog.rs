@@ -3,18 +3,20 @@
 //! 与 `codebaby new case <目录> <名称> [--method / --url | --curl | --grpc | --ws | --web | --android | --desktop]` 同一实现（core::scaffold）。
 //! 底部实时预览将要创建的文件；回车即创建。
 use crate::style;
+use codebaby_core::scaffold;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _, WindowExt as _, h_flex,
     button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
     select::{Select, SelectState},
-    v_flex,
+    v_flex, ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+    WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AnyElement, App, AppContext as _, Context, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window,
 };
-use codebaby_core::scaffold;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -71,9 +73,21 @@ pub fn open(
     cx: &mut App,
     on_created: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
 ) {
-    let form = cx.new(|cx| NewCaseForm::new(dir, dir_rel, base_url, mode, Rc::new(on_created), window, cx));
+    let form = cx.new(|cx| {
+        NewCaseForm::new(
+            dir,
+            dir_rel,
+            base_url,
+            mode,
+            Rc::new(on_created),
+            window,
+            cx,
+        )
+    });
     let focus = form.read(cx).initial_focus(cx);
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("新建用例").w(px(600.)).child(form.clone()));
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog.title("新建用例").w(px(600.)).child(form.clone())
+    });
     window.defer(cx, move |window, cx| focus.focus(window, cx));
 }
 
@@ -88,16 +102,37 @@ impl NewCaseForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let clipboard_curl = cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| t.trim_start().starts_with("curl ")).map(|t| t.trim().to_string());
+        let clipboard_curl = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .filter(|t| t.trim_start().starts_with("curl "))
+            .map(|t| t.trim().to_string());
         let name = cx.new(|cx| InputState::new(window, cx));
         let methods: Vec<SharedString> = METHODS.iter().map(|m| SharedString::from(*m)).collect();
         let method = cx.new(|cx| SelectState::new(methods, Some(IndexPath::new(0)), window, cx));
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("{{baseUrl}}/orders").default_value("{{baseUrl}}/"));
-        let grpc_target = cx.new(|cx| InputState::new(window, cx).placeholder("{{grpcTarget}}").default_value("{{grpcTarget}}"));
-        let ws_url = cx.new(|cx| InputState::new(window, cx).placeholder("{{wsBase}}/chat").default_value("{{wsBase}}/"));
-        let web_url = cx.new(|cx| InputState::new(window, cx).placeholder("{{webBase}}/login").default_value("{{webBase}}/"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{{baseUrl}}/orders")
+                .default_value("{{baseUrl}}/")
+        });
+        let grpc_target = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{{grpcTarget}}")
+                .default_value("{{grpcTarget}}")
+        });
+        let ws_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{{wsBase}}/chat")
+                .default_value("{{wsBase}}/")
+        });
+        let web_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{{webBase}}/login")
+                .default_value("{{webBase}}/")
+        });
         let app = cx.new(|cx| InputState::new(window, cx).placeholder("com.example.shop"));
-        let mac_app = cx.new(|cx| InputState::new(window, cx).placeholder("TextEdit 或 com.apple.TextEdit"));
+        let mac_app =
+            cx.new(|cx| InputState::new(window, cx).placeholder("TextEdit 或 com.apple.TextEdit"));
         // 远端：只配了一台时直接填上它的名字
         let vnc_hosts: Vec<String> = codebaby_core::runner::discover::find_project_root(&dir)
             .and_then(|r| codebaby_core::runner::discover::project_file(&r))
@@ -105,8 +140,16 @@ impl NewCaseForm {
             .and_then(|t| serde_json::from_str::<codebaby_core::config::Project>(&t).ok())
             .map(|p| p.vnc.hosts.keys().cloned().collect())
             .unwrap_or_default();
-        let only = if vnc_hosts.len() == 1 { vnc_hosts[0].clone() } else { String::new() };
-        let vnc_host = cx.new(|cx| InputState::new(window, cx).placeholder("mini（codebaby.json vnc.hosts 里的名字）或 主机:端口").default_value(only));
+        let only = if vnc_hosts.len() == 1 {
+            vnc_hosts[0].clone()
+        } else {
+            String::new()
+        };
+        let vnc_host = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("mini（codebaby.json vnc.hosts 里的名字）或 主机:端口")
+                .default_value(only)
+        });
         let curl = cx.new(|cx| {
             EditorState::new(window, cx)
                 .soft_wrap(true)
@@ -119,15 +162,28 @@ impl NewCaseForm {
         }
         // 单行输入回车即创建；名称变化时刷新底部的文件预览
         let mut subs = vec![];
-        for input in [&name, &url, &grpc_target, &ws_url, &web_url, &app, &mac_app, &vnc_host] {
-            subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.submit(window, cx),
-                InputEvent::Change => {
-                    this.error = None;
-                    cx.notify();
-                }
-                _ => {}
-            }));
+        for input in [
+            &name,
+            &url,
+            &grpc_target,
+            &ws_url,
+            &web_url,
+            &app,
+            &mac_app,
+            &vnc_host,
+        ] {
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    InputEvent::Change => {
+                        this.error = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
         }
         let mut this = Self {
             dir,
@@ -156,7 +212,9 @@ impl NewCaseForm {
 
     fn initial_focus(&self, cx: &App) -> FocusHandle {
         match self.mode {
-            NewCaseMode::Curl if self.curl.read(cx).value().trim().is_empty() => self.curl.read(cx).focus_handle(cx),
+            NewCaseMode::Curl if self.curl.read(cx).value().trim().is_empty() => {
+                self.curl.read(cx).focus_handle(cx)
+            }
             _ => self.name.read(cx).focus_handle(cx),
         }
     }
@@ -177,8 +235,13 @@ impl NewCaseForm {
     }
 
     fn sync_name_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = if self.mode == NewCaseMode::Curl { "可选：不填则按「方法 + 路径末段」命名" } else { "例如：创建订单" };
-        self.name.update(cx, |s, cx| s.set_placeholder(p, window, cx));
+        let p = if self.mode == NewCaseMode::Curl {
+            "可选：不填则按「方法 + 路径末段」命名"
+        } else {
+            "例如：创建订单"
+        };
+        self.name
+            .update(cx, |s, cx| s.set_placeholder(p, window, cx));
     }
 
     fn value(input: &Entity<InputState>, cx: &App) -> String {
@@ -195,24 +258,44 @@ impl NewCaseForm {
         let dir = &self.dir;
         let created = match self.mode {
             NewCaseMode::Http => {
-                let method = self.method.read(cx).selected_value().map(|m| m.to_string()).unwrap_or_else(|| "GET".into());
+                let method = self
+                    .method
+                    .read(cx)
+                    .selected_value()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "GET".into());
                 scaffold::new_case(dir, &name, &method, &Self::value(&self.url, cx))
             }
             NewCaseMode::Curl => {
                 let cmd = self.curl.read(cx).value().trim().to_string();
                 if cmd.is_empty() {
-                    self.error = Some("请粘贴 cURL 命令（浏览器 DevTools 里「Copy as cURL」）".into());
+                    self.error =
+                        Some("请粘贴 cURL 命令（浏览器 DevTools 里「Copy as cURL」）".into());
                     cx.notify();
                     return;
                 }
-                scaffold::new_case_from_curl(dir, Some(name.as_str()).filter(|n| !n.is_empty()), &cmd, self.base_url.as_deref(), None)
+                scaffold::new_case_from_curl(
+                    dir,
+                    Some(name.as_str()).filter(|n| !n.is_empty()),
+                    &cmd,
+                    self.base_url.as_deref(),
+                    None,
+                )
             }
-            NewCaseMode::Grpc => scaffold::new_grpc_case(dir, &name, &Self::value(&self.grpc_target, cx), "", None),
+            NewCaseMode::Grpc => {
+                scaffold::new_grpc_case(dir, &name, &Self::value(&self.grpc_target, cx), "", None)
+            }
             NewCaseMode::Ws => scaffold::new_ws_case(dir, &name, &Self::value(&self.ws_url, cx)),
             NewCaseMode::Web => scaffold::new_web_case(dir, &name, &Self::value(&self.web_url, cx)),
-            NewCaseMode::Android => scaffold::new_android_case(dir, &name, &Self::value(&self.app, cx)),
-            NewCaseMode::Desktop => scaffold::new_desktop_case(dir, &name, &Self::value(&self.mac_app, cx)),
-            NewCaseMode::Vnc => scaffold::new_vnc_case(dir, &name, &Self::value(&self.vnc_host, cx)),
+            NewCaseMode::Android => {
+                scaffold::new_android_case(dir, &name, &Self::value(&self.app, cx))
+            }
+            NewCaseMode::Desktop => {
+                scaffold::new_desktop_case(dir, &name, &Self::value(&self.mac_app, cx))
+            }
+            NewCaseMode::Vnc => {
+                scaffold::new_vnc_case(dir, &name, &Self::value(&self.vnc_host, cx))
+            }
         };
         match created {
             Ok(path) => {
@@ -234,7 +317,9 @@ impl NewCaseForm {
             return format!("{dir}/{}", scaffold::case_file_name(&self.dir, &name));
         }
         // 还没填名称：显示编号与命名规则
-        let prefix = scaffold::case_file_name(&self.dir, "x").trim_end_matches("x.json").to_string();
+        let prefix = scaffold::case_file_name(&self.dir, "x")
+            .trim_end_matches("x.json")
+            .to_string();
         match self.mode {
             NewCaseMode::Curl => format!("{dir}/{prefix}<方法-路径末段>.json"),
             _ => format!("{dir}/{prefix}<名称>.json"),
@@ -253,13 +338,33 @@ impl NewCaseForm {
         };
         ButtonGroup::new("new-case-protocol")
             .outline()
-            .child(Button::new("nc-http").label("HTTP / HTTPS").selected(current == 0))
+            .child(
+                Button::new("nc-http")
+                    .label("HTTP / HTTPS")
+                    .selected(current == 0),
+            )
             .child(Button::new("nc-grpc").label("gRPC").selected(current == 1))
-            .child(Button::new("nc-ws").label("WebSocket").selected(current == 2))
+            .child(
+                Button::new("nc-ws")
+                    .label("WebSocket")
+                    .selected(current == 2),
+            )
             .child(Button::new("nc-web").label("Web").selected(current == 3))
-            .child(Button::new("nc-android").label("Android").selected(current == 4))
-            .child(Button::new("nc-desktop").label("Mac 桌面").selected(current == 5))
-            .child(Button::new("nc-vnc").label("远程桌面").selected(current == 6))
+            .child(
+                Button::new("nc-android")
+                    .label("Android")
+                    .selected(current == 4),
+            )
+            .child(
+                Button::new("nc-desktop")
+                    .label("Mac 桌面")
+                    .selected(current == 5),
+            )
+            .child(
+                Button::new("nc-vnc")
+                    .label("远程桌面")
+                    .selected(current == 6),
+            )
             .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
                 let mode = match clicks.first() {
                     Some(1) => NewCaseMode::Grpc,
@@ -359,12 +464,30 @@ impl NewCaseForm {
 }
 
 /// 一个表单字段：标题（右侧可放一个操作）+ 控件 + 可选说明
-fn field_with_action(label: &'static str, action: AnyElement, control: impl IntoElement, hint: Option<String>, cx: &App) -> gpui_kit::Div {
+fn field_with_action(
+    label: &'static str,
+    action: AnyElement,
+    control: impl IntoElement,
+    hint: Option<String>,
+    cx: &App,
+) -> gpui_kit::Div {
     v_flex()
         .gap_1p5()
-        .child(h_flex().justify_between().child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label)).child(action))
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                .child(action),
+        )
         .child(control)
-        .when_some(hint, |this, h| this.child(div().text_xs().text_color(cx.theme().muted_foreground).child(h)))
+        .when_some(hint, |this, h| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(h),
+            )
+        })
 }
 
 impl Focusable for NewCaseForm {
@@ -387,12 +510,25 @@ impl Render for NewCaseForm {
                     .text_xs()
                     .text_color(muted)
                     .child(Icon::new(IconName::Folder).xsmall())
-                    .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("保存到 {}/", self.dir_rel.trim_end_matches('/')))),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(format!("保存到 {}/", self.dir_rel.trim_end_matches('/'))),
+                    ),
             )
             .child(self.render_protocols(cx))
             // cURL 模式命令是主角、名称可选：命令放前面
             .map(|this| {
-                let name = field_with_action("名称", div().into_any_element(), Input::new(&self.name), None, cx);
+                let name = field_with_action(
+                    "名称",
+                    div().into_any_element(),
+                    Input::new(&self.name),
+                    None,
+                    cx,
+                );
                 if self.mode == NewCaseMode::Curl {
                     this.child(self.render_address(cx)).child(name)
                 } else {
@@ -417,8 +553,24 @@ impl Render for NewCaseForm {
                     .border_t_1()
                     .border_color(border)
                     .child(Icon::new(IconName::FileText).xsmall().text_color(muted))
-                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().font_family(mono).text_color(muted).child(preview))
-                    .child(Button::new("nc-cancel").outline().label("取消").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(muted)
+                            .child(preview),
+                    )
+                    .child(
+                        Button::new("nc-cancel")
+                            .outline()
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
                     .child(
                         Button::new("nc-create")
                             .primary()

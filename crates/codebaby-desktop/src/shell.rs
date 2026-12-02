@@ -1,21 +1,24 @@
 //! 窗口外壳：持有当前项目的工作区；打开 / 新建 / 导入 / 关闭项目（core::scaffold / core::importer）。
 use crate::dialogs::confirm_discard;
+use crate::recent;
 use crate::updater::Updater;
 use crate::workspace::Workspace;
-use crate::recent;
-use crate::{About, CheckUpdate, CloseProject, ImportSpec, InstallCli, NewProject, OpenProject, ToggleTheme};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
-    button::{Button, ButtonVariants as _},
-    notification::Notification,
-    v_flex,
-};
-use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, prelude::FluentBuilder as _, px,
+use crate::{
+    About, CheckUpdate, CloseProject, ImportSpec, InstallCli, NewProject, OpenProject, ToggleTheme,
 };
 use codebaby_core::{importer, scaffold, session};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::Notification,
+    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar,
+    WindowExt as _,
+};
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+};
 use std::path::PathBuf;
 
 /// 工作区请求外壳处理的操作（会替换当前工作区）
@@ -47,14 +50,22 @@ impl Shell {
     pub fn new(root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let updater = cx.new(|_| Updater::default());
         let _updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
-        let mut this = Self { workspace: None, updater, focus_handle: cx.focus_handle(), _subscription: None, _updater_sub };
+        let mut this = Self {
+            workspace: None,
+            updater,
+            focus_handle: cx.focus_handle(),
+            _subscription: None,
+            _updater_sub,
+        };
         match root {
             Some(root) => this.open_project(root, window, cx),
             None => window.set_window_title("codebaby"),
         }
         // 更新检查会弹通知，需要窗口的根容器；这里还在建窗口的闭包里，根容器要等它返回后才有，所以推迟到窗口建好之后
         let updater = this.updater.clone();
-        window.defer(cx, move |window, cx| updater.update(cx, |u, cx| u.auto_check(window, cx)));
+        window.defer(cx, move |window, cx| {
+            updater.update(cx, |u, cx| u.auto_check(window, cx))
+        });
         this
     }
 
@@ -64,12 +75,16 @@ impl Shell {
         self.updater.update(cx, |u, _| u.root = Some(root.clone()));
         let updater = self.updater.clone();
         let ws = cx.new(|cx| Workspace::new(root, updater, window, cx));
-        self._subscription = Some(cx.subscribe_in(&ws, window, |this, _, req: &ShellRequest, window, cx| match req {
-            ShellRequest::OpenProject => this.request(Self::prompt_open, window, cx),
-            ShellRequest::NewProject => this.request(Self::prompt_new, window, cx),
-            ShellRequest::ImportSpec => this.request(Self::prompt_import, window, cx),
-            ShellRequest::CloseProject => this.request(Self::close_project, window, cx),
-        }));
+        self._subscription = Some(cx.subscribe_in(
+            &ws,
+            window,
+            |this, _, req: &ShellRequest, window, cx| match req {
+                ShellRequest::OpenProject => this.request(Self::prompt_open, window, cx),
+                ShellRequest::NewProject => this.request(Self::prompt_new, window, cx),
+                ShellRequest::ImportSpec => this.request(Self::prompt_import, window, cx),
+                ShellRequest::CloseProject => this.request(Self::close_project, window, cx),
+            },
+        ));
         let focus = ws.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
         self.workspace = Some(ws);
@@ -77,8 +92,17 @@ impl Shell {
     }
 
     /// 切换项目前确认未保存的修改
-    fn request(&mut self, f: fn(&mut Self, &mut Window, &mut Context<Self>), window: &mut Window, cx: &mut Context<Self>) {
-        let lost = self.workspace.as_ref().map(|w| w.read(cx).dirty_documents(cx)).unwrap_or_default();
+    fn request(
+        &mut self,
+        f: fn(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lost = self
+            .workspace
+            .as_ref()
+            .map(|w| w.read(cx).dirty_documents(cx))
+            .unwrap_or_default();
         if lost.is_empty() {
             f(self, window, cx);
             return;
@@ -115,7 +139,10 @@ impl Shell {
                         window.push_notification(Notification::warning(w).autohide(false), cx);
                     }
                 }
-                Err(e) => window.push_notification(Notification::error(format!("安装命令行工具失败：{e:#}")), cx),
+                Err(e) => window.push_notification(
+                    Notification::error(format!("安装命令行工具失败：{e:#}")),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -129,12 +156,19 @@ impl Shell {
             prompt: Some("打开项目".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(dir) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
             let _ = this.update_in(cx, |s, window, cx| match session::project_root(&dir) {
                 Some(root) => s.open_project(root, window, cx),
                 None => window.push_notification(
-                    Notification::warning(format!("{} 不是 codebaby 项目（未找到 codebaby.json）：可用「新建项目」初始化", dir.display())),
+                    Notification::warning(format!(
+                        "{} 不是 codebaby 项目（未找到 codebaby.json）：可用「新建项目」初始化",
+                        dir.display()
+                    )),
                     cx,
                 ),
             });
@@ -150,13 +184,20 @@ impl Shell {
             prompt: Some("在此初始化".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(dir) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
             let _ = this.update_in(cx, |s, window, cx| match scaffold::init_project(&dir) {
                 Ok(entries) => {
                     let created = entries.iter().filter(|e| e.created).count();
                     window.push_notification(
-                        Notification::success(format!("已初始化 {}：新建 {created} 个文件", dir.display())),
+                        Notification::success(format!(
+                            "已初始化 {}：新建 {created} 个文件",
+                            dir.display()
+                        )),
                         cx,
                     );
                     s.open_project(dir, window, cx);
@@ -176,22 +217,37 @@ impl Shell {
             prompt: Some("导入".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(spec) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(spec) = paths.into_iter().next() else {
+                return;
+            };
             let parent = spec.parent().map(PathBuf::from).unwrap_or_default();
-            let stem = spec.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imported".into());
-            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&parent, Some(&stem))) else { return };
+            let stem = spec
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "imported".into());
+            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&parent, Some(&stem))) else {
+                return;
+            };
             let Ok(Ok(Some(out))) = rx.await else { return };
-            let _ = this.update_in(cx, |s, window, cx| match importer::import(&spec, &out, "dev") {
-                Ok(sum) => {
-                    let mut text = format!("导入完成：{} 个用例 / {} 个集合（baseUrl {}）", sum.cases, sum.collections, sum.base_url);
-                    if !sum.warnings.is_empty() {
-                        text.push_str(&format!("，{} 条提示", sum.warnings.len()));
+            let _ = this.update_in(cx, |s, window, cx| {
+                match importer::import(&spec, &out, "dev") {
+                    Ok(sum) => {
+                        let mut text = format!(
+                            "导入完成：{} 个用例 / {} 个集合（baseUrl {}）",
+                            sum.cases, sum.collections, sum.base_url
+                        );
+                        if !sum.warnings.is_empty() {
+                            text.push_str(&format!("，{} 条提示", sum.warnings.len()));
+                        }
+                        window.push_notification(Notification::success(text), cx);
+                        s.open_project(out, window, cx);
                     }
-                    window.push_notification(Notification::success(text), cx);
-                    s.open_project(out, window, cx);
+                    Err(e) => window
+                        .push_notification(Notification::error(format!("导入失败：{e:#}")), cx),
                 }
-                Err(e) => window.push_notification(Notification::error(format!("导入失败：{e:#}")), cx),
             });
         })
         .detach();
@@ -199,19 +255,31 @@ impl Shell {
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let action = |id: &'static str, icon: IconName, label: &'static str, hint: &'static str, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            v_flex()
-                .w(px(220.))
-                .p_4()
-                .gap_2()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(Icon::new(icon).text_color(cx.theme().primary))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
-                .child(div().flex_1().text_xs().text_color(muted).child(hint))
-                .child(Button::new(id).small().outline().label(label).on_click(cx.listener(move |this, _, window, cx| this.request(f, window, cx))))
-        };
+        let action =
+            |id: &'static str,
+             icon: IconName,
+             label: &'static str,
+             hint: &'static str,
+             f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                v_flex()
+                    .w(px(220.))
+                    .p_4()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(icon).text_color(cx.theme().primary))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(div().flex_1().text_xs().text_color(muted).child(hint))
+                    .child(Button::new(id).small().outline().label(label).on_click(
+                        cx.listener(move |this, _, window, cx| this.request(f, window, cx)),
+                    ))
+            };
         v_flex()
             .size_full()
             .child(TitleBar::new().child(
@@ -276,7 +344,13 @@ impl Shell {
                         .items_center()
                         .justify_between()
                         .px_2()
-                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted).child("最近打开"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted)
+                                .child("最近打开"),
+                        )
                         .child(
                             Button::new("recent-clear")
                                 .ghost()
@@ -291,7 +365,10 @@ impl Shell {
                 )
             })
             .children(recent.into_iter().enumerate().map(|(ix, root)| {
-                let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let path = root.display().to_string();
                 let open_root = root.clone();
                 let remove_root = root;
@@ -312,10 +389,27 @@ impl Shell {
                             .gap_3()
                             .items_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_project(open_root.clone(), window, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_project(open_root.clone(), window, cx)
+                            }))
                             .child(Icon::new(IconName::Folder).small().text_color(muted))
-                            .child(div().w(px(160.)).text_sm().font_weight(FontWeight::MEDIUM).child(name))
-                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_xs().text_color(muted).child(path)),
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(path),
+                            ),
                     )
                     .child(
                         div()
@@ -347,15 +441,31 @@ impl Render for Shell {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &OpenProject, window, cx| this.request(Self::prompt_open, window, cx)))
-            .on_action(cx.listener(|this, _: &NewProject, window, cx| this.request(Self::prompt_new, window, cx)))
-            .on_action(cx.listener(|this, _: &ImportSpec, window, cx| this.request(Self::prompt_import, window, cx)))
-            .on_action(cx.listener(|this, _: &CloseProject, window, cx| this.request(Self::close_project, window, cx)))
-            .on_action(cx.listener(|_, _: &About, window, cx| crate::dialogs::show_about(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                this.request(Self::prompt_open, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| {
+                this.request(Self::prompt_new, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ImportSpec, window, cx| {
+                this.request(Self::prompt_import, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
+                this.request(Self::close_project, window, cx)
+            }))
+            .on_action(
+                cx.listener(|_, _: &About, window, cx| crate::dialogs::show_about(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &InstallCli, window, cx| this.install_cli(window, cx)))
-            .on_action(cx.listener(|this, _: &CheckUpdate, window, cx| this.updater.update(cx, |u, cx| u.check(true, window, cx))))
+            .on_action(cx.listener(|this, _: &CheckUpdate, window, cx| {
+                this.updater.update(cx, |u, cx| u.check(true, window, cx))
+            }))
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
-                let mode = if cx.theme().mode.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
+                let mode = if cx.theme().mode.is_dark() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
                 Theme::change(mode, Some(window), cx);
             }));
         match &self.workspace {

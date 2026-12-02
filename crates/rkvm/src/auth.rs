@@ -58,13 +58,26 @@ pub struct Credentials {
 
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials").field("username", &self.username).field("password", &self.password.as_ref().map(|_| "***")).finish()
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
     }
 }
 
 /// 从服务端提供的类型里挑一个：指定了就只用它；没指定时有账号用 ARD，有密码用 VNC 密码，否则 None
-pub fn choose(offered: &[SecurityType], prefer: Option<SecurityType>, cred: &Credentials) -> Result<SecurityType> {
-    let names = || offered.iter().map(|t| t.label()).collect::<Vec<_>>().join("、");
+pub fn choose(
+    offered: &[SecurityType],
+    prefer: Option<SecurityType>,
+    cred: &Credentials,
+) -> Result<SecurityType> {
+    let names = || {
+        offered
+            .iter()
+            .map(|t| t.label())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
     if let Some(p) = prefer {
         if offered.contains(&p) {
             return Ok(p);
@@ -88,7 +101,10 @@ pub fn choose(offered: &[SecurityType], prefer: Option<SecurityType>, cred: &Cre
     if offered.contains(&SecurityType::Vnc) {
         bail!("服务端要求 VNC 密码：需要填写 password");
     }
-    bail!("服务端提供的认证方式都不支持：{}（支持 None / VNC 密码 / ARD）", names())
+    bail!(
+        "服务端提供的认证方式都不支持：{}（支持 None / VNC 密码 / ARD）",
+        names()
+    )
 }
 
 /// VNC 密码认证：密码取前 8 个字节（不足补 0），每个字节按位反转作为 DES 密钥，加密 16 字节挑战
@@ -101,7 +117,9 @@ pub fn vnc_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
     let cipher = des::Des::new_from_slice(&key).expect("DES 密钥 8 字节");
     let mut out = *challenge;
     for chunk in out.chunks_mut(8) {
-        cipher.encrypt_block(des::cipher::generic_array::GenericArray::from_mut_slice(chunk));
+        cipher.encrypt_block(des::cipher::generic_array::GenericArray::from_mut_slice(
+            chunk,
+        ));
     }
     out
 }
@@ -126,7 +144,13 @@ fn to_fixed(n: &BigUint, len: usize) -> Vec<u8> {
 
 /// ARD 应答：`AES-128-ECB(MD5(共享密钥), 用户名[64] ‖ 密码[64])` ‖ 客户端公钥。
 /// `private` 是客户端 DH 私钥（随机，key_len 字节）；`filler` 是 128 字节随机填充（账号密码 \0 之后的部分）
-pub fn ard_response(p: &ArdParams, username: &str, password: &str, private: &[u8], filler: &[u8; 128]) -> Result<Vec<u8>> {
+pub fn ard_response(
+    p: &ArdParams,
+    username: &str,
+    password: &str,
+    private: &[u8],
+    filler: &[u8; 128],
+) -> Result<Vec<u8>> {
     use aes::cipher::{BlockEncrypt, KeyInit};
     use md5::{Digest, Md5};
     if username.len() > 63 || password.len() > 63 {
@@ -148,7 +172,9 @@ pub fn ard_response(p: &ArdParams, username: &str, password: &str, private: &[u8
 
     let aes = aes::Aes128::new_from_slice(&key).expect("MD5 摘要 16 字节");
     for chunk in cred.chunks_mut(16) {
-        aes.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(chunk));
+        aes.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+            chunk,
+        ));
     }
     let mut out = cred.to_vec();
     out.extend(to_fixed(&client_public, p.key_len));
@@ -171,10 +197,22 @@ mod tests {
         // 参考值：openssl enc -des-ecb -K 0e86ceceeef64e26（"password" 逐字节位反转）-nopad，挑战 00..0f
         let challenge: [u8; 16] = std::array::from_fn(|i| i as u8);
         let r = vnc_response("password", &challenge);
-        assert_eq!(r, [0xb8, 0x66, 0x92, 0x41, 0x25, 0xc8, 0xee, 0xbb, 0x9d, 0xeb, 0xc1, 0xdb, 0x61, 0xc5, 0x38, 0xe2]);
+        assert_eq!(
+            r,
+            [
+                0xb8, 0x66, 0x92, 0x41, 0x25, 0xc8, 0xee, 0xbb, 0x9d, 0xeb, 0xc1, 0xdb, 0x61, 0xc5,
+                0x38, 0xe2
+            ]
+        );
         // 超过 8 个字符的部分被忽略
-        assert_eq!(vnc_response("password-long", &[7u8; 16]), vnc_response("password", &[7u8; 16]));
-        assert_ne!(vnc_response("passwore", &[7u8; 16]), vnc_response("password", &[7u8; 16]));
+        assert_eq!(
+            vnc_response("password-long", &[7u8; 16]),
+            vnc_response("password", &[7u8; 16])
+        );
+        assert_ne!(
+            vnc_response("passwore", &[7u8; 16]),
+            vnc_response("password", &[7u8; 16])
+        );
     }
 
     #[test]
@@ -186,7 +224,12 @@ mod tests {
         let g = BigUint::from(2u8);
         let server_private = BigUint::from(0x1234_5678_9abc_def0u64);
         let server_public = g.modpow(&server_private, &prime);
-        let p = ArdParams { generator: g, key_len: 16, prime: prime.clone(), server_public };
+        let p = ArdParams {
+            generator: g,
+            key_len: 16,
+            prime: prime.clone(),
+            server_public,
+        };
         let client_private = [0x42u8; 16];
         let filler = [0xAAu8; 128];
         let resp = ard_response(&p, "tester", "s3cret", &client_private, &filler).unwrap();
@@ -199,9 +242,13 @@ mod tests {
         let aes = aes::Aes128::new_from_slice(&key).unwrap();
         let mut cred = resp[..128].to_vec();
         for chunk in cred.chunks_mut(16) {
-            aes.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(chunk));
+            aes.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                chunk,
+            ));
         }
-        let cstr = |b: &[u8]| String::from_utf8(b[..b.iter().position(|c| *c == 0).unwrap()].to_vec()).unwrap();
+        let cstr = |b: &[u8]| {
+            String::from_utf8(b[..b.iter().position(|c| *c == 0).unwrap()].to_vec()).unwrap()
+        };
         assert_eq!(cstr(&cred[..64]), "tester");
         assert_eq!(cstr(&cred[64..]), "s3cret");
         // \0 之后保留随机填充
@@ -211,14 +258,29 @@ mod tests {
     #[test]
     fn chooses_auth_by_credentials() {
         use SecurityType as T;
-        let both = Credentials { username: Some("tester".into()), password: Some("x".into()) };
-        let pass = Credentials { username: None, password: Some("x".into()) };
+        let both = Credentials {
+            username: Some("tester".into()),
+            password: Some("x".into()),
+        };
+        let pass = Credentials {
+            username: None,
+            password: Some("x".into()),
+        };
         let none = Credentials::default();
-        assert_eq!(choose(&[T::Ard, T::Other(33)], None, &both).unwrap(), T::Ard);
+        assert_eq!(
+            choose(&[T::Ard, T::Other(33)], None, &both).unwrap(),
+            T::Ard
+        );
         assert_eq!(choose(&[T::Vnc, T::Ard], None, &pass).unwrap(), T::Vnc);
         assert_eq!(choose(&[T::None, T::Vnc], None, &none).unwrap(), T::None);
-        assert!(choose(&[T::Ard, T::Other(33)], None, &none).unwrap_err().to_string().contains("ARD"));
-        assert!(choose(&[T::Other(33)], Some(T::Ard), &both).unwrap_err().to_string().contains("Apple 私有类型 33"));
+        assert!(choose(&[T::Ard, T::Other(33)], None, &none)
+            .unwrap_err()
+            .to_string()
+            .contains("ARD"));
+        assert!(choose(&[T::Other(33)], Some(T::Ard), &both)
+            .unwrap_err()
+            .to_string()
+            .contains("Apple 私有类型 33"));
     }
 
     #[test]

@@ -6,21 +6,21 @@
 use super::{CaseEditor, EditorTab};
 use crate::case_form::StepForm;
 use crate::kv_table::ReadonlyRow;
+use codebaby_core::config::{Protocol, WsAction};
+use codebaby_core::engine::grpc::MethodInfo;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Editor, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
 };
-use codebaby_core::config::{Protocol, WsAction};
-use codebaby_core::engine::grpc::MethodInfo;
 use serde_json::Value;
 
 /// 对话里的一行
@@ -45,22 +45,41 @@ fn content_placeholder(a: WsAction) -> &'static str {
 }
 
 /// gRPC 元数据里不会发送的 HTTP 专用头（与 runner 一致）
-const GRPC_RESERVED: [&str; 8] = ["content-type", "content-length", "user-agent", "host", "connection", "te", "accept", "accept-encoding"];
+const GRPC_RESERVED: [&str; 8] = [
+    "content-type",
+    "content-length",
+    "user-agent",
+    "host",
+    "connection",
+    "te",
+    "accept",
+    "accept-encoding",
+];
 
 impl CaseEditor {
     /// 界面用例地址栏的提示：Web 写页面地址，Android 写包名，Mac 桌面写应用名称
-    pub(super) fn sync_ui_target_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_ui_target_placeholder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let hint = match self.protocol {
             Protocol::Android => "com.example.shop（应用包名）",
             Protocol::Desktop => "TextEdit 或 com.apple.TextEdit（应用名称 / bundle ID）",
             Protocol::Vnc => "mini（codebaby.json vnc.hosts 里的名字）或 主机[:端口]",
             _ => "{{webBase}}/login（要打开的页面）",
         };
-        self.ui_target.update(cx, |st, cx| st.set_placeholder(hint, window, cx));
+        self.ui_target
+            .update(cx, |st, cx| st.set_placeholder(hint, window, cx));
     }
 
     /// 切换协议：请求部分换成新协议的界面；状态码是旧协议的缺省值时一并换成新协议的缺省值
-    pub(super) fn set_protocol(&mut self, p: Protocol, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_protocol(
+        &mut self,
+        p: Protocol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if p == self.protocol {
             return;
         }
@@ -69,9 +88,13 @@ impl CaseEditor {
         let status = self.expect_status.read(cx).value().to_string();
         if status.trim() == old_default {
             let new = default_status(p).to_string();
-            self.expect_status.update(cx, |st, cx| st.set_value(new, window, cx));
+            self.expect_status
+                .update(cx, |st, cx| st.set_value(new, window, cx));
         }
-        let fill = |input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut Context<Self>| {
+        let fill = |input: &Entity<InputState>,
+                    value: &str,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
             if input.read(cx).value().trim().is_empty() {
                 let v = value.to_string();
                 input.update(cx, |st, cx| st.set_value(v, window, cx));
@@ -89,8 +112,11 @@ impl CaseEditor {
             Protocol::Web => fill(&self.ui_target, "{{webBase}}/", window, cx),
             Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                 // 地址 ↔ 包名 / 应用名不通用：从 Web 切过来时清空
-                if self.ui_target.read(cx).value().contains("://") || self.ui_target.read(cx).value().contains("{{") {
-                    self.ui_target.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                if self.ui_target.read(cx).value().contains("://")
+                    || self.ui_target.read(cx).value().contains("{{")
+                {
+                    self.ui_target
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
             }
         }
@@ -107,20 +133,47 @@ impl CaseEditor {
     // ---------------------------------------------------------------- WebSocket 步骤
 
     fn step_row(&mut self, f: &StepForm, window: &mut Window, cx: &mut Context<Self>) -> StepRow {
-        let content = cx.new(|cx| InputState::new(window, cx).placeholder(content_placeholder(f.action)).default_value(f.content.clone()));
-        let capture = cx.new(|cx| InputState::new(window, cx).placeholder("捕获：sid=data.sid").default_value(f.capture.clone()));
-        let timeout = cx.new(|cx| InputState::new(window, cx).placeholder("超时 ms").default_value(f.timeout.clone()));
+        let content = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(content_placeholder(f.action))
+                .default_value(f.content.clone())
+        });
+        let capture = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("捕获：sid=data.sid")
+                .default_value(f.capture.clone())
+        });
+        let timeout = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("超时 ms")
+                .default_value(f.timeout.clone())
+        });
         for input in [&content, &capture, &timeout] {
-            self._step_subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.refresh_dirty(cx);
-                }
-            }));
+            self._step_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.refresh_dirty(cx);
+                    }
+                },
+            ));
         }
-        StepRow { action: f.action, content, capture, timeout, raw: f.raw.clone() }
+        StepRow {
+            action: f.action,
+            content,
+            capture,
+            timeout,
+            raw: f.raw.clone(),
+        }
     }
 
-    pub(super) fn set_steps(&mut self, steps: &[StepForm], window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_steps(
+        &mut self,
+        steps: &[StepForm],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._step_subs.clear();
         self.ws_steps = steps.iter().map(|f| self.step_row(f, window, cx)).collect();
     }
@@ -129,11 +182,22 @@ impl CaseEditor {
         let input = |e: &Entity<InputState>| e.read(cx).value().to_string();
         self.ws_steps
             .iter()
-            .map(|r| StepForm { action: r.action, content: input(&r.content), capture: input(&r.capture), timeout: input(&r.timeout), raw: r.raw.clone() })
+            .map(|r| StepForm {
+                action: r.action,
+                content: input(&r.content),
+                capture: input(&r.capture),
+                timeout: input(&r.timeout),
+                raw: r.raw.clone(),
+            })
             .collect()
     }
 
-    fn edit_steps(&mut self, f: impl FnOnce(&mut Vec<StepForm>), window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_steps(
+        &mut self,
+        f: impl FnOnce(&mut Vec<StepForm>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut steps = self.current_steps(cx);
         f(&mut steps);
         self.set_steps(&steps, window, cx);
@@ -145,13 +209,23 @@ impl CaseEditor {
         self.edit_steps(|s| s.push(StepForm::new(a)), window, cx);
     }
 
-    fn set_step_action(&mut self, ix: usize, a: WsAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_step_action(
+        &mut self,
+        ix: usize,
+        a: WsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_steps(
             |s| {
                 if let Some(st) = s.get_mut(ix) {
                     if st.action != a {
                         // 内容在两种动作间通用（发送 ↔ 发送、接收 ↔ 等到）时保留，否则换成新动作的缺省内容
-                        let keep = matches!((st.action, a), (WsAction::Receive, WsAction::WaitFor) | (WsAction::WaitFor, WsAction::Receive));
+                        let keep = matches!(
+                            (st.action, a),
+                            (WsAction::Receive, WsAction::WaitFor)
+                                | (WsAction::WaitFor, WsAction::Receive)
+                        );
                         let mut n = StepForm::new(a);
                         if keep {
                             n.content = st.content.clone();
@@ -170,7 +244,11 @@ impl CaseEditor {
     fn move_step(&mut self, ix: usize, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_steps(
             |s| {
-                let to = if up { ix.checked_sub(1) } else { Some(ix + 1).filter(|t| *t < s.len()) };
+                let to = if up {
+                    ix.checked_sub(1)
+                } else {
+                    Some(ix + 1).filter(|t| *t < s.len())
+                };
                 if let Some(to) = to {
                     s.swap(ix, to);
                 }
@@ -196,12 +274,25 @@ impl CaseEditor {
 
     /// 后台加载方法列表（项目配置了 .proto 就读文件，否则向服务端反射）；与 `codebaby grpc list` 同一实现
     pub(super) fn load_grpc_methods(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.path.as_deref().and_then(codebaby_core::runner::discover::find_project_root) else { return };
-        let env = if self.env.is_empty() { "dev".to_string() } else { self.env.clone() };
+        let Some(root) = self
+            .path
+            .as_deref()
+            .and_then(codebaby_core::runner::discover::find_project_root)
+        else {
+            return;
+        };
+        let env = if self.env.is_empty() {
+            "dev".to_string()
+        } else {
+            self.env.clone()
+        };
         let target = self.grpc_target.read(cx).value().to_string();
         let insecure = self.insecure;
         self.grpc_loading = true;
-        let task = cx.background_spawn(async move { codebaby_core::protocols::grpc_methods(&root, &env, &target, insecure).map_err(|e| format!("{e:#}")) });
+        let task = cx.background_spawn(async move {
+            codebaby_core::protocols::grpc_methods(&root, &env, &target, insecure)
+                .map_err(|e| format!("{e:#}"))
+        });
         self._grpc_task = Some(cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |e, cx| {
@@ -216,13 +307,16 @@ impl CaseEditor {
     fn method_info(&self, cx: &gpui_kit::App) -> Option<MethodInfo> {
         let m = self.grpc_method.read(cx).value().trim().to_string();
         let list = self.grpc_methods.as_ref()?.as_ref().ok()?;
-        list.iter().find(|i| i.method == m || i.method.replace('/', ".") == m).cloned()
+        list.iter()
+            .find(|i| i.method == m || i.method.replace('/', ".") == m)
+            .cloned()
     }
 
     /// 选中方法：写入方法名，按方法类型设置单条 / 多条消息；消息还是空的就填骨架
     fn pick_method(&mut self, info: MethodInfo, window: &mut Window, cx: &mut Context<Self>) {
         let m = info.method.clone();
-        self.grpc_method.update(cx, |st, cx| st.set_value(m, window, cx));
+        self.grpc_method
+            .update(cx, |st, cx| st.set_value(m, window, cx));
         self.grpc_streaming = info.client_streaming;
         let current = self.grpc_message.read(cx).value().trim().to_string();
         if current.is_empty() || current == "{}" || current == "[]" || current == "[{}]" {
@@ -233,9 +327,14 @@ impl CaseEditor {
     }
 
     fn fill_template(&mut self, info: &MethodInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let v = if self.grpc_streaming { Value::Array(vec![info.template.clone()]) } else { info.template.clone() };
+        let v = if self.grpc_streaming {
+            Value::Array(vec![info.template.clone()])
+        } else {
+            info.template.clone()
+        };
         let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-        self.grpc_message.update(cx, |st, cx| st.set_value(text, window, cx));
+        self.grpc_message
+            .update(cx, |st, cx| st.set_value(text, window, cx));
         self.refresh_dirty(cx);
     }
 
@@ -244,7 +343,8 @@ impl CaseEditor {
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
                 let pretty = serde_json::to_string_pretty(&v).unwrap_or(text);
-                self.grpc_message.update(cx, |s, cx| s.set_value(pretty, window, cx));
+                self.grpc_message
+                    .update(cx, |s, cx| s.set_value(pretty, window, cx));
             }
             Err(e) => {
                 self.error = Some(format!("不是合法 JSON，无法格式化：{e}"));
@@ -265,7 +365,8 @@ impl CaseEditor {
                 (false, other) => other,
             };
             let pretty = serde_json::to_string_pretty(&next).unwrap_or(text);
-            self.grpc_message.update(cx, |s, cx| s.set_value(pretty, window, cx));
+            self.grpc_message
+                .update(cx, |s, cx| s.set_value(pretty, window, cx));
         }
         self.refresh_dirty(cx);
         cx.notify();
@@ -277,11 +378,22 @@ impl CaseEditor {
             .inherited_headers
             .iter()
             .filter(|r| !GRPC_RESERVED.contains(&r.key.to_lowercase().as_str()))
-            .map(|r| ReadonlyRow { key: r.key.to_lowercase(), value: r.value.clone(), source: r.source.clone() })
+            .map(|r| ReadonlyRow {
+                key: r.key.to_lowercase(),
+                value: r.value.clone(),
+                source: r.source.clone(),
+            })
             .collect();
-        let ws_rows: Vec<ReadonlyRow> = self.inherited_headers.iter().filter(|r| !r.key.eq_ignore_ascii_case("content-type")).cloned().collect();
-        self.grpc_metadata.update(cx, |t, cx| t.set_readonly(grpc_rows, cx));
-        self.ws_headers.update(cx, |t, cx| t.set_readonly(ws_rows, cx));
+        let ws_rows: Vec<ReadonlyRow> = self
+            .inherited_headers
+            .iter()
+            .filter(|r| !r.key.eq_ignore_ascii_case("content-type"))
+            .cloned()
+            .collect();
+        self.grpc_metadata
+            .update(cx, |t, cx| t.set_readonly(grpc_rows, cx));
+        self.ws_headers
+            .update(cx, |t, cx| t.set_readonly(ws_rows, cx));
     }
 
     // ---------------------------------------------------------------- 渲染
@@ -289,8 +401,17 @@ impl CaseEditor {
     /// 地址栏右侧「方法」按钮：列出服务的全部方法，点选即填入（缺省选中当前方法）
     pub(super) fn render_method_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
-        let methods: Vec<MethodInfo> = self.grpc_methods.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
-        let error = self.grpc_methods.as_ref().and_then(|r| r.as_ref().err()).cloned();
+        let methods: Vec<MethodInfo> = self
+            .grpc_methods
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
+        let error = self
+            .grpc_methods
+            .as_ref()
+            .and_then(|r| r.as_ref().err())
+            .cloned();
         let current = self.grpc_method.read(cx).value().to_string();
         // 紧凑：只显示方法数，把宽度留给方法名
         let label = if self.grpc_loading {
@@ -320,16 +441,33 @@ impl CaseEditor {
                     .dropdown_menu(move |menu, _, _| {
                         let mut menu = menu;
                         if let Some(e) = &error {
-                            menu = menu.item(PopupMenuItem::new(format!("加载失败：{}", e.chars().take(80).collect::<String>())).disabled(true));
+                            menu = menu.item(
+                                PopupMenuItem::new(format!(
+                                    "加载失败：{}",
+                                    e.chars().take(80).collect::<String>()
+                                ))
+                                .disabled(true),
+                            );
                         } else if methods.is_empty() {
-                            menu = menu.item(PopupMenuItem::new("没有方法：检查地址，或在 codebaby.json 配置 grpc.protos").disabled(true));
+                            menu = menu.item(
+                                PopupMenuItem::new(
+                                    "没有方法：检查地址，或在 codebaby.json 配置 grpc.protos",
+                                )
+                                .disabled(true),
+                            );
                         }
                         for m in &methods {
                             let (v, info) = (view.clone(), m.clone());
                             let text = format!("{}  · {}", m.method, m.kind_label());
-                            menu = menu.item(PopupMenuItem::new(text).checked(m.method == current).on_click(move |_, window, cx| {
-                                let _ = v.update(cx, |e, cx| e.pick_method(info.clone(), window, cx));
-                            }));
+                            menu = menu.item(
+                                PopupMenuItem::new(text)
+                                    .checked(m.method == current)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = v.update(cx, |e, cx| {
+                                            e.pick_method(info.clone(), window, cx)
+                                        });
+                                    }),
+                            );
                         }
                         menu
                     }),
@@ -348,7 +486,12 @@ impl CaseEditor {
 
     pub(super) fn render_grpc_parts(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (muted, success, border, radius) = (theme.muted_foreground, theme.success, theme.border, theme.radius);
+        let (muted, success, border, radius) = (
+            theme.muted_foreground,
+            theme.success,
+            theme.border,
+            theme.radius,
+        );
         let hint = |t: String| div().text_xs().text_color(muted).child(t);
         let meta_n = self.grpc_metadata.read(cx).active_count(cx);
         let info = self.method_info(cx);
@@ -357,7 +500,14 @@ impl CaseEditor {
             .small()
             .selected_index(self.grpc_tab)
             .child(Tab::new().label("消息"))
-            .child(Tab::new().label("元数据").when(meta_n > 0, |t| t.suffix(div().text_xs().text_color(success).child(format!("{meta_n}")))))
+            .child(Tab::new().label("元数据").when(meta_n > 0, |t| {
+                t.suffix(
+                    div()
+                        .text_xs()
+                        .text_color(success)
+                        .child(format!("{meta_n}")),
+                )
+            }))
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.grpc_tab = *ix;
                 cx.notify();
@@ -404,14 +554,36 @@ impl CaseEditor {
         } else {
             v_flex()
                 .gap_2()
-                .child(h_flex().gap_2().child(div().text_xs().font_weight(FontWeight::MEDIUM).child("请求元数据")).child(hint("名称小写，相当于 HTTP 请求头；灰色行继承自集合，会一起发送".into())))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("请求元数据"),
+                        )
+                        .child(hint(
+                            "名称小写，相当于 HTTP 请求头；灰色行继承自集合，会一起发送".into(),
+                        )),
+                )
                 .child(self.grpc_metadata.clone())
         };
         let source_hint = match &self.grpc_methods {
-            Some(Err(e)) => Some(div().text_xs().text_color(cx.theme().warning).child(format!("方法列表加载失败：{e}"))),
+            Some(Err(e)) => Some(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(format!("方法列表加载失败：{e}")),
+            ),
             _ => None,
         };
-        v_flex().gap_2().child(tabs).child(body).children(source_hint).into_any_element()
+        v_flex()
+            .gap_2()
+            .child(tabs)
+            .child(body)
+            .children(source_hint)
+            .into_any_element()
     }
 
     pub(super) fn render_ws_parts(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -426,9 +598,21 @@ impl CaseEditor {
             .underline()
             .small()
             .selected_index(self.ws_tab)
-            .child(Tab::new().label("对话").when(steps_n > 0, |t| t.suffix(badge(steps_n))))
-            .child(Tab::new().label("请求头").when(header_n > 0, |t| t.suffix(badge(header_n))))
-            .child(Tab::new().label("参数").when(query_n > 0, |t| t.suffix(badge(query_n))))
+            .child(
+                Tab::new()
+                    .label("对话")
+                    .when(steps_n > 0, |t| t.suffix(badge(steps_n))),
+            )
+            .child(
+                Tab::new()
+                    .label("请求头")
+                    .when(header_n > 0, |t| t.suffix(badge(header_n))),
+            )
+            .child(
+                Tab::new()
+                    .label("参数")
+                    .when(query_n > 0, |t| t.suffix(badge(query_n))),
+            )
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.ws_tab = *ix;
                 cx.notify();
@@ -437,12 +621,34 @@ impl CaseEditor {
             0 => self.render_steps(cx),
             1 => v_flex()
                 .gap_2()
-                .child(h_flex().gap_2().child(div().text_xs().font_weight(FontWeight::MEDIUM).child("握手请求头")).child(hint("如 Authorization；灰色行继承自集合；同一主机的 Cookie 自动带上")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("握手请求头"),
+                        )
+                        .child(hint(
+                            "如 Authorization；灰色行继承自集合；同一主机的 Cookie 自动带上",
+                        )),
+                )
                 .child(self.ws_headers.clone())
                 .into_any_element(),
             _ => v_flex()
                 .gap_2()
-                .child(h_flex().gap_2().child(div().text_xs().font_weight(FontWeight::MEDIUM).child("查询参数")).child(hint("URL 编码后追加到地址")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("查询参数"),
+                        )
+                        .child(hint("URL 编码后追加到地址")),
+                )
                 .child(self.ws_query.clone())
                 .into_any_element(),
         };
@@ -466,7 +672,14 @@ impl CaseEditor {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().table_row_border)
-                .child(div().w(px(22.)).text_xs().font_family(mono.clone()).text_color(muted).child(format!("{}", ix + 1)))
+                .child(
+                    div()
+                        .w(px(22.))
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(muted)
+                        .child(format!("{}", ix + 1)),
+                )
                 .child(
                     Button::new(("ws-action", ix))
                         .small()
@@ -477,25 +690,75 @@ impl CaseEditor {
                             let mut menu = menu;
                             for a in WsAction::ALL {
                                 let v = v.clone();
-                                menu = menu.item(PopupMenuItem::new(a.label()).checked(a == current).on_click(move |_, window, cx| {
-                                    let _ = v.update(cx, |e, cx| e.set_step_action(ix, a, window, cx));
-                                }));
+                                menu = menu.item(
+                                    PopupMenuItem::new(a.label())
+                                        .checked(a == current)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = v.update(cx, |e, cx| {
+                                                e.set_step_action(ix, a, window, cx)
+                                            });
+                                        }),
+                                );
                             }
                             menu
                         }),
                 )
-                .child(div().flex_1().min_w_0().child(Input::new(&r.content).small()))
-                .when(is_recv, |this| this.child(div().w(px(150.)).child(Input::new(&r.capture).small())))
-                .when(!matches!(r.action, WsAction::Send | WsAction::SendBinary | WsAction::Close | WsAction::Wait), |this| this.child(div().w(px(70.)).child(Input::new(&r.timeout).small())))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&r.content).small()),
+                )
+                .when(is_recv, |this| {
+                    this.child(div().w(px(150.)).child(Input::new(&r.capture).small()))
+                })
+                .when(
+                    !matches!(
+                        r.action,
+                        WsAction::Send | WsAction::SendBinary | WsAction::Close | WsAction::Wait
+                    ),
+                    |this| this.child(div().w(px(70.)).child(Input::new(&r.timeout).small())),
+                )
                 .child(
                     h_flex()
-                        .child(Button::new(("ws-up", ix)).xsmall().ghost().icon(IconName::ArrowUp).disabled(ix == 0).on_click(cx.listener(move |this, _, window, cx| this.move_step(ix, true, window, cx))))
-                        .child(Button::new(("ws-down", ix)).xsmall().ghost().icon(IconName::ArrowDown).disabled(ix + 1 == n).on_click(cx.listener(move |this, _, window, cx| this.move_step(ix, false, window, cx))))
-                        .child(Button::new(("ws-del", ix)).xsmall().ghost().icon(IconName::Close).on_click(cx.listener(move |this, _, window, cx| this.remove_step(ix, window, cx)))),
+                        .child(
+                            Button::new(("ws-up", ix))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ArrowUp)
+                                .disabled(ix == 0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.move_step(ix, true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("ws-down", ix))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ArrowDown)
+                                .disabled(ix + 1 == n)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.move_step(ix, false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("ws-del", ix))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_step(ix, window, cx)
+                                })),
+                        ),
                 )
         });
         let add = |a: WsAction, cx: &mut Context<Self>| {
-            Button::new(("ws-add", a as usize)).xsmall().outline().icon(IconName::Plus).label(a.label()).on_click(cx.listener(move |this, _, window, cx| this.add_step(a, window, cx)))
+            Button::new(("ws-add", a as usize))
+                .xsmall()
+                .outline()
+                .icon(IconName::Plus)
+                .label(a.label())
+                .on_click(cx.listener(move |this, _, window, cx| this.add_step(a, window, cx)))
         };
         v_flex()
             .gap_2()

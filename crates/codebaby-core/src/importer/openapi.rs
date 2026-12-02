@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub fn import(doc: &Value, out: &Path, env_name: &str, version: u32) -> Result<ImportSummary> {
-    let mut sum = ImportSummary { out_dir: out.to_path_buf(), ..Default::default() };
+    let mut sum = ImportSummary {
+        out_dir: out.to_path_buf(),
+        ..Default::default()
+    };
 
     // ---- baseUrl ----
     let base_url = if version == 3 {
@@ -15,9 +18,15 @@ pub fn import(doc: &Value, out: &Path, env_name: &str, version: u32) -> Result<I
             .unwrap_or("http://localhost:8080")
             .to_string()
     } else {
-        let host = doc.get("host").and_then(Value::as_str).unwrap_or("localhost:8080");
+        let host = doc
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("localhost:8080");
         let base_path = doc.get("basePath").and_then(Value::as_str).unwrap_or("");
-        let scheme = doc.pointer("/schemes/0").and_then(Value::as_str).unwrap_or("https");
+        let scheme = doc
+            .pointer("/schemes/0")
+            .and_then(Value::as_str)
+            .unwrap_or("https");
         format!("{scheme}://{host}{base_path}")
     };
     sum.base_url = base_url.clone();
@@ -45,7 +54,9 @@ pub fn import(doc: &Value, out: &Path, env_name: &str, version: u32) -> Result<I
     };
     let mut groups: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
     for (path, item) in paths {
-        let Some(ops) = item.as_object() else { continue };
+        let Some(ops) = item.as_object() else {
+            continue;
+        };
         for (method, op) in ops {
             if !matches!(
                 method.as_str(),
@@ -53,7 +64,9 @@ pub fn import(doc: &Value, out: &Path, env_name: &str, version: u32) -> Result<I
             ) {
                 continue;
             }
-            let Some(op_map) = op.as_object() else { continue };
+            let Some(op_map) = op.as_object() else {
+                continue;
+            };
             let tag = op_map
                 .get("tags")
                 .and_then(Value::as_array)
@@ -98,7 +111,10 @@ fn build_case(
         .and_then(Value::as_str)
         .map(String::from)
         .unwrap_or_else(|| format!("{}{}", method, path));
-    let summary = op.get("summary").and_then(Value::as_str).unwrap_or_default();
+    let summary = op
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let method_upper = method.to_uppercase();
 
     // URL：path 参数 → {{param}}
@@ -113,7 +129,12 @@ fn build_case(
     if !queries.is_empty() {
         let qs: Vec<String> = queries
             .iter()
-            .map(|(k, ex)| format!("{k}={}", ex.clone().unwrap_or_else(|| format!("{{{{{k}}}}}"))))
+            .map(|(k, ex)| {
+                format!(
+                    "{k}={}",
+                    ex.clone().unwrap_or_else(|| format!("{{{{{k}}}}}"))
+                )
+            })
             .collect();
         url.push('?');
         url.push_str(&qs.join("&"));
@@ -122,23 +143,33 @@ fn build_case(
     // body（content 下任意 */json 类型，如 text/json、application/json; charset=utf-8）
     let op_v = Value::Object(op.clone());
     let body_schema: Option<Value> = if version == 3 {
-        let content = op_v.pointer("/requestBody/content").and_then(Value::as_object);
-        let json_media = content.and_then(|c| {
-            c.keys().find(|k| k.to_ascii_lowercase().contains("json"))
-        });
+        let content = op_v
+            .pointer("/requestBody/content")
+            .and_then(Value::as_object);
+        let json_media =
+            content.and_then(|c| c.keys().find(|k| k.to_ascii_lowercase().contains("json")));
         json_media
             .and_then(|k| {
-                let ptr = format!("/requestBody/content/{}/schema", k.replace('/', "~1").replace('~', "~0").replace("~01", "~1"));
+                let ptr = format!(
+                    "/requestBody/content/{}/schema",
+                    k.replace('/', "~1").replace('~', "~0").replace("~01", "~1")
+                );
                 op_v.pointer(&ptr).cloned()
             })
-            .or_else(|| op_v.pointer("/requestBody/content/application~1json/example").cloned().map(|e| json!({"example": e})))
+            .or_else(|| {
+                op_v.pointer("/requestBody/content/application~1json/example")
+                    .cloned()
+                    .map(|e| json!({"example": e}))
+            })
     } else {
-        op.get("parameters").and_then(Value::as_array).and_then(|ps| {
-            ps.iter()
-                .find(|p| p.get("in").and_then(Value::as_str) == Some("body"))
-                .and_then(|p| p.get("schema"))
-                .cloned()
-        })
+        op.get("parameters")
+            .and_then(Value::as_array)
+            .and_then(|ps| {
+                ps.iter()
+                    .find(|p| p.get("in").and_then(Value::as_str) == Some("body"))
+                    .and_then(|p| p.get("schema"))
+                    .cloned()
+            })
     };
     let body_example = body_schema.map(|s| schema_to_example(&s, None, doc, version, 0));
 
@@ -177,7 +208,11 @@ fn build_case(
     if !path_params.is_empty() {
         sum.warnings.push(format!(
             "{op_id}: path 参数 {} 需在 env/collection vars 中赋值",
-            path_params.iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(",")
+            path_params
+                .iter()
+                .map(|p| p.0.clone())
+                .collect::<Vec<_>>()
+                .join(",")
         ));
     }
     let file_name = safe_name(&format!("{method}-{}", url_path_slug(path)));
@@ -253,7 +288,11 @@ fn schema_to_example(
         return d.clone();
     }
     // enum 取第一个
-    if let Some(e) = schema.get("enum").and_then(Value::as_array).and_then(|a| a.first()) {
+    if let Some(e) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
         return e.clone();
     }
     let ph = |tag: &str| {

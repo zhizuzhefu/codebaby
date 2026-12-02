@@ -22,7 +22,9 @@ fn distance(a: &str, b: &str) -> usize {
     for i in 1..=a.len() {
         for j in 1..=b.len() {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
             }
@@ -59,18 +61,32 @@ pub fn unknown_field<'a>(name: &str, candidates: impl IntoIterator<Item = &'a st
 pub fn from_schema_message(msg: &str, known: &[String]) -> Option<String> {
     let rest = msg.strip_prefix("Additional properties are not allowed (")?;
     let names = rest.rsplit_once(" w")?.0;
-    let parts: Vec<String> = names.split("', '").map(|n| n.trim_matches('\'').to_string()).filter(|n| !n.is_empty()).collect();
+    let parts: Vec<String> = names
+        .split("', '")
+        .map(|n| n.trim_matches('\'').to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
     if parts.is_empty() {
         return None;
     }
-    Some(parts.iter().map(|n| unknown_field(n, known.iter().map(String::as_str))).collect::<Vec<_>>().join("；"))
+    Some(
+        parts
+            .iter()
+            .map(|n| unknown_field(n, known.iter().map(String::as_str)))
+            .collect::<Vec<_>>()
+            .join("；"),
+    )
 }
 
 /// serde 的「unknown field `x`, expected one of `a`, `b`」→ 中文提示（候选就在报错里，不再把整份字段列表倒出来）。其他错误原样返回
 pub fn from_serde_message(msg: &str) -> String {
-    let Some(i) = msg.find("unknown field `") else { return msg.to_string() };
+    let Some(i) = msg.find("unknown field `") else {
+        return msg.to_string();
+    };
     let after = &msg[i + "unknown field `".len()..];
-    let Some((name, tail)) = after.split_once('`') else { return msg.to_string() };
+    let Some((name, tail)) = after.split_once('`') else {
+        return msg.to_string();
+    };
     let candidates: Vec<&str> = tail.split('`').skip(1).step_by(2).collect();
     let at = tail
         .rsplit_once(" at line ")
@@ -105,18 +121,31 @@ mod tests {
 
     #[test]
     fn suggests_the_nearest_field_and_explains_removed_ones() {
-        let known: Vec<String> = ["expect", "request", "capture", "tags", "name", "timeout"].map(String::from).to_vec();
+        let known: Vec<String> = ["expect", "request", "capture", "tags", "name", "timeout"]
+            .map(String::from)
+            .to_vec();
         let k = || known.iter().map(String::as_str);
-        assert_eq!(unknown_field("expct", k()), "不认识的字段 expct，是不是想写 expect？");
+        assert_eq!(
+            unknown_field("expct", k()),
+            "不认识的字段 expct，是不是想写 expect？"
+        );
         assert!(unknown_field("Expect", k()).contains("想写 expect"));
         assert!(unknown_field("zzzzzz", k()).contains("guide ref"));
         // 短名字只允许错一个字母，避免 tag → name 这类乱猜
         assert!(unknown_field("tag", k()).contains("想写 tags"));
         assert!(!unknown_field("nom", k()).contains("想写 name"));
         assert!(unknown_field("exec", k()).contains("notify"));
-        let m = from_schema_message("Additional properties are not allowed ('expct' was unexpected)", &known).unwrap();
+        let m = from_schema_message(
+            "Additional properties are not allowed ('expct' was unexpected)",
+            &known,
+        )
+        .unwrap();
         assert!(m.contains("想写 expect"), "{m}");
-        let m = from_schema_message("Additional properties are not allowed ('exec', 'tgas' were unexpected)", &known).unwrap();
+        let m = from_schema_message(
+            "Additional properties are not allowed ('exec', 'tgas' were unexpected)",
+            &known,
+        )
+        .unwrap();
         assert!(m.contains("notify") && m.contains("想写 tags"), "{m}");
         assert!(from_schema_message("\"x\" is not of type \"string\"", &known).is_none());
     }
@@ -124,7 +153,10 @@ mod tests {
     #[test]
     fn serde_messages_keep_the_position_but_drop_the_field_dump() {
         let m = from_serde_message("unknown field `expct`, expected one of `name`, `tags`, `expect`, `capture` at line 1 column 104");
-        assert!(m.contains("想写 expect") && m.contains("第 1 行第 104 列") && !m.contains("`tags`"), "{m}");
+        assert!(
+            m.contains("想写 expect") && m.contains("第 1 行第 104 列") && !m.contains("`tags`"),
+            "{m}"
+        );
         assert_eq!(from_serde_message("EOF while parsing"), "EOF while parsing");
     }
 }

@@ -1,13 +1,13 @@
 //! 运行控制：在后台线程执行 core 的 `session::run` / `workflow::run` / `verify::run`，
 //! 通过与 CLI `--json-stream` 相同的 [`RunEvent`] 协议把进度流回界面。
-use futures::StreamExt as _;
-use futures::channel::mpsc;
-use gpui_kit::{Context, EventEmitter, Task};
 use codebaby_core::report::{CaseReport, RunReport, StepStatus};
 use codebaby_core::runner::{CancelToken, CaseResult, EventHook, RunEvent, SessionState};
 use codebaby_core::session::{self, RunRequest};
 use codebaby_core::verify::{self, VerifySpec};
 use codebaby_core::workflow::{self, WorkflowSpec};
+use futures::channel::mpsc;
+use futures::StreamExt as _;
+use gpui_kit::{Context, EventEmitter, Task};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,9 +19,17 @@ pub enum RunJob {
     /// 运行集合 / 目录 / 用例（paths 相对项目根）：写入共享历史
     Run(RunRequest),
     /// 单用例调试发送：不写历史（与 CLI `send` 一致）
-    Send { path: PathBuf, rel: String, env: String },
+    Send {
+        path: PathBuf,
+        rel: String,
+        env: String,
+    },
     /// 命名流程：写入共享历史
-    Workflow { name: String, env: String, dry_run: bool },
+    Workflow {
+        name: String,
+        env: String,
+        dry_run: bool,
+    },
     /// 完整验证（`codebaby verify`）：写入共享历史
     Verify { env: String },
 }
@@ -30,8 +38,12 @@ impl RunJob {
     pub fn command_line(&self) -> String {
         match self {
             RunJob::Run(r) => r.command_line(),
-            RunJob::Send { path, rel, env } => session::send_spec(path.clone(), rel, Some(env.clone()), "desktop", None).command,
-            RunJob::Workflow { name, env, dry_run } => workflow::command_line(name, Some(env), *dry_run, false),
+            RunJob::Send { path, rel, env } => {
+                session::send_spec(path.clone(), rel, Some(env.clone()), "desktop", None).command
+            }
+            RunJob::Workflow { name, env, dry_run } => {
+                workflow::command_line(name, Some(env), *dry_run, false)
+            }
             RunJob::Verify { env } => verify::command_line(Some(env), None),
         }
     }
@@ -97,13 +109,28 @@ pub struct LiveCase {
 
 pub enum RunStateEvent {
     /// 界面用例刚完成一步（实时展示用，内容见 [`RunState::live`]）
-    LiveStep { file: String, send: bool },
+    LiveStep {
+        file: String,
+        send: bool,
+    },
     /// 批量运行里一个用例结束（结果已进结果表）：正在实时展示它的面板应换成最终结论
-    CaseFinished { file: String },
+    CaseFinished {
+        file: String,
+    },
     /// 一次运行结束（含取消）；send 不写历史
-    Finished { send: bool, workflow: Option<String>, verify: bool, blocked: Option<String>, failed: usize, total: usize, dry_run: bool },
+    Finished {
+        send: bool,
+        workflow: Option<String>,
+        verify: bool,
+        blocked: Option<String>,
+        failed: usize,
+        total: usize,
+        dry_run: bool,
+    },
     /// 单用例完成（结果回填响应面板）
-    CaseDone { file: String },
+    CaseDone {
+        file: String,
+    },
     /// 单发前自动补跑了前置用例（core::session 的提示）
     Prerequisite(String),
     Error(String),
@@ -314,13 +341,23 @@ impl RunState {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = &self.cancel {
             c.cancel();
-            self.logs.push(LogLine { file: String::new(), text: "已请求停止：当前请求结束后中止".into(), notice: true });
+            self.logs.push(LogLine {
+                file: String::new(),
+                text: "已请求停止：当前请求结束后中止".into(),
+                notice: true,
+            });
             cx.notify();
         }
     }
 
     /// 启动任务。`workflow_steps` 为流程预置的步骤（开始前即可展示完整 stepper）
-    pub fn start(&mut self, root: PathBuf, job: RunJob, workflow_steps: Vec<StepView>, cx: &mut Context<Self>) {
+    pub fn start(
+        &mut self,
+        root: PathBuf,
+        job: RunJob,
+        workflow_steps: Vec<StepView>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_running() {
             return;
         }
@@ -356,13 +393,19 @@ impl RunState {
         // libcurl 与 QuickJS 均为阻塞调用：独立线程执行，不占用 GPUI 执行器
         std::thread::spawn(move || {
             let out = match job {
-                RunJob::Run(req) => session::run(&req.to_spec(&root, "desktop", true, Some(cancel)), Some(hook), |_, _, _| {})
-                    .map(|o| (o.results, o.report, Some(o.state))),
+                RunJob::Run(req) => session::run(
+                    &req.to_spec(&root, "desktop", true, Some(cancel)),
+                    Some(hook),
+                    |_, _, _| {},
+                )
+                .map(|o| (o.results, o.report, Some(o.state))),
                 // 单发带上本次会话捕获的变量与 Cookie：可单独调试链路中的任意一步
                 RunJob::Send { path, rel, env } => {
-                    let mut spec = session::send_spec(path, &rel, Some(env), "desktop", Some(cancel));
+                    let mut spec =
+                        session::send_spec(path, &rel, Some(env), "desktop", Some(cancel));
                     spec.seed = seed;
-                    session::run(&spec, Some(hook), |_, _, _| {}).map(|o| (o.results, o.report, Some(o.state)))
+                    session::run(&spec, Some(hook), |_, _, _| {})
+                        .map(|o| (o.results, o.report, Some(o.state)))
                 }
                 RunJob::Workflow { name, env, dry_run } => {
                     let spec = WorkflowSpec {
@@ -379,7 +422,8 @@ impl RunState {
                         skip_needs: false,
                         base: None,
                     };
-                    workflow::run(&spec, Some(hook), |_| {}).map(|o| (o.results, o.report, Some(o.state)))
+                    workflow::run(&spec, Some(hook), |_| {})
+                        .map(|o| (o.results, o.report, Some(o.state)))
                 }
                 RunJob::Verify { env } => {
                     let spec = VerifySpec {
@@ -418,17 +462,40 @@ impl RunState {
                         self.planned = planned;
                     }
                 }
-                RunEvent::StepStarted { index, label, run, planned, .. } => {
+                RunEvent::StepStarted {
+                    index,
+                    label,
+                    run,
+                    planned,
+                    ..
+                } => {
                     if let Some(s) = self.steps.get_mut(index) {
                         s.state = StepState::Running;
                         s.planned = planned;
                     } else {
-                        self.steps.push(StepView { label, run, planned, state: StepState::Running, passed: 0, failed: 0, skipped: 0 });
+                        self.steps.push(StepView {
+                            label,
+                            run,
+                            planned,
+                            state: StepState::Running,
+                            passed: 0,
+                            failed: 0,
+                            skipped: 0,
+                        });
                     }
                 }
-                RunEvent::StepFinished { index, passed, failed, skipped } => {
+                RunEvent::StepFinished {
+                    index,
+                    passed,
+                    failed,
+                    skipped,
+                } => {
                     if let Some(s) = self.steps.get_mut(index) {
-                        s.state = if failed > 0 { StepState::Failed } else { StepState::Passed };
+                        s.state = if failed > 0 {
+                            StepState::Failed
+                        } else {
+                            StepState::Passed
+                        };
                         s.passed = passed;
                         s.failed = failed;
                         s.skipped = skipped;
@@ -440,28 +507,48 @@ impl RunState {
                 }
                 RunEvent::UiStep { file, dir, step } => {
                     if self.live.as_ref().is_none_or(|l| l.file != file) {
-                        self.live = Some(LiveCase { file: file.clone(), dir, steps: vec![], progress: None });
+                        self.live = Some(LiveCase {
+                            file: file.clone(),
+                            dir,
+                            steps: vec![],
+                            progress: None,
+                        });
                     }
                     if let Some(l) = self.live.as_mut() {
                         l.steps.push(step);
                     }
                     cx.emit(RunStateEvent::LiveStep { file, send });
                 }
-                RunEvent::LoopProgress { file, dir, text, .. } => {
+                RunEvent::LoopProgress {
+                    file, dir, text, ..
+                } => {
                     if self.live.as_ref().is_none_or(|l| l.file != file) {
-                        self.live = Some(LiveCase { file: file.clone(), dir, steps: vec![], progress: None });
+                        self.live = Some(LiveCase {
+                            file: file.clone(),
+                            dir,
+                            steps: vec![],
+                            progress: None,
+                        });
                     }
                     if let Some(l) = self.live.as_mut() {
                         l.progress = Some(text);
                     }
                     cx.emit(RunStateEvent::LiveStep { file, send });
                 }
-                RunEvent::Log { file, line } => self.logs.push(LogLine { file, text: line, notice: false }),
+                RunEvent::Log { file, line } => self.logs.push(LogLine {
+                    file,
+                    text: line,
+                    notice: false,
+                }),
                 RunEvent::Notice { message } => {
                     if send && message.starts_with("先运行前置用例") {
                         cx.emit(RunStateEvent::Prerequisite(message.clone()));
                     }
-                    self.logs.push(LogLine { file: String::new(), text: message, notice: true })
+                    self.logs.push(LogLine {
+                        file: String::new(),
+                        text: message,
+                        notice: true,
+                    })
                 }
                 RunEvent::CaseFinished { result } => {
                     if !send {
@@ -474,7 +561,10 @@ impl RunState {
             },
             Msg::Done(out) => {
                 if !send {
-                    self.elapsed_ms = self.started_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                    self.elapsed_ms = self
+                        .started_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
                 }
                 self.current = None;
                 self.live = None;
@@ -496,8 +586,8 @@ impl RunState {
                         // dry-run 未发送请求：不覆盖响应面板中的真实响应
                         for r in results.into_iter().filter(|_| !dry_run) {
                             // 数据驱动多实例：优先保留失败实例
-                            let keep_existing =
-                                touched.contains(&r.rel) && self.responses.get(&r.rel).is_some_and(|(_, e)| !e.passed());
+                            let keep_existing = touched.contains(&r.rel)
+                                && self.responses.get(&r.rel).is_some_and(|(_, e)| !e.passed());
                             if !keep_existing {
                                 touched.push(r.rel.clone());
                                 self.responses.insert(r.rel.clone(), (at, r));

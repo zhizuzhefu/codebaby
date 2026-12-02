@@ -8,7 +8,10 @@
 //! - 事件流与流程同构（stepStarted / stepFinished = 阶段），CLI 与 Desktop 同一套渲染
 use crate::config::{load_strict, Project, TestCase};
 use crate::history;
-use crate::report::{IssueReport, RunMeta, RunReport, StepReport, StepStatus, UnverifiedCase, UnverifiedReason, VerificationCoverage};
+use crate::report::{
+    IssueReport, RunMeta, RunReport, StepReport, StepStatus, UnverifiedCase, UnverifiedReason,
+    VerificationCoverage,
+};
 use crate::runner::{self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions};
 use crate::session::{self, quote, RunRequest};
 use crate::validate::{self, ValidationIssue};
@@ -174,12 +177,25 @@ pub fn plan(root: &Path, env: Option<&str>) -> Result<(Project, String, Vec<Stag
     plan_with(root, env, &Selection::default())
 }
 
-fn plan_with(root: &Path, env: Option<&str>, selection: &Selection) -> Result<(Project, String, Vec<Stage>)> {
-    let pf = discover::project_file(root).ok_or_else(|| anyhow!("缺少 codebaby.json（{}）", root.display()))?;
+fn plan_with(
+    root: &Path,
+    env: Option<&str>,
+    selection: &Selection,
+) -> Result<(Project, String, Vec<Stage>)> {
+    let pf = discover::project_file(root)
+        .ok_or_else(|| anyhow!("缺少 codebaby.json（{}）", root.display()))?;
     let project = load_strict::<Project>(&pf).context("项目配置错误")?;
-    let workflow = selection.workflow.as_deref().map(|name| {
-        project.workflows.get(name).ok_or_else(|| anyhow!("流程 {name} 不存在")).map(|wf| (name, wf))
-    }).transpose()?;
+    let workflow = selection
+        .workflow
+        .as_deref()
+        .map(|name| {
+            project
+                .workflows
+                .get(name)
+                .ok_or_else(|| anyhow!("流程 {name} 不存在"))
+                .map(|wf| (name, wf))
+        })
+        .transpose()?;
     let env = match workflow {
         Some((name, wf)) => workflow::resolve_env(&project, name, wf, env)?,
         None => env.unwrap_or(&project.default_env).to_string(),
@@ -193,7 +209,12 @@ fn plan_with(root: &Path, env: Option<&str>, selection: &Selection) -> Result<(P
         if collections.is_dir() {
             kinds.push(StageKind::Cases);
         }
-        kinds.extend(project.workflows.keys().map(|k| StageKind::Workflow(k.clone())));
+        kinds.extend(
+            project
+                .workflows
+                .keys()
+                .map(|k| StageKind::Workflow(k.clone())),
+        );
     }
     let total = kinds.len();
     // 依赖相同的流程（如都依赖「登录」）在 verify 里共用同一次登录：先用到的负责跑，后面的直接沿用
@@ -252,43 +273,71 @@ fn plan_with(root: &Path, env: Option<&str>, selection: &Selection) -> Result<(P
 }
 
 fn required_paths(selection: &Selection) -> Result<BTreeSet<String>> {
-    selection.required_cases.iter().map(|file| {
-        let normalized = file.replace('\\', "/");
-        let mut parts = vec![];
-        for part in Path::new(&normalized).components() {
-            match part {
-                std::path::Component::Normal(part) => parts.push(part.to_string_lossy()),
-                std::path::Component::CurDir => {}
-                _ => bail!("必验用例须使用项目相对路径：{file}"),
+    selection
+        .required_cases
+        .iter()
+        .map(|file| {
+            let normalized = file.replace('\\', "/");
+            let mut parts = vec![];
+            for part in Path::new(&normalized).components() {
+                match part {
+                    std::path::Component::Normal(part) => parts.push(part.to_string_lossy()),
+                    std::path::Component::CurDir => {}
+                    _ => bail!("必验用例须使用项目相对路径：{file}"),
+                }
             }
-        }
-        let normalized = parts.join("/");
-        if !normalized.ends_with(".json") {
-            bail!("必验用例须指定 JSON 文件：{file}");
-        }
-        Ok(normalized)
-    }).collect()
+            let normalized = parts.join("/");
+            if !normalized.ends_with(".json") {
+                bail!("必验用例须指定 JSON 文件：{file}");
+            }
+            Ok(normalized)
+        })
+        .collect()
 }
 
-fn planned_cases(path: &Path, opts: &RunOptions, user: Option<&str>, required: &BTreeSet<String>) -> Result<Vec<PlannedCase>> {
+fn planned_cases(
+    path: &Path,
+    opts: &RunOptions,
+    user: Option<&str>,
+    required: &BTreeSet<String>,
+) -> Result<Vec<PlannedCase>> {
     if !path.exists() {
         return Ok(vec![]); // 路径错误由后续 validate 报告
     }
     let mut cases = vec![];
     for dc in discover::discover(std::slice::from_ref(&path.to_path_buf()))? {
-        let Ok(case) = load_strict::<TestCase>(&dc.path) else { continue }; // 保留 validate 的结构化错误
+        let Ok(case) = load_strict::<TestCase>(&dc.path) else {
+            continue;
+        }; // 保留 validate 的结构化错误
         if !runner::selected_case(&dc, &case, opts) {
             continue;
         }
         let protocol = case.protocol();
-        let method = case.request.as_ref().map_or_else(|| format!("{protocol:?}"), |r| r.method.clone());
-        let read_method = case.request.as_ref().is_some_and(|r| ["GET", "HEAD", "OPTIONS"].iter().any(|m| r.method.eq_ignore_ascii_case(m)));
+        let method = case
+            .request
+            .as_ref()
+            .map_or_else(|| format!("{protocol:?}"), |r| r.method.clone());
+        let read_method = case.request.as_ref().is_some_and(|r| {
+            ["GET", "HEAD", "OPTIONS"]
+                .iter()
+                .any(|m| r.method.eq_ignore_ascii_case(m))
+        });
         let may_write = !read_method
             || !case.pre.is_empty()
             || !case.post.is_empty()
-            || case.tests.iter().any(|test| test.contains("http.") || test.contains("__httpRequest"))
-            || dc.chain.iter().any(|c| !c.setup.is_empty() || !c.teardown.is_empty());
-        let retries = case.request.as_ref().and_then(|r| r.retry).filter(|n| *n > 0);
+            || case
+                .tests
+                .iter()
+                .any(|test| test.contains("http.") || test.contains("__httpRequest"))
+            || dc
+                .chain
+                .iter()
+                .any(|c| !c.setup.is_empty() || !c.teardown.is_empty());
+        let retries = case
+            .request
+            .as_ref()
+            .and_then(|r| r.retry)
+            .filter(|n| *n > 0);
         let name = runner::display_name(&dc, &case);
         let rows = runner::case_rows(&dc, &case).unwrap_or_else(|_| vec![None]);
         for (index, row) in rows.iter().enumerate() {
@@ -308,15 +357,30 @@ fn planned_cases(path: &Path, opts: &RunOptions, user: Option<&str>, required: &
 }
 
 fn missing_cases(stages: &[Stage], selection: &Selection) -> Result<Vec<String>> {
-    let selected: BTreeSet<_> = stages.iter().flat_map(|s| &s.cases).map(|c| c.file.as_str()).collect();
-    Ok(required_paths(selection)?.into_iter().filter(|path| !selected.contains(path.as_str())).collect())
+    let selected: BTreeSet<_> = stages
+        .iter()
+        .flat_map(|s| &s.cases)
+        .map(|c| c.file.as_str())
+        .collect();
+    Ok(required_paths(selection)?
+        .into_iter()
+        .filter(|path| !selected.contains(path.as_str()))
+        .collect())
 }
 
 fn plan_blocker(stages: &[Stage], missing: &[String]) -> Option<String> {
     if !missing.is_empty() {
-        return Some(format!("{} 个必验用例未进入执行计划：{}", missing.len(), missing.join("、")));
+        return Some(format!(
+            "{} 个必验用例未进入执行计划：{}",
+            missing.len(),
+            missing.join("、")
+        ));
     }
-    let problems: Vec<_> = stages.iter().flat_map(|s| &s.problems).map(String::as_str).collect();
+    let problems: Vec<_> = stages
+        .iter()
+        .flat_map(|s| &s.problems)
+        .map(String::as_str)
+        .collect();
     if !problems.is_empty() {
         return Some(problems.join("；"));
     }
@@ -324,10 +388,18 @@ fn plan_blocker(stages: &[Stage], missing: &[String]) -> Option<String> {
         return Some("本次计划没有必验用例".into());
     }
     // 独立扫描和流程的叠加是隐式重复。两个命名流程可有意重复访问同一用例。
-    let standalone: BTreeSet<_> = stages.iter().filter(|s| s.kind == StageKind::Cases)
-        .flat_map(|s| &s.cases).filter(|c| c.may_write && !c.skipped).map(|c| c.file.as_str()).collect();
+    let standalone: BTreeSet<_> = stages
+        .iter()
+        .filter(|s| s.kind == StageKind::Cases)
+        .flat_map(|s| &s.cases)
+        .filter(|c| c.may_write && !c.skipped)
+        .map(|c| c.file.as_str())
+        .collect();
     let mut duplicates = BTreeSet::new();
-    for stage in stages.iter().filter(|s| matches!(s.kind, StageKind::Workflow(_))) {
+    for stage in stages
+        .iter()
+        .filter(|s| matches!(s.kind, StageKind::Workflow(_)))
+    {
         for case in stage.cases.iter().filter(|c| c.may_write && !c.skipped) {
             if standalone.contains(case.file.as_str()) {
                 duplicates.insert(case.file.as_str());
@@ -344,20 +416,43 @@ pub fn preview(root: &Path, env: Option<&str>, selection: &Selection) -> Result<
     let (project, env, stages) = plan_with(root, env, selection)?;
     let missing_cases = missing_cases(&stages, selection)?;
     let issues = validate_all(root, &env, &project, selection.workflow.as_deref())?;
-    let blocked = validation_blocker(&issues, &env).or_else(|| plan_blocker(&stages, &missing_cases));
-    Ok(PlanReport { env, stages, missing_cases, blocked, issues: issues.iter().map(IssueReport::from).collect() })
+    let blocked =
+        validation_blocker(&issues, &env).or_else(|| plan_blocker(&stages, &missing_cases));
+    Ok(PlanReport {
+        env,
+        stages,
+        missing_cases,
+        blocked,
+        issues: issues.iter().map(IssueReport::from).collect(),
+    })
 }
 
-pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(StagePhase<'_>)) -> Result<VerifyOutcome> {
+pub fn run(
+    spec: &VerifySpec,
+    hook: Option<EventHook>,
+    mut on_stage: impl FnMut(StagePhase<'_>),
+) -> Result<VerifyOutcome> {
     let (project, env, stages) = plan_with(&spec.root, spec.env.as_deref(), &spec.selection)?;
     let missing = missing_cases(&stages, &spec.selection)?;
     let plan_problem = plan_blocker(&stages, &missing);
     let mut coverage = VerificationCoverage {
-        required: missing.len() + stages.iter().flat_map(|s| &s.cases).filter(|c| c.required).count(),
+        required: missing.len()
+            + stages
+                .iter()
+                .flat_map(|s| &s.cases)
+                .filter(|c| c.required)
+                .count(),
         checked: 0,
-        unverified: missing.into_iter().map(|file| UnverifiedCase {
-            name: file.clone(), file, stage: String::new(), user: None, reason: UnverifiedReason::NotSelected,
-        }).collect(),
+        unverified: missing
+            .into_iter()
+            .map(|file| UnverifiedCase {
+                name: file.clone(),
+                file,
+                stage: String::new(),
+                user: None,
+                reason: UnverifiedReason::NotSelected,
+            })
+            .collect(),
     };
     let total = stages.len();
 
@@ -371,7 +466,10 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
         Arc::new(move |ev: &RunEvent| {
             if !matches!(
                 ev,
-                RunEvent::RunStarted { .. } | RunEvent::RunFinished { .. } | RunEvent::StepStarted { .. } | RunEvent::StepFinished { .. }
+                RunEvent::RunStarted { .. }
+                    | RunEvent::RunFinished { .. }
+                    | RunEvent::StepStarted { .. }
+                    | RunEvent::StepFinished { .. }
             ) {
                 h(ev)
             }
@@ -406,9 +504,12 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
         }
         on_stage(StagePhase::Started(stage));
         let base = match &stage.kind {
-            StageKind::Workflow(key) if stage.reuse_dependencies => workflow::needs_closure(&project, key)
-                .ok().map(|c| c.into_iter().collect::<BTreeSet<_>>())
-                .and_then(|c| bases.iter().find(|b| b.satisfied == c).cloned()),
+            StageKind::Workflow(key) if stage.reuse_dependencies => {
+                workflow::needs_closure(&project, key)
+                    .ok()
+                    .map(|c| c.into_iter().collect::<BTreeSet<_>>())
+                    .and_then(|c| bases.iter().find(|b| b.satisfied == c).cloned())
+            }
             _ => None,
         };
         let skip = stage.skip.as_deref().or_else(|| {
@@ -430,21 +531,44 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
         let mut ran: Vec<CaseResult> = vec![];
         let status = match &stage.kind {
             StageKind::Validate => {
-                match validate_all(&spec.root, &env, &project, spec.selection.workflow.as_deref()) {
+                match validate_all(
+                    &spec.root,
+                    &env,
+                    &project,
+                    spec.selection.workflow.as_deref(),
+                ) {
                     Ok(found) => {
                         issues = found;
-                        on_stage(StagePhase::Finished(stage, &StageOutcome::Validated(&issues)));
-                        blocked = validation_blocker(&issues, &env).or_else(|| plan_problem.clone());
-                        if blocked.is_some() { StepStatus::Failed } else { StepStatus::Passed }
+                        on_stage(StagePhase::Finished(
+                            stage,
+                            &StageOutcome::Validated(&issues),
+                        ));
+                        blocked =
+                            validation_blocker(&issues, &env).or_else(|| plan_problem.clone());
+                        if blocked.is_some() {
+                            StepStatus::Failed
+                        } else {
+                            StepStatus::Passed
+                        }
                     }
                     Err(e) => block(&mut blocked, stage, &mut on_stage, format!("{e:#}")),
                 }
             }
             StageKind::Cases => {
-                let req = RunRequest { env: Some(env.clone()), output: spec.output.clone(), ..Default::default() };
-                let mut s = req.to_spec(&spec.root, &spec.source, spec.send_mode, spec.cancel.clone());
+                let req = RunRequest {
+                    env: Some(env.clone()),
+                    output: spec.output.clone(),
+                    ..Default::default()
+                };
+                let mut s = req.to_spec(
+                    &spec.root,
+                    &spec.source,
+                    spec.send_mode,
+                    spec.cancel.clone(),
+                );
                 s.record_history = false;
-                s.opts.artifacts = Some(history::artifacts_for(&spec.root, &id, spec.record_history));
+                s.opts.artifacts =
+                    Some(history::artifacts_for(&spec.root, &id, spec.record_history));
                 match session::run(&s, inner_hook.clone(), |_, _, _| {}) {
                     Ok(o) => {
                         notices.extend(o.notices);
@@ -471,7 +595,9 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
                 };
                 match workflow::run(&ws, inner_hook.clone(), |_| {}) {
                     Ok(o) => {
-                        if !o.base.satisfied.is_empty() && !bases.iter().any(|b| b.satisfied == o.base.satisfied) {
+                        if !o.base.satisfied.is_empty()
+                            && !bases.iter().any(|b| b.satisfied == o.base.satisfied)
+                        {
                             bases.push(o.base);
                         }
                         notices.extend(o.notices);
@@ -484,9 +610,18 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
         };
         let before = coverage.unverified.len();
         check_coverage(&mut coverage, stage, &ran);
-        let status = if coverage.unverified.len() > before { StepStatus::Failed } else { status };
+        let status = if coverage.unverified.len() > before {
+            StepStatus::Failed
+        } else {
+            status
+        };
         let report = step_report(stage, &ran, status);
-        emit(RunEvent::StepFinished { index: stage.index, passed: report.passed, failed: report.failed, skipped: report.skipped });
+        emit(RunEvent::StepFinished {
+            index: stage.index,
+            passed: report.passed,
+            failed: report.failed,
+            skipped: report.skipped,
+        });
         steps.push(report);
         results.extend(ran);
     }
@@ -518,21 +653,53 @@ pub fn run(spec: &VerifySpec, hook: Option<EventHook>, mut on_stage: impl FnMut(
     report.coverage = Some(coverage);
     report.compare = history::compare(&baseline, &report);
     if let Some(c) = report.compare.as_mut() {
-        c.flaky = history::flaky(&spec.root, &env, &RunReport::new(&results, false, report.meta.clone()));
+        c.flaky = history::flaky(
+            &spec.root,
+            &env,
+            &RunReport::new(&results, false, report.meta.clone()),
+        );
     }
-    let history_path = if spec.record_history { history::save(&spec.root, &report).ok() } else { None };
-    emit(RunEvent::RunFinished { report: report.clone() });
-    Ok(VerifyOutcome { env, stages, issues, results, report, notices, blocked, history_path })
+    let history_path = if spec.record_history {
+        history::save(&spec.root, &report).ok()
+    } else {
+        None
+    };
+    emit(RunEvent::RunFinished {
+        report: report.clone(),
+    });
+    Ok(VerifyOutcome {
+        env,
+        stages,
+        issues,
+        results,
+        report,
+        notices,
+        blocked,
+        history_path,
+    })
 }
 
 /// 校验：范围见 validate::project_scope（固定在其他环境的流程本次不校验）
-fn validate_all(root: &Path, env: &str, project: &Project, selected: Option<&str>) -> Result<Vec<ValidationIssue>> {
-    let Some(key) = selected else { return validate::validate_paths(&validate::project_scope(root, env), env) };
+fn validate_all(
+    root: &Path,
+    env: &str,
+    project: &Project,
+    selected: Option<&str>,
+) -> Result<Vec<ValidationIssue>> {
+    let Some(key) = selected else {
+        return validate::validate_paths(&validate::project_scope(root, env), env);
+    };
     let mut keys: BTreeSet<_> = workflow::needs_closure(project, key)?.into_iter().collect();
     keys.insert(key.to_string());
     let mut paths = BTreeSet::from_iter(discover::project_file(root));
     for key in &keys {
-        paths.extend(project.workflows[key].steps.iter().map(|step| root.join(&step.run)).filter(|p| p.exists()));
+        paths.extend(
+            project.workflows[key]
+                .steps
+                .iter()
+                .map(|step| root.join(&step.run))
+                .filter(|p| p.exists()),
+        );
     }
     validate::validate_selected(&paths.into_iter().collect::<Vec<_>>(), env, Some(&keys))
 }
@@ -545,24 +712,40 @@ fn validation_blocker(issues: &[ValidationIssue], env: &str) -> Option<String> {
 fn check_coverage(coverage: &mut VerificationCoverage, stage: &Stage, results: &[CaseResult]) {
     let mut observed = BTreeMap::<_, VecDeque<_>>::new();
     for r in results {
-        observed.entry((r.rel.as_str(), r.name.as_str())).or_default().push_back(r);
+        observed
+            .entry((r.rel.as_str(), r.name.as_str()))
+            .or_default()
+            .push_back(r);
     }
     for case in stage.cases.iter().filter(|c| c.required) {
-        let result = observed.get_mut(&(case.file.as_str(), case.name.as_str())).and_then(VecDeque::pop_front);
+        let result = observed
+            .get_mut(&(case.file.as_str(), case.name.as_str()))
+            .and_then(VecDeque::pop_front);
         let reason = match result {
             None => UnverifiedReason::NotRun,
             Some(r) if r.skipped => UnverifiedReason::Skipped,
             Some(r) if r.error.is_some() && r.tests.is_empty() => UnverifiedReason::ExecutionError,
             Some(r) if r.tests.is_empty() => UnverifiedReason::NoAssertion,
-            Some(_) => { coverage.checked += 1; continue; }
+            Some(_) => {
+                coverage.checked += 1;
+                continue;
+            }
         };
         coverage.unverified.push(UnverifiedCase {
-            file: case.file.clone(), name: case.name.clone(), stage: stage.label.clone(), user: case.user.clone(), reason,
+            file: case.file.clone(),
+            name: case.name.clone(),
+            stage: stage.label.clone(),
+            user: case.user.clone(),
+            reason,
         });
     }
 }
 
-fn finished_ran(stage: &Stage, ran: &[CaseResult], on_stage: &mut impl FnMut(StagePhase<'_>)) -> StepStatus {
+fn finished_ran(
+    stage: &Stage,
+    ran: &[CaseResult],
+    on_stage: &mut impl FnMut(StagePhase<'_>),
+) -> StepStatus {
     on_stage(StagePhase::Finished(stage, &StageOutcome::Ran(ran)));
     if ran.iter().any(|r| !r.passed() && !r.skipped) {
         StepStatus::Failed
@@ -571,9 +754,18 @@ fn finished_ran(stage: &Stage, ran: &[CaseResult], on_stage: &mut impl FnMut(Sta
     }
 }
 
-fn block(blocked: &mut Option<String>, stage: &Stage, on_stage: &mut impl FnMut(StagePhase<'_>), why: String) -> StepStatus {
+fn block(
+    blocked: &mut Option<String>,
+    stage: &Stage,
+    on_stage: &mut impl FnMut(StagePhase<'_>),
+    why: String,
+) -> StepStatus {
     on_stage(StagePhase::Finished(stage, &StageOutcome::Error(&why)));
-    *blocked = Some(if why.starts_with(&stage.label) { why } else { format!("{}：{why}", stage.label) });
+    *blocked = Some(if why.starts_with(&stage.label) {
+        why
+    } else {
+        format!("{}：{why}", stage.label)
+    });
     StepStatus::Failed
 }
 
@@ -590,4 +782,3 @@ fn step_report(stage: &Stage, results: &[CaseResult], status: StepStatus) -> Ste
         skipped: results.iter().filter(|r| r.skipped).count(),
     }
 }
-

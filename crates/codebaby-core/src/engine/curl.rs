@@ -37,7 +37,11 @@ impl CurlTransport {
         match (&req.proxy, req.proxy.route_url(&req.url)) {
             (ProxyPolicy::On(_), Some(p)) => {
                 // 账号密码不进命令（命令会被复制、贴进对话）
-                let shown = if p.user.is_some() { super::proxy::redact(&p.url()) } else { p.url() };
+                let shown = if p.user.is_some() {
+                    super::proxy::redact(&p.url())
+                } else {
+                    p.url()
+                };
                 argv.extend(["-x".into(), shown, "--noproxy".into(), p.curl_no_proxy()]);
             }
             (ProxyPolicy::Off, _) => argv.extend(["--noproxy".into(), "*".into()]),
@@ -54,7 +58,11 @@ impl CurlTransport {
             argv.push("-F".into());
             argv.push(match &part.value {
                 PartValue::Text(v) => format!("{}={v}", part.name),
-                PartValue::File { path, filename, content_type } => {
+                PartValue::File {
+                    path,
+                    filename,
+                    content_type,
+                } => {
                     let mut s = format!("{}=@{}", part.name, path.display());
                     if let Some(t) = content_type {
                         s.push_str(&format!(";type={t}"));
@@ -66,7 +74,11 @@ impl CurlTransport {
                 }
             });
         }
-        if let Some(b) = req.body.as_ref().filter(|b| !b.is_empty() && req.multipart.is_empty()) {
+        if let Some(b) = req
+            .body
+            .as_ref()
+            .filter(|b| !b.is_empty() && req.multipart.is_empty())
+        {
             argv.push("--data-raw".into());
             argv.push(b.clone());
         }
@@ -99,7 +111,9 @@ thread_local! {
 }
 
 fn perform_once(req: &ResolvedRequest) -> Result<Response> {
-    let mut easy = EASY.with(|c| c.borrow_mut().take()).unwrap_or_else(curl::easy::Easy::new);
+    let mut easy = EASY
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_else(curl::easy::Easy::new);
     easy.reset();
     let out = perform_with(&mut easy, req);
     EASY.with(|c| *c.borrow_mut() = Some(easy));
@@ -107,7 +121,8 @@ fn perform_once(req: &ResolvedRequest) -> Result<Response> {
 }
 
 fn perform_with(easy: &mut curl::easy::Easy, req: &ResolvedRequest) -> Result<Response> {
-    easy.url(&req.url).with_context(|| format!("非法 URL: {}", req.url))?;
+    easy.url(&req.url)
+        .with_context(|| format!("非法 URL: {}", req.url))?;
     easy.timeout(Duration::from_millis(req.timeout_ms.max(1)))?;
     easy.connect_timeout(Duration::from_secs(10))?;
     // 代理由 codebaby 统一判定（跟随系统时含 macOS 系统代理设置），不让 libcurl 再读环境变量
@@ -141,7 +156,11 @@ fn perform_with(easy: &mut curl::easy::Easy, req: &ResolvedRequest) -> Result<Re
                 PartValue::Text(v) => {
                     p.contents(v.as_bytes());
                 }
-                PartValue::File { path, filename, content_type } => {
+                PartValue::File {
+                    path,
+                    filename,
+                    content_type,
+                } => {
                     if !path.is_file() {
                         anyhow::bail!("上传文件不存在: {}", path.display());
                     }
@@ -154,7 +173,8 @@ fn perform_with(easy: &mut curl::easy::Easy, req: &ResolvedRequest) -> Result<Re
                     }
                 }
             }
-            p.add().map_err(|e| anyhow::anyhow!("multipart 字段 {} 无效: {e}", part.name))?;
+            p.add()
+                .map_err(|e| anyhow::anyhow!("multipart 字段 {} 无效: {e}", part.name))?;
         }
         easy.httppost(form)?;
         if req.method != "POST" {
@@ -195,9 +215,9 @@ fn perform_with(easy: &mut curl::easy::Easy, req: &ResolvedRequest) -> Result<Re
                 true
             })
             .context("注册 header 回调失败")?;
-        transfer
-            .perform()
-            .map_err(|e| anyhow::anyhow!("{}", explain_with_proxy(req, e.code(), e.description())))?;
+        transfer.perform().map_err(|e| {
+            anyhow::anyhow!("{}", explain_with_proxy(req, e.code(), e.description()))
+        })?;
     }
 
     let status = easy.response_code()? as u16;
@@ -216,7 +236,9 @@ fn perform_with(easy: &mut curl::easy::Easy, req: &ResolvedRequest) -> Result<Re
 
 /// 经代理时，代理本身的问题（连不上、认证失败）要说是代理，而不是被测服务
 fn explain_with_proxy(req: &ResolvedRequest, code: u32, raw: &str) -> String {
-    let Some(p) = req.proxy.route_url(&req.url) else { return explain_transport_error(code, raw, &req.url, req.timeout_ms, req.insecure) };
+    let Some(p) = req.proxy.route_url(&req.url) else {
+        return explain_transport_error(code, raw, &req.url, req.timeout_ms, req.insecure);
+    };
     let p = &p;
     let shown = p.display();
     match code {
@@ -231,7 +253,13 @@ fn explain_with_proxy(req: &ResolvedRequest, code: u32, raw: &str) -> String {
 }
 
 /// 传输层错误 → 人话：先说发生了什么、该查什么，括号里保留 curl 错误码与原文便于排查
-pub fn explain_transport_error(code: u32, raw: &str, url: &str, timeout_ms: u64, insecure: bool) -> String {
+pub fn explain_transport_error(
+    code: u32,
+    raw: &str,
+    url: &str,
+    timeout_ms: u64,
+    insecure: bool,
+) -> String {
     let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
     let rest = &url[scheme_end..];
     let host_port = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
@@ -281,8 +309,13 @@ mod tests {
     #[test]
     fn transport_errors_read_like_advice() {
         let e = |code, url| explain_transport_error(code, "x", url, 3000, false);
-        assert_eq!(e(7, "http://127.0.0.1:18087/api?a=1"), "连不上 127.0.0.1:18087：服务没有启动，或端口 / baseUrl 不对（curl 7：x）");
-        assert!(e(6, "https://u:p@api.test.example/v1").starts_with("找不到主机 api.test.example："));
+        assert_eq!(
+            e(7, "http://127.0.0.1:18087/api?a=1"),
+            "连不上 127.0.0.1:18087：服务没有启动，或端口 / baseUrl 不对（curl 7：x）"
+        );
+        assert!(
+            e(6, "https://u:p@api.test.example/v1").starts_with("找不到主机 api.test.example：")
+        );
         assert!(e(28, "http://h/x").starts_with("3000 ms 内没有完成"));
         assert!(e(60, "https://h/x").contains("insecure: true"));
         assert!(!explain_transport_error(35, "x", "https://h/x", 1, true).contains("insecure"));
@@ -293,10 +326,22 @@ mod tests {
     /// 真实连接一个没有服务的端口：报错直接说「连不上」
     #[test]
     fn refused_connection_is_explained() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let req = ResolvedRequest { method: "GET".into(), url: format!("http://127.0.0.1:{port}/x"), timeout_ms: 2000, ..Default::default() };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let req = ResolvedRequest {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/x"),
+            timeout_ms: 2000,
+            ..Default::default()
+        };
         let err = CurlTransport.execute(&req).unwrap_err().to_string();
-        assert!(err.starts_with(&format!("连不上 127.0.0.1:{port}")), "{err}");
+        assert!(
+            err.starts_with(&format!("连不上 127.0.0.1:{port}")),
+            "{err}"
+        );
     }
 
     use super::*;
@@ -327,7 +372,12 @@ mod tests {
     #[test]
     fn compile_get_has_no_body() {
         let t = CurlTransport::new();
-        let req = ResolvedRequest { method: "GET".into(), url: "http://x/y".into(), timeout_ms: 1500, ..Default::default() };
+        let req = ResolvedRequest {
+            method: "GET".into(),
+            url: "http://x/y".into(),
+            timeout_ms: 1500,
+            ..Default::default()
+        };
         let inv = t.compile(&req).unwrap();
         assert!(inv.argv.contains(&"--max-time".to_string()));
         assert!(inv.argv.contains(&"2".to_string()));
@@ -350,9 +400,22 @@ mod tests {
             cmd,
             r#"curl -sS --max-time 30 -X POST 'http://x/api?a=1&b=2' -H 'Content-Type: application/json' --data-raw '{"name":"O'\''Brien"}'"#
         );
-        let out = std::process::Command::new("sh").args(["-c", &format!("printf '%s\n' {}", cmd.trim_start_matches("curl "))]).output().unwrap();
-        let args: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
-        assert!(args.contains(&"http://x/api?a=1&b=2".to_string()) && args.contains(&r#"{"name":"O'Brien"}"#.to_string()), "{args:?}");
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("printf '%s\n' {}", cmd.trim_start_matches("curl ")),
+            ])
+            .output()
+            .unwrap();
+        let args: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+        assert!(
+            args.contains(&"http://x/api?a=1&b=2".to_string())
+                && args.contains(&r#"{"name":"O'Brien"}"#.to_string()),
+            "{args:?}"
+        );
     }
 
     #[test]
@@ -361,15 +424,27 @@ mod tests {
             method: "POST".into(),
             url: "http://x/upload".into(),
             multipart: vec![
-                super::super::FormPart { name: "title".into(), value: PartValue::Text("报告".into()) },
+                super::super::FormPart {
+                    name: "title".into(),
+                    value: PartValue::Text("报告".into()),
+                },
                 super::super::FormPart {
                     name: "file".into(),
-                    value: PartValue::File { path: "/tmp/a.png".into(), filename: None, content_type: Some("image/png".into()) },
+                    value: PartValue::File {
+                        path: "/tmp/a.png".into(),
+                        filename: None,
+                        content_type: Some("image/png".into()),
+                    },
                 },
             ],
             ..Default::default()
         };
         let inv = CurlTransport::new().compile(&req).unwrap();
-        assert!(inv.shell().ends_with("-F 'title=报告' -F 'file=@/tmp/a.png;type=image/png'"), "{}", inv.shell());
+        assert!(
+            inv.shell()
+                .ends_with("-F 'title=报告' -F 'file=@/tmp/a.png;type=image/png'"),
+            "{}",
+            inv.shell()
+        );
     }
 }

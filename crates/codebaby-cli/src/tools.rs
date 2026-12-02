@@ -3,10 +3,18 @@
 use super::*;
 
 /// gRPC 用例：尽量取到请求骨架（反射 / .proto），取不到就写空消息并说明原因
-pub(crate) fn new_grpc_case(dir: &str, name: &str, method: &str, target: Option<&str>, env: Option<&str>) -> anyhow::Result<PathBuf> {
+pub(crate) fn new_grpc_case(
+    dir: &str,
+    name: &str,
+    method: &str,
+    target: Option<&str>,
+    env: Option<&str>,
+) -> anyhow::Result<PathBuf> {
     let target = target.unwrap_or("{{grpcTarget}}");
     let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-    let template = match session::project_root(&abs).or_else(|| session::project_root(std::path::Path::new("."))) {
+    let template = match session::project_root(&abs)
+        .or_else(|| session::project_root(std::path::Path::new(".")))
+    {
         Some(root) => {
             let env = session::resolve_env(std::slice::from_ref(&root), env);
             match protocols::grpc_describe(&root, &env, target, method, false) {
@@ -28,17 +36,35 @@ pub(crate) fn cmd_grpc(action: GrpcCmd) -> u8 {
         return err("未找到项目根（codebaby.json）");
     };
     match action {
-        GrpcCmd::List { target, env, insecure, json } => {
+        GrpcCmd::List {
+            target,
+            env,
+            insecure,
+            json,
+        } => {
             let env = session::resolve_env(std::slice::from_ref(&root), env.as_deref());
             match protocols::grpc_methods(&root, &env, &target, insecure) {
                 Ok(methods) if json => {
-                    println!("{}", serde_json::to_string_pretty(&methods).unwrap_or_default());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&methods).unwrap_or_default()
+                    );
                     0
                 }
                 Ok(methods) => {
-                    let w = methods.iter().map(|m| m.method.chars().count()).max().unwrap_or(0);
+                    let w = methods
+                        .iter()
+                        .map(|m| m.method.chars().count())
+                        .max()
+                        .unwrap_or(0);
                     for m in &methods {
-                        println!("{:<w$}  \x1b[2m{} · {} → {}\x1b[0m", m.method, m.kind_label(), m.input_type, m.output_type);
+                        println!(
+                            "{:<w$}  \x1b[2m{} · {} → {}\x1b[0m",
+                            m.method,
+                            m.kind_label(),
+                            m.input_type,
+                            m.output_type
+                        );
                     }
                     if methods.is_empty() {
                         println!("\x1b[2m没有方法\x1b[0m");
@@ -48,19 +74,47 @@ pub(crate) fn cmd_grpc(action: GrpcCmd) -> u8 {
                 Err(e) => err(format!("{e:#}")),
             }
         }
-        GrpcCmd::Describe { method, target, env, insecure, json } => {
+        GrpcCmd::Describe {
+            method,
+            target,
+            env,
+            insecure,
+            json,
+        } => {
             let env = session::resolve_env(std::slice::from_ref(&root), env.as_deref());
             match protocols::grpc_describe(&root, &env, &target, &method, insecure) {
                 Ok(info) if json => {
-                    println!("{}", serde_json::to_string_pretty(&info).unwrap_or_default());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&info).unwrap_or_default()
+                    );
                     0
                 }
                 Ok(info) => {
-                    println!("\x1b[1m{}\x1b[0m \x1b[2m{} · {} → {}\x1b[0m", info.method, info.kind_label(), info.input_type, info.output_type);
-                    let key = if info.client_streaming { "messages" } else { "message" };
-                    let body = if info.client_streaming { serde_json::json!([info.template]) } else { info.template.clone() };
-                    println!("\x1b[2m── 请求消息骨架：粘贴进用例的 \"grpc\": {{ \"{key}\": … }}\x1b[0m");
-                    println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+                    println!(
+                        "\x1b[1m{}\x1b[0m \x1b[2m{} · {} → {}\x1b[0m",
+                        info.method,
+                        info.kind_label(),
+                        info.input_type,
+                        info.output_type
+                    );
+                    let key = if info.client_streaming {
+                        "messages"
+                    } else {
+                        "message"
+                    };
+                    let body = if info.client_streaming {
+                        serde_json::json!([info.template])
+                    } else {
+                        info.template.clone()
+                    };
+                    println!(
+                        "\x1b[2m── 请求消息骨架：粘贴进用例的 \"grpc\": {{ \"{key}\": … }}\x1b[0m"
+                    );
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&body).unwrap_or_default()
+                    );
                     0
                 }
                 Err(e) => err(format!("{e:#}")),
@@ -76,12 +130,30 @@ pub(crate) fn print_snapshot(snap: &protocols::UiSnapshot, json: bool, next: &st
     }
     let (dim, bold, reset) = ("\x1b[2m", "\x1b[1m", "\x1b[0m");
     println!("{bold}{}{reset} {dim}{}{reset}", snap.title, snap.location);
-    let width = |s: &str| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
-    let labels: Vec<String> = snap.elements.iter().map(|e| format!("{}「{}」", e.kind, e.name.chars().take(24).collect::<String>())).collect();
+    let width = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    let labels: Vec<String> = snap
+        .elements
+        .iter()
+        .map(|e| {
+            format!(
+                "{}「{}」",
+                e.kind,
+                e.name.chars().take(24).collect::<String>()
+            )
+        })
+        .collect();
     let w = labels.iter().map(|l| width(l)).max().unwrap_or(10).min(44);
     for (e, label) in snap.elements.iter().zip(&labels) {
         let pad = w.saturating_sub(width(label));
-        let states = if e.states.is_empty() { String::new() } else { format!(" {dim}[{}]{reset}", e.states.join(" ")) };
+        let states = if e.states.is_empty() {
+            String::new()
+        } else {
+            format!(" {dim}[{}]{reset}", e.states.join(" "))
+        };
         println!("  {label}{} {}{states}", " ".repeat(pad), e.locator);
     }
     if snap.elements.is_empty() {
@@ -96,7 +168,13 @@ pub(crate) fn print_snapshot(snap: &protocols::UiSnapshot, json: bool, next: &st
 
 pub(crate) fn cmd_web(action: WebCmd) -> u8 {
     match action {
-        WebCmd::Snapshot { url, env, headed, ocr, json } => {
+        WebCmd::Snapshot {
+            url,
+            env,
+            headed,
+            ocr,
+            json,
+        } => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let root = session::project_root(&cwd);
             let env = session::resolve_env(std::slice::from_ref(&cwd), env.as_deref());
@@ -119,7 +197,11 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
     let rel = match update::latest(&proxy) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            println!("当前 {}；仓库 {} 还没有发布版本", update::CURRENT, update::repo());
+            println!(
+                "当前 {}；仓库 {} 还没有发布版本",
+                update::CURRENT,
+                update::repo()
+            );
             return 0;
         }
         Err(e) => return err(format!("{e:#}")),
@@ -128,7 +210,12 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
         println!("\x1b[32m✓\x1b[0m 已是最新版本 {}", update::CURRENT);
         return 0;
     }
-    println!("有新版本 \x1b[1m{}\x1b[0m（当前 {}）  {}", rel.version, update::CURRENT, rel.page);
+    println!(
+        "有新版本 \x1b[1m{}\x1b[0m（当前 {}）  {}",
+        rel.version,
+        update::CURRENT,
+        rel.page
+    );
     if !rel.notes.is_empty() {
         for l in rel.notes.lines().take(12) {
             println!("  \x1b[2m{l}\x1b[0m");
@@ -138,18 +225,32 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
         return 1;
     }
     let Some(asset) = rel.cli_asset() else {
-        return err(format!("这个系统（{} {}）没有现成的命令行安装包：到 {} 下载，或用 cargo install 从源码安装", std::env::consts::OS, std::env::consts::ARCH, rel.page));
+        return err(format!(
+            "这个系统（{} {}）没有现成的命令行安装包：到 {} 下载，或用 cargo install 从源码安装",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            rel.page
+        ));
     };
     if update::exe_in_app_bundle(&std::env::current_exe().unwrap_or_default()) {
         return upgrade_app_bundle(&rel, &proxy);
     }
-    println!("下载 {}（{:.1} MB）…", asset.name, asset.size as f64 / 1_048_576.0);
+    println!(
+        "下载 {}（{:.1} MB）…",
+        asset.name,
+        asset.size as f64 / 1_048_576.0
+    );
     let dir = std::env::temp_dir().join(format!("codebaby-download-{}", std::process::id()));
-    let result = update::download(&rel, asset, &dir, &proxy).and_then(|archive| update::install_cli(&archive, &rel.version));
+    let result = update::download(&rel, asset, &dir, &proxy)
+        .and_then(|archive| update::install_cli(&archive, &rel.version));
     let _ = std::fs::remove_dir_all(&dir);
     match result {
         Ok(exe) => {
-            println!("\x1b[32m✓\x1b[0m 已升级到 {}：{}", rel.version, exe.display());
+            println!(
+                "\x1b[32m✓\x1b[0m 已升级到 {}：{}",
+                rel.version,
+                exe.display()
+            );
             0
         }
         Err(e) => err(format!("{e:#}")),
@@ -157,10 +258,16 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
 }
 
 /// 命令行在 codebaby.app 里：与桌面端同一套自动更新（下载 → 校验 → 退出后原子替换）；命令行随 App 一起更新
-pub(crate) fn upgrade_app_bundle(rel: &codebaby_core::update::Release, proxy: &codebaby_core::engine::proxy::ProxyPolicy) -> u8 {
+pub(crate) fn upgrade_app_bundle(
+    rel: &codebaby_core::update::Release,
+    proxy: &codebaby_core::engine::proxy::ProxyPolicy,
+) -> u8 {
     use codebaby_core::update_app as ua;
     if let Some(why) = ua::current_app().and_then(|a| ua::self_update_blocker(&a)) {
-        return err(format!("不能自动更新：{why}；或到 {} 手动下载 DMG", rel.page));
+        return err(format!(
+            "不能自动更新：{why}；或到 {} 手动下载 DMG",
+            rel.page
+        ));
     }
     println!("下载并校验 {}（签名 / 团队 / 公证 / 能运行）…", rel.version);
     let pending = match ua::stage(rel, proxy) {
@@ -169,7 +276,9 @@ pub(crate) fn upgrade_app_bundle(rel: &codebaby_core::update::Release, proxy: &c
     };
     // 本进程一退出（以及所有 codebaby 窗口都关掉后）更新程序就会替换；等得久一些，给用户时间退出 App
     if let Err(e) = ua::spawn_apply(&pending, false, 900) {
-        return err(format!("{e:#}（新版本已暂存，下次打开桌面端退出时会自动安装）"));
+        return err(format!(
+            "{e:#}（新版本已暂存，下次打开桌面端退出时会自动安装）"
+        ));
     }
     println!("\x1b[32m✓\x1b[0m {} 已下载并校验。退出所有 codebaby 窗口后会自动替换（15 分钟内），失败会保留当前版本", pending.version);
     0
@@ -178,7 +287,9 @@ pub(crate) fn upgrade_app_bundle(rel: &codebaby_core::update::Release, proxy: &c
 pub(crate) fn cmd_proxy(action: Option<ProxyCmd>) -> u8 {
     use codebaby_core::proxy_setting::{self as ps, Mode};
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Some(root) = session::project_root(&cwd) else { return fatal("不在 codebaby 项目里（没有 codebaby.json）") };
+    let Some(root) = session::project_root(&cwd) else {
+        return fatal("不在 codebaby 项目里（没有 codebaby.json）");
+    };
     let current = match ps::read(&root) {
         Ok(c) => c,
         Err(e) => return fatal(format!("{e:#}")),
@@ -195,7 +306,9 @@ pub(crate) fn cmd_proxy(action: Option<ProxyCmd>) -> u8 {
                     println!("  直连    {}", c.no_proxy.join(", "));
                 }
             }
-            if std::env::var(codebaby_core::engine::proxy::ENV_OVERRIDE).is_ok_and(|v| !v.trim().is_empty()) {
+            if std::env::var(codebaby_core::engine::proxy::ENV_OVERRIDE)
+                .is_ok_and(|v| !v.trim().is_empty())
+            {
                 println!("  \x1b[33m本次被 --proxy / --no-proxy / CODEBABY_PROXY 覆盖\x1b[0m");
             }
             let env = session::resolve_env(std::slice::from_ref(&root), None);
@@ -203,7 +316,10 @@ pub(crate) fn cmd_proxy(action: Option<ProxyCmd>) -> u8 {
                 Ok(policy) => {
                     println!("  生效    {}（环境 {env}）", policy.describe());
                     if let codebaby_core::engine::proxy::ProxyPolicy::On(p) = &policy {
-                        match codebaby_core::engine::proxy::probe(p, std::time::Duration::from_secs(5)) {
+                        match codebaby_core::engine::proxy::probe(
+                            p,
+                            std::time::Duration::from_secs(5),
+                        ) {
                             Ok(()) => println!("  \x1b[32m✓ 代理可连接\x1b[0m"),
                             Err(e) => return err(format!("{e:#}")),
                         }
@@ -217,16 +333,27 @@ pub(crate) fn cmd_proxy(action: Option<ProxyCmd>) -> u8 {
         Some(ProxyCmd::Set { url, bypass }) => {
             let no_proxy = match bypass {
                 Some(b) => ps::parse_no_proxy(&b),
-                None => current.as_ref().map(|c| c.no_proxy.clone()).unwrap_or_default(),
+                None => current
+                    .as_ref()
+                    .map(|c| c.no_proxy.clone())
+                    .unwrap_or_default(),
             };
             ps::build(Mode::On, &url, no_proxy)
         }
         Some(ProxyCmd::On) => match &current {
             Some(c) if !c.url.is_empty() => ps::build(Mode::On, &c.url, c.no_proxy.clone()),
-            _ => Err(anyhow::anyhow!("还没有设置代理地址：codebaby proxy set socks5://主机:端口")),
+            _ => Err(anyhow::anyhow!(
+                "还没有设置代理地址：codebaby proxy set socks5://主机:端口"
+            )),
         },
         Some(ProxyCmd::Off) => {
-            let c = current.clone().unwrap_or(codebaby_core::config::ProxyConfig { enabled: false, url: String::new(), no_proxy: vec![] });
+            let c = current
+                .clone()
+                .unwrap_or(codebaby_core::config::ProxyConfig {
+                    enabled: false,
+                    url: String::new(),
+                    no_proxy: vec![],
+                });
             ps::build(Mode::Off, &c.url, c.no_proxy)
         }
         Some(ProxyCmd::Unset) => Ok(None),
@@ -240,7 +367,10 @@ pub(crate) fn cmd_proxy(action: Option<ProxyCmd>) -> u8 {
     }
     let mode = Mode::of(next.as_ref());
     match &next {
-        Some(c) if mode == Mode::On => println!("✓ 代理已启用：{}（codebaby.json）", codebaby_core::engine::proxy::redact(&c.url)),
+        Some(c) if mode == Mode::On => println!(
+            "✓ 代理已启用：{}（codebaby.json）",
+            codebaby_core::engine::proxy::redact(&c.url)
+        ),
         _ => println!("✓ 代理：{}（codebaby.json）", mode.label()),
     }
     0

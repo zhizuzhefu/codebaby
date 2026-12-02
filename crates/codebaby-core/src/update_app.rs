@@ -23,7 +23,11 @@ static SPAWNED: AtomicBool = AtomicBool::new(false);
 /// 应用级数据目录（与桌面端的最近项目、偏好同目录）
 pub fn app_support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(if cfg!(target_os = "macos") { home.join("Library/Application Support/codebaby") } else { home.join(".config/codebaby") })
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/codebaby")
+    } else {
+        home.join(".config/codebaby")
+    })
 }
 
 fn updates_dir() -> Option<PathBuf> {
@@ -32,7 +36,11 @@ fn updates_dir() -> Option<PathBuf> {
 
 fn log_file() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(if cfg!(target_os = "macos") { home.join("Library/Logs/codebaby-update.log") } else { updates_dir()?.join("update.log") })
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Logs/codebaby-update.log")
+    } else {
+        updates_dir()?.join("update.log")
+    })
 }
 
 fn log(msg: &str) {
@@ -43,7 +51,11 @@ fn log(msg: &str) {
             let _ = std::fs::create_dir_all(d);
         }
         use std::io::Write;
-        if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+        if let Ok(mut h) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(f)
+        {
             let _ = h.write_all(line.as_bytes());
         }
     }
@@ -94,7 +106,9 @@ fn write_json<T: Serialize>(path: Option<PathBuf>, v: &T) {
 /// 待安装的更新：暂存副本还在、版本确实比当前新、被替换的就是当前这个 App 才算数
 pub fn read_pending() -> Option<Pending> {
     let p: Pending = serde_json::from_str(&std::fs::read_to_string(pending_file()?).ok()?).ok()?;
-    let valid = p.staged.join("Contents/Info.plist").is_file() && update::is_newer(&p.version, update::CURRENT) && current_app().as_deref() == Some(p.app.as_path());
+    let valid = p.staged.join("Contents/Info.plist").is_file()
+        && update::is_newer(&p.version, update::CURRENT)
+        && current_app().as_deref() == Some(p.app.as_path());
     valid.then_some(p)
 }
 
@@ -113,7 +127,15 @@ pub fn take_outcome() -> Option<Outcome> {
 }
 
 fn write_outcome(version: &str, ok: bool, message: String) {
-    write_json(outcome_file(), &Outcome { version: version.into(), ok, message, at_ms: crate::history::now_ms() });
+    write_json(
+        outcome_file(),
+        &Outcome {
+            version: version.into(),
+            ok,
+            message,
+            at_ms: crate::history::now_ms(),
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -123,8 +145,12 @@ fn write_outcome(version: &str, ok: bool, message: String) {
 /// 当前进程所在的 .app（从 .app 里启动才有；开发构建没有）
 pub fn current_app() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let app = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app"))?;
-    app.join("Contents/MacOS").is_dir().then(|| app.to_path_buf())
+    let app = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))?;
+    app.join("Contents/MacOS")
+        .is_dir()
+        .then(|| app.to_path_buf())
 }
 
 /// 不能自动更新的原因（None = 可以）。判断在动手之前做，不满足就退回手动下载 DMG
@@ -136,14 +162,19 @@ pub fn self_update_blocker(app: &Path) -> Option<String> {
     if s.contains("/AppTranslocation/") || s.starts_with("/Volumes/") {
         return Some("App 正从下载的压缩包 / DMG 里直接运行：先把它拖进「应用程序」再打开".into());
     }
-    let Some(parent) = app.parent() else { return Some("找不到 App 所在目录".into()) };
+    let Some(parent) = app.parent() else {
+        return Some("找不到 App 所在目录".into());
+    };
     let probe = parent.join(format!(".codebaby-write-test-{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             None
         }
-        Err(_) => Some(format!("没有权限修改 {}：用管理员账号安装，或手动下载 DMG 替换", parent.display())),
+        Err(_) => Some(format!(
+            "没有权限修改 {}：用管理员账号安装，或手动下载 DMG 替换",
+            parent.display()
+        )),
     }
 }
 
@@ -156,22 +187,42 @@ fn staging_path(app: &Path, version: &str) -> PathBuf {
 // ---------------------------------------------------------------------------------------------
 
 fn run(cmd: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(cmd).args(args).stdin(Stdio::null()).output().with_context(|| format!("运行 {cmd} 失败"))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("运行 {cmd} 失败"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     if !out.status.success() {
-        bail!("{cmd} {} 失败：{}", args.join(" "), text.trim().lines().last().unwrap_or_default());
+        bail!(
+            "{cmd} {} 失败：{}",
+            args.join(" "),
+            text.trim().lines().last().unwrap_or_default()
+        );
     }
     Ok(text)
 }
 
 fn plist_value(app: &Path, key: &str) -> Result<String> {
     let plist = app.join("Contents/Info.plist");
-    Ok(run("/usr/bin/plutil", &["-extract", key, "raw", "-o", "-", &plist.to_string_lossy()])?.trim().to_string())
+    Ok(run(
+        "/usr/bin/plutil",
+        &["-extract", key, "raw", "-o", "-", &plist.to_string_lossy()],
+    )?
+    .trim()
+    .to_string())
 }
 
 /// 签名里的团队标识（codesign -dv 输出在 stderr）
 fn team_of(app: &Path) -> Result<String> {
-    let text = run("/usr/bin/codesign", &["-dv", "--verbose=2", &app.to_string_lossy()])?;
+    let text = run(
+        "/usr/bin/codesign",
+        &["-dv", "--verbose=2", &app.to_string_lossy()],
+    )?;
     text.lines()
         .find_map(|l| l.strip_prefix("TeamIdentifier="))
         .map(|t| t.trim().to_string())
@@ -185,17 +236,25 @@ fn verify_bundle(candidate: &Path, version: &str, installed: &Path) -> Result<()
     if got != version {
         bail!("安装包里的版本是 {got}，不是 {version}");
     }
-    let (id_new, id_old) = (plist_value(candidate, "CFBundleIdentifier")?, plist_value(installed, "CFBundleIdentifier")?);
+    let (id_new, id_old) = (
+        plist_value(candidate, "CFBundleIdentifier")?,
+        plist_value(installed, "CFBundleIdentifier")?,
+    );
     if id_new != id_old {
         bail!("安装包的 bundle ID 是 {id_new}，与当前的 {id_old} 不同");
     }
     let path = candidate.to_string_lossy();
-    run("/usr/bin/codesign", &["--verify", "--deep", "--strict", &path]).context("签名校验不通过")?;
+    run(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", &path],
+    )
+    .context("签名校验不通过")?;
     let (team_new, team_old) = (team_of(candidate)?, team_of(installed)?);
     if team_new != team_old {
         bail!("安装包的签名团队是 {team_new}，与当前的 {team_old} 不同，拒绝安装");
     }
-    run("/usr/sbin/spctl", &["--assess", "--type", "execute", &path]).context("系统不认可这个 App（没有通过公证 / Gatekeeper 评估）")?;
+    run("/usr/sbin/spctl", &["--assess", "--type", "execute", &path])
+        .context("系统不认可这个 App（没有通过公证 / Gatekeeper 评估）")?;
     let cli = candidate.join("Contents/MacOS/codebaby");
     if cli.is_file() {
         let shown = run(&cli.to_string_lossy(), &["--version"]).context("新版本无法运行")?;
@@ -225,49 +284,96 @@ impl Drop for Mount {
 /// 下载并校验 DMG，在被替换的 App 旁边准备好完整校验过的新 App；返回待安装信息（同时写进状态文件）。
 /// 失败时已安装的 App 没有任何改动，临时文件也已清理
 pub fn stage(rel: &Release, proxy: &ProxyPolicy) -> Result<Pending> {
-    let app = current_app().ok_or_else(|| anyhow!("当前不是从 .app 里运行的（开发构建），不能自动更新"))?;
+    let app = current_app()
+        .ok_or_else(|| anyhow!("当前不是从 .app 里运行的（开发构建），不能自动更新"))?;
     if let Some(why) = self_update_blocker(&app) {
         bail!("{why}");
     }
     if let Some(p) = read_pending().filter(|p| p.version == rel.version) {
         return Ok(p);
     }
-    let asset = rel.dmg_asset().ok_or_else(|| anyhow!("这个版本没有 DMG 安装包"))?;
-    let work = updates_dir().ok_or_else(|| anyhow!("找不到应用数据目录"))?.join(&rel.version);
+    let asset = rel
+        .dmg_asset()
+        .ok_or_else(|| anyhow!("这个版本没有 DMG 安装包"))?;
+    let work = updates_dir()
+        .ok_or_else(|| anyhow!("找不到应用数据目录"))?
+        .join(&rel.version);
     let _ = std::fs::remove_dir_all(&work);
     let staged = staging_path(&app, &rel.version);
     let partial = app.with_file_name(format!(".codebaby-update-{}.partial", rel.version));
     let result = (|| -> Result<Pending> {
-        log(&format!("下载 {}（{:.1} MB）", asset.name, asset.size as f64 / 1_048_576.0));
+        log(&format!(
+            "下载 {}（{:.1} MB）",
+            asset.name,
+            asset.size as f64 / 1_048_576.0
+        ));
         let dmg = update::download(rel, asset, &work, proxy)?;
         let mnt = work.join("mnt");
         std::fs::create_dir_all(&mnt)?;
         let _ = std::fs::remove_dir_all(&staged);
         let _ = std::fs::remove_dir_all(&partial);
         {
-            run("/usr/bin/hdiutil", &["attach", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-quiet", "-mountpoint", &mnt.to_string_lossy(), &dmg.to_string_lossy()]).context("挂载安装包失败")?;
+            run(
+                "/usr/bin/hdiutil",
+                &[
+                    "attach",
+                    "-nobrowse",
+                    "-readonly",
+                    "-noautoopen",
+                    "-noverify",
+                    "-quiet",
+                    "-mountpoint",
+                    &mnt.to_string_lossy(),
+                    &dmg.to_string_lossy(),
+                ],
+            )
+            .context("挂载安装包失败")?;
             let _mount = Mount(mnt.clone());
-            let name = app.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            let name = app
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
             let src = if mnt.join(&name).is_dir() {
                 mnt.join(&name)
             } else {
-                std::fs::read_dir(&mnt)?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app")).ok_or_else(|| anyhow!("安装包里没有 .app"))?
+                std::fs::read_dir(&mnt)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|e| e == "app"))
+                    .ok_or_else(|| anyhow!("安装包里没有 .app"))?
             };
             // ditto 保留签名、扩展属性与权限
-            run("/usr/bin/ditto", &[&src.to_string_lossy(), &partial.to_string_lossy()]).context("拷出新版本失败（磁盘空间不足？）")?;
+            run(
+                "/usr/bin/ditto",
+                &[&src.to_string_lossy(), &partial.to_string_lossy()],
+            )
+            .context("拷出新版本失败（磁盘空间不足？）")?;
         }
         verify_bundle(&partial, &rel.version, &app)?;
         std::fs::rename(&partial, &staged).context("暂存新版本失败")?;
-        let p = Pending { version: rel.version.clone(), app: app.clone(), staged: staged.clone(), staged_at_ms: crate::history::now_ms() };
+        let p = Pending {
+            version: rel.version.clone(),
+            app: app.clone(),
+            staged: staged.clone(),
+            staged_at_ms: crate::history::now_ms(),
+        };
         write_json(pending_file(), &p);
-        log(&format!("新版本 {} 已下载并校验，暂存在 {}", rel.version, staged.display()));
+        log(&format!(
+            "新版本 {} 已下载并校验，暂存在 {}",
+            rel.version,
+            staged.display()
+        ));
         Ok(p)
     })();
     let _ = std::fs::remove_dir_all(&work);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
         let _ = std::fs::remove_dir_all(&staged);
-        log(&format!("暂存 {} 失败：{:#}", rel.version, result.as_ref().err().unwrap()));
+        log(&format!(
+            "暂存 {} 失败：{:#}",
+            rel.version,
+            result.as_ref().err().unwrap()
+        ));
     }
     result
 }
@@ -279,7 +385,8 @@ pub fn cleanup_stale() {
         if let Some(parent) = app.parent() {
             for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                let stale = (n.starts_with(".codebaby-update-") || n.starts_with(".codebaby-old-")) && keep.as_ref().is_none_or(|k| k.staged != e.path());
+                let stale = (n.starts_with(".codebaby-update-") || n.starts_with(".codebaby-old-"))
+                    && keep.as_ref().is_none_or(|k| k.staged != e.path());
                 if stale {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
@@ -291,7 +398,8 @@ pub fn cleanup_stale() {
             let n = e.file_name().to_string_lossy().to_string();
             // 下载目录（以版本号命名）与用完的更新程序副本
             if e.path().is_dir() || n.starts_with("updater-") {
-                let _ = std::fs::remove_dir_all(e.path()).or_else(|_| std::fs::remove_file(e.path()));
+                let _ =
+                    std::fs::remove_dir_all(e.path()).or_else(|_| std::fs::remove_file(e.path()));
             }
         }
     }
@@ -322,11 +430,21 @@ pub fn spawn_apply(p: &Pending, relaunch: bool, wait_secs: u64) -> Result<()> {
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
         }
         let mut cmd = Command::new(&helper);
-        cmd.args(["__apply-update", "--pid", &std::process::id().to_string(), "--app"])
-            .arg(&p.app)
-            .arg("--staged")
-            .arg(&p.staged)
-            .args(["--version", &p.version, "--wait-secs", &wait_secs.to_string()]);
+        cmd.args([
+            "__apply-update",
+            "--pid",
+            &std::process::id().to_string(),
+            "--app",
+        ])
+        .arg(&p.app)
+        .arg("--staged")
+        .arg(&p.staged)
+        .args([
+            "--version",
+            &p.version,
+            "--wait-secs",
+            &wait_secs.to_string(),
+        ]);
         if relaunch {
             cmd.arg("--relaunch");
         }
@@ -335,8 +453,16 @@ pub fn spawn_apply(p: &Pending, relaunch: bool, wait_secs: u64) -> Result<()> {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().context("启动更新程序失败")?;
-        log(&format!("已交给更新程序：{} → {}（重启 = {relaunch}）", update::CURRENT, p.version));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("启动更新程序失败")?;
+        log(&format!(
+            "已交给更新程序：{} → {}（重启 = {relaunch}）",
+            update::CURRENT,
+            p.version
+        ));
         Ok(())
     })();
     if r.is_err() {
@@ -356,7 +482,12 @@ pub struct ApplyArgs {
 
 /// 属于这个 .app 的运行中进程（可执行文件路径在 app 目录下）
 fn running_under(app: &Path) -> Vec<u32> {
-    let Ok(out) = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output() else { return vec![] };
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+    else {
+        return vec![];
+    };
     let prefix = format!("{}/", app.to_string_lossy());
     let me = std::process::id();
     String::from_utf8_lossy(&out.stdout)
@@ -372,7 +503,10 @@ fn running_under(app: &Path) -> Vec<u32> {
 
 fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill(pid, 0) 只探测进程是否存在，不发送信号
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -383,10 +517,17 @@ fn swap(_: &Path, _: &Path) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let (ca, cb) = (std::ffi::CString::new(a.as_os_str().as_bytes())?, std::ffi::CString::new(b.as_os_str().as_bytes())?);
+    let (ca, cb) = (
+        std::ffi::CString::new(a.as_os_str().as_bytes())?,
+        std::ffi::CString::new(b.as_os_str().as_bytes())?,
+    );
     // SAFETY: 两个以 NUL 结尾的有效路径
     let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
-    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// 更新程序的主体：等退出 → 再校验 → 原子交换 → 复检（不对就换回）→ 清理 / 重启。
@@ -395,13 +536,23 @@ pub fn apply(a: &ApplyArgs) -> Result<()> {
     let lock = updates_dir().map(|d| d.join("apply.lock"));
     if let Some(l) = &lock {
         // 上一个更新程序崩溃留下的陈旧锁（超过 20 分钟）不算数
-        if l.exists() && std::fs::metadata(l).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(1200)) {
+        if l.exists()
+            && std::fs::metadata(l)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|e| e > Duration::from_secs(1200))
+        {
             let _ = std::fs::remove_file(l);
         }
         if let Some(d) = l.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(l) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(l)
+        {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 log("已有另一个更新程序在运行，本次退出");
@@ -415,7 +566,10 @@ pub fn apply(a: &ApplyArgs) -> Result<()> {
         let _ = std::fs::remove_file(l);
     }
     if let Ok(me) = std::env::current_exe() {
-        if me.file_name().is_some_and(|n| n.to_string_lossy().starts_with("updater-")) {
+        if me
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("updater-"))
+        {
             let _ = std::fs::remove_file(me);
         }
     }
@@ -430,14 +584,21 @@ pub fn apply(a: &ApplyArgs) -> Result<()> {
 }
 
 fn apply_locked(a: &ApplyArgs) -> Result<()> {
-    log(&format!("开始更新到 {}：等待 {} 退出", a.version, a.app.display()));
+    log(&format!(
+        "开始更新到 {}：等待 {} 退出",
+        a.version,
+        a.app.display()
+    ));
     let deadline = Instant::now() + Duration::from_secs(a.wait_secs.max(1));
     loop {
         if !pid_alive(a.pid) && running_under(&a.app).is_empty() {
             break;
         }
         if Instant::now() >= deadline {
-            bail!("等待 {} 秒后 App 仍在运行，本次不更新（下次退出时会再试）", a.wait_secs);
+            bail!(
+                "等待 {} 秒后 App 仍在运行，本次不更新（下次退出时会再试）",
+                a.wait_secs
+            );
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -454,7 +615,9 @@ fn apply_locked(a: &ApplyArgs) -> Result<()> {
         Ok(()) => log("已原子交换新旧 App"),
         Err(e) => {
             log(&format!("原子交换不可用（{e}），改用两步改名"));
-            let old = a.app.with_file_name(format!(".codebaby-old-{}.app", std::process::id()));
+            let old = a
+                .app
+                .with_file_name(format!(".codebaby-old-{}.app", std::process::id()));
             std::fs::rename(&a.app, &old).context("移开旧版本失败")?;
             if let Err(e) = std::fs::rename(&a.staged, &a.app) {
                 let _ = std::fs::rename(&old, &a.app);
@@ -475,17 +638,24 @@ fn apply_locked(a: &ApplyArgs) -> Result<()> {
     })();
     if let Err(e) = check {
         let rolled = swap(&leftover, &a.app).or_else(|_| {
-            let broken = a.app.with_file_name(format!(".codebaby-broken-{}.app", std::process::id()));
-            std::fs::rename(&a.app, &broken).and_then(|_| std::fs::rename(&leftover, &a.app)).inspect(|_| {
-                let _ = std::fs::remove_dir_all(&broken);
-            })
+            let broken = a
+                .app
+                .with_file_name(format!(".codebaby-broken-{}.app", std::process::id()));
+            std::fs::rename(&a.app, &broken)
+                .and_then(|_| std::fs::rename(&leftover, &a.app))
+                .inspect(|_| {
+                    let _ = std::fs::remove_dir_all(&broken);
+                })
         });
         match rolled {
             Ok(()) => {
                 let _ = std::fs::remove_dir_all(&leftover);
                 bail!("新版本装好后复检不通过，已换回旧版本：{e:#}");
             }
-            Err(r) => bail!("新版本复检不通过（{e:#}），且还原旧版本失败：{r}；旧版本留在 {}", leftover.display()),
+            Err(r) => bail!(
+                "新版本复检不通过（{e:#}），且还原旧版本失败：{r}；旧版本留在 {}",
+                leftover.display()
+            ),
         }
     }
     let _ = std::fs::remove_dir_all(&leftover);
@@ -493,7 +663,10 @@ fn apply_locked(a: &ApplyArgs) -> Result<()> {
     write_outcome(&a.version, true, format!("已更新到 {}", a.version));
     log(&format!("已更新到 {}", a.version));
     if a.relaunch {
-        let _ = Command::new("/usr/bin/open").arg(&a.app).stdin(Stdio::null()).status();
+        let _ = Command::new("/usr/bin/open")
+            .arg(&a.app)
+            .stdin(Stdio::null())
+            .status();
     }
     Ok(())
 }
@@ -510,7 +683,9 @@ mod tests {
 
     #[test]
     fn translocated_or_dmg_apps_do_not_self_update() {
-        let t = self_update_blocker(Path::new("/private/var/folders/x/AppTranslocation/ABC/d/codebaby.app"));
+        let t = self_update_blocker(Path::new(
+            "/private/var/folders/x/AppTranslocation/ABC/d/codebaby.app",
+        ));
         assert!(t.is_some_and(|m| m.contains("拖进")));
         assert!(self_update_blocker(Path::new("/Volumes/codebaby/codebaby.app")).is_some());
     }

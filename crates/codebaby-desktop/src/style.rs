@@ -1,14 +1,17 @@
 //! 视觉体系：Apple 系统配色（assets/theme.json）+ 画布 / 卡片分层 + HTTP 方法配色。
 //!
 //! 层次：窗口是浅灰画布（标题栏、侧栏、状态栏直接放在画布上），编辑区 / 响应 / 结果是浮在画布上的圆角卡片。
+use codebaby_core::validate::{self, ValidationIssue};
 use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeSet};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{IconName, Sizable as _, WindowExt as _, h_flex};
-use codebaby_core::validate::{self, ValidationIssue};
-use gpui_kit::{AnyElement, App, Axis, Window, ClipboardItem, Div, ElementId, Hsla, IntoElement as _, ParentElement as _, SharedString, Styled as _, div, px, rgb};
+use gpui_kit::component::{h_flex, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeSet};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, rgb, AnyElement, App, Axis, ClipboardItem, Div, ElementId, Hsla, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, Window,
+};
 use std::rc::Rc;
 
 const THEME: &str = include_str!("../assets/theme.json");
@@ -53,7 +56,11 @@ pub fn card(cx: &App) -> Div {
         .bg(cx.theme().background)
         .rounded(px(CARD_RADIUS))
         .border_1()
-        .border_color(if dark { gpui_kit::hsla(0., 0., 1., 0.06) } else { gpui_kit::hsla(0., 0., 0., 0.06) })
+        .border_color(if dark {
+            gpui_kit::hsla(0., 0., 1., 0.06)
+        } else {
+            gpui_kit::hsla(0., 0., 0., 0.06)
+        })
         .shadow_sm()
         .overflow_hidden()
 }
@@ -62,11 +69,41 @@ pub fn card(cx: &App) -> Div {
 pub fn method_color(method: &str, cx: &App) -> Hsla {
     let dark = cx.theme().mode.is_dark();
     let hex = match method.to_ascii_uppercase().as_str() {
-        "GET" => if dark { 0x30d158 } else { 0x1f9d48 },
-        "POST" => if dark { 0xff9f0a } else { 0xd97400 },
-        "PUT" => if dark { 0x409cff } else { 0x0a6fdb },
-        "PATCH" => if dark { 0xbf5af2 } else { 0x9a3fd0 },
-        "DELETE" => if dark { 0xff6961 } else { 0xe0352b },
+        "GET" => {
+            if dark {
+                0x30d158
+            } else {
+                0x1f9d48
+            }
+        }
+        "POST" => {
+            if dark {
+                0xff9f0a
+            } else {
+                0xd97400
+            }
+        }
+        "PUT" => {
+            if dark {
+                0x409cff
+            } else {
+                0x0a6fdb
+            }
+        }
+        "PATCH" => {
+            if dark {
+                0xbf5af2
+            } else {
+                0x9a3fd0
+            }
+        }
+        "DELETE" => {
+            if dark {
+                0xff6961
+            } else {
+                0xe0352b
+            }
+        }
         _ => return cx.theme().muted_foreground,
     };
     rgb(hex).into()
@@ -92,11 +129,23 @@ pub fn gap_handle() -> ResizeHandleRenderer {
         let engaged = !matches!(handle.state(), ResizeHandleState::Idle);
         let horizontal = matches!(handle.axis(), Axis::Horizontal);
         let line = div().flex_none().flex().items_center().justify_center();
-        let line = if horizontal { line.w(px(1.)).h_full() } else { line.h(px(1.)).w_full() };
+        let line = if horizontal {
+            line.w(px(1.)).h_full()
+        } else {
+            line.h(px(1.)).w_full()
+        };
         Some(
             line.when(engaged, |line| {
-                let pill = div().flex_none().rounded_full().bg(cx.theme().muted_foreground).opacity(0.5);
-                line.child(if horizontal { pill.w(px(4.)).h(px(36.)) } else { pill.h(px(4.)).w(px(36.)) })
+                let pill = div()
+                    .flex_none()
+                    .rounded_full()
+                    .bg(cx.theme().muted_foreground)
+                    .opacity(0.5);
+                line.child(if horizontal {
+                    pill.w(px(4.)).h(px(36.))
+                } else {
+                    pill.h(px(4.)).w(px(36.))
+                })
             })
             .into_any_element(),
         )
@@ -124,14 +173,24 @@ pub fn push_brief(window: &mut Window, cx: &mut App, note: Notification) {
 /// 等价 CLI 命令按钮：不占版面，悬停看命令、点击复制（每个操作都能在终端 / CI / AI 里原样复现）
 pub fn cli_button(id: impl Into<ElementId>, command: impl Into<SharedString>) -> Button {
     let command: SharedString = command.into();
-    Button::new(id).ghost().xsmall().icon(IconName::SquareTerminal).tooltip(format!("等价命令（点击复制）\n{command}")).on_click(move |_, window, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()));
-        window.push_notification(Notification::success(format!("已复制：{command}")), cx);
-    })
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(IconName::SquareTerminal)
+        .tooltip(format!("等价命令（点击复制）\n{command}"))
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()));
+            window.push_notification(Notification::success(format!("已复制：{command}")), cx);
+        })
 }
 
 /// 校验里的「写法建议」：不影响验收结果，人不用逐条看；能自动改写的由「格式化 / 一键改写」处理，其余复制成修改指令交给 AI
-pub fn style_notice(id: &'static str, issues: &[ValidationIssue], env: &str, cx: &App) -> Option<AnyElement> {
+pub fn style_notice(
+    id: &'static str,
+    issues: &[ValidationIssue],
+    env: &str,
+    cx: &App,
+) -> Option<AnyElement> {
     let style: Vec<&ValidationIssue> = issues.iter().filter(|i| i.is_style()).collect();
     let fixable = style.iter().filter(|i| i.fixable).count();
     let for_ai = style.len() - fixable;
@@ -139,7 +198,10 @@ pub fn style_notice(id: &'static str, issues: &[ValidationIssue], env: &str, cx:
         (0, 0) => return None,
         (k, 0) => format!("另有 {k} 条写法建议，不影响验收结果，可以自动改写"),
         (0, m) => format!("另有 {m} 条写法建议，不影响验收结果，交给 AI 处理"),
-        (k, m) => format!("另有 {} 条写法建议，不影响验收结果：{k} 条可以自动改写，{m} 条交给 AI 处理", k + m),
+        (k, m) => format!(
+            "另有 {} 条写法建议，不影响验收结果：{k} 条可以自动改写，{m} 条交给 AI 处理",
+            k + m
+        ),
     };
     let pending = !validate::ai_brief(issues, env).is_empty();
     let prompt = validate::ai_prompt(issues, env);

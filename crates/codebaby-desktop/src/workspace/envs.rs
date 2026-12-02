@@ -4,20 +4,21 @@ use super::sidebar::menu_item;
 use super::{Center, Target, Workspace};
 use crate::dialogs;
 use crate::style;
+use codebaby_core::envs;
+use codebaby_core::varstore::VarScope;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     tag::Tag,
-    v_flex,
+    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _,
+    div, prelude::FluentBuilder as _, AnyElement, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    Window,
 };
-use codebaby_core::envs;
-use codebaby_core::varstore::VarScope;
 
 impl Workspace {
     pub(super) fn render_env_manager(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -51,7 +52,11 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.new_env(None, window, cx))),
             );
         let body: AnyElement = match list {
-            Err(e) => div().text_sm().text_color(theme.danger).child(format!("{e:#}")).into_any_element(),
+            Err(e) => div()
+                .text_sm()
+                .text_color(theme.danger)
+                .child(format!("{e:#}"))
+                .into_any_element(),
             Ok(list) if list.is_empty() => div()
                 .p_6()
                 .rounded(theme.radius_lg)
@@ -87,7 +92,11 @@ impl Workspace {
                             .gap_3()
                             .when(ix + 1 < count, |row| row.border_b_1().border_color(border))
                             .when(current, |row| row.bg(cx.theme().table_active))
-                            .child(Icon::new(IconName::Globe).small().text_color(if current { cx.theme().primary } else { muted }))
+                            .child(Icon::new(IconName::Globe).small().text_color(if current {
+                                cx.theme().primary
+                            } else {
+                                muted
+                            }))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -96,21 +105,50 @@ impl Workspace {
                                     .child(
                                         h_flex()
                                             .gap_2()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(e.name.clone()))
-                                            .when(current, |h| h.child(Tag::primary().xsmall().child("当前")))
-                                            .when(e.is_default, |h| h.child(Tag::success().outline().xsmall().child("默认")))
-                                            .when(e.error.is_some(), |h| h.child(Tag::danger().outline().xsmall().child("文件有误"))),
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(e.name.clone()),
+                                            )
+                                            .when(current, |h| {
+                                                h.child(Tag::primary().xsmall().child("当前"))
+                                            })
+                                            .when(e.is_default, |h| {
+                                                h.child(
+                                                    Tag::success().outline().xsmall().child("默认"),
+                                                )
+                                            })
+                                            .when(e.error.is_some(), |h| {
+                                                h.child(
+                                                    Tag::danger()
+                                                        .outline()
+                                                        .xsmall()
+                                                        .child("文件有误"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(if e.base_url.is_some() { cx.theme().foreground } else { muted })
+                                            .text_color(if e.base_url.is_some() {
+                                                cx.theme().foreground
+                                            } else {
+                                                muted
+                                            })
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .child(e.base_url.clone().map(|b| format!("baseUrl = {b}")).unwrap_or_else(|| "未设置 baseUrl".into())),
+                                            .child(
+                                                e.base_url
+                                                    .clone()
+                                                    .map(|b| format!("baseUrl = {b}"))
+                                                    .unwrap_or_else(|| "未设置 baseUrl".into()),
+                                            ),
                                     )
-                                    .child(div().text_xs().text_color(muted).child(e.error.clone().unwrap_or_else(|| meta.join(" · ")))),
+                                    .child(div().text_xs().text_color(muted).child(
+                                        e.error.clone().unwrap_or_else(|| meta.join(" · ")),
+                                    )),
                             )
                             .when(!current, |row| {
                                 row.child(
@@ -118,7 +156,9 @@ impl Workspace {
                                         .small()
                                         .outline()
                                         .label("切换到此环境")
-                                        .on_click(cx.listener(move |this, _, window, cx| this.switch_env(n1.clone(), window, cx))),
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch_env(n1.clone(), window, cx)
+                                        })),
                                 )
                             })
                             .when(current, |row| {
@@ -129,7 +169,11 @@ impl Workspace {
                                         .icon(IconName::Settings2)
                                         .label("编辑变量")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open(Target::Vars(Some(VarScope::Env(n2.clone()))), window, cx)
+                                            this.open(
+                                                Target::Vars(Some(VarScope::Env(n2.clone()))),
+                                                window,
+                                                cx,
+                                            )
                                         })),
                                 )
                             })
@@ -138,7 +182,9 @@ impl Workspace {
                                     .small()
                                     .ghost()
                                     .icon(IconName::Ellipsis)
-                                    .dropdown_menu(move |menu, _, _| env_menu(menu, &view, n3.clone(), is_default, current)),
+                                    .dropdown_menu(move |menu, _, _| {
+                                        env_menu(menu, &view, n3.clone(), is_default, current)
+                                    }),
                             )
                     }))
                     .into_any_element()
@@ -152,15 +198,24 @@ impl Workspace {
             .gap_4()
             .child(header)
             .child(body)
-
             .into_any_element()
     }
 
-    pub(super) fn set_default_env(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_default_env(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match envs::set_default(self.project.root(), &name) {
             Ok(()) => {
                 self.reload_files(window, cx);
-                window.push_notification(Notification::success(format!("默认环境：{name}（不带 -e 的命令行运行使用它）")), cx);
+                window.push_notification(
+                    Notification::success(format!(
+                        "默认环境：{name}（不带 -e 的命令行运行使用它）"
+                    )),
+                    cx,
+                );
             }
             Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
         }
@@ -225,33 +280,77 @@ impl Workspace {
 }
 
 /// 环境操作菜单：环境管理页「…」与侧栏右键共用
-pub(super) fn env_menu(menu: PopupMenu, view: &WeakEntity<Workspace>, name: String, is_default: bool, current: bool) -> PopupMenu {
-    let (n1, n2, n3, n4, n5, n6) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
+pub(super) fn env_menu(
+    menu: PopupMenu,
+    view: &WeakEntity<Workspace>,
+    name: String,
+    is_default: bool,
+    current: bool,
+) -> PopupMenu {
+    let (n1, n2, n3, n4, n5, n6) = (
+        name.clone(),
+        name.clone(),
+        name.clone(),
+        name.clone(),
+        name.clone(),
+        name.clone(),
+    );
     let mut menu = menu;
     if !current {
-        menu = menu.item(menu_item(view, "切换到此环境", IconName::Check, move |w, window, cx| w.switch_env(n1.clone(), window, cx)));
+        menu = menu.item(menu_item(
+            view,
+            "切换到此环境",
+            IconName::Check,
+            move |w, window, cx| w.switch_env(n1.clone(), window, cx),
+        ));
     }
     // 只编辑当前环境的变量：别的环境先切换过去
-    let edit_label = if current { "编辑变量" } else { "切换并编辑变量" };
-    menu = menu.item(menu_item(view, edit_label, IconName::Settings2, move |w, window, cx| {
-        w.open(Target::Vars(Some(VarScope::Env(n2.clone()))), window, cx)
-    }));
+    let edit_label = if current {
+        "编辑变量"
+    } else {
+        "切换并编辑变量"
+    };
+    menu = menu.item(menu_item(
+        view,
+        edit_label,
+        IconName::Settings2,
+        move |w, window, cx| w.open(Target::Vars(Some(VarScope::Env(n2.clone()))), window, cx),
+    ));
     if !is_default {
-        menu = menu.item(menu_item(view, "设为默认环境", IconName::Star, move |w, window, cx| w.set_default_env(n3.clone(), window, cx)));
+        menu = menu.item(menu_item(
+            view,
+            "设为默认环境",
+            IconName::Star,
+            move |w, window, cx| w.set_default_env(n3.clone(), window, cx),
+        ));
     }
     menu.separator()
-        .item(menu_item(view, "重命名…", IconName::Replace, move |w, window, cx| w.rename_env(n4.clone(), window, cx)))
-        .item(menu_item(view, "复制为新环境…", IconName::Copy, move |w, window, cx| w.new_env(Some(n5.clone()), window, cx)))
+        .item(menu_item(
+            view,
+            "重命名…",
+            IconName::Replace,
+            move |w, window, cx| w.rename_env(n4.clone(), window, cx),
+        ))
+        .item(menu_item(
+            view,
+            "复制为新环境…",
+            IconName::Copy,
+            move |w, window, cx| w.new_env(Some(n5.clone()), window, cx),
+        ))
         .separator()
         .item(
-            PopupMenuItem::new(if is_default { "删除…（默认环境需先改默认）" } else { "删除…" })
-                .icon(IconName::Delete)
-                .disabled(is_default)
-                .on_click({
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        let _ = view.update(cx, |w, cx| w.delete_env(n6.clone(), window, cx));
-                    }
-                }),
+            PopupMenuItem::new(if is_default {
+                "删除…（默认环境需先改默认）"
+            } else {
+                "删除…"
+            })
+            .icon(IconName::Delete)
+            .disabled(is_default)
+            .on_click({
+                let view = view.clone();
+                move |_, window, cx| {
+                    let _ = view.update(cx, |w, cx| w.delete_env(n6.clone(), window, cx));
+                }
+            }),
         )
 }

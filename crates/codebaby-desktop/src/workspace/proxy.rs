@@ -2,13 +2,13 @@
 //! 读写走 core::proxy_setting，与 `codebaby proxy on / off / unset` 和项目设置里的「代理」同一实现。
 use super::sidebar::menu_item;
 use super::{Target, Workspace};
+use codebaby_core::proxy_setting::{self, Mode};
 use gpui_kit::component::{
-    IconName, WindowExt as _,
     menu::{PopupMenu, PopupMenuItem},
     notification::Notification,
+    IconName, WindowExt as _,
 };
 use gpui_kit::{Context, WeakEntity, Window};
-use codebaby_core::proxy_setting::{self, Mode};
 
 impl Workspace {
     pub(super) fn proxy_mode(&self) -> Mode {
@@ -20,29 +20,47 @@ impl Workspace {
         let cur = self.project.config().proxy.clone();
         let (url, no_proxy) = cur.map(|c| (c.url, c.no_proxy)).unwrap_or_default();
         if mode == Mode::On && url.trim().is_empty() {
-            window.push_notification(Notification::info("先在「项目设置 → 代理」填写代理地址（socks5://主机:端口）"), cx);
+            window.push_notification(
+                Notification::info("先在「项目设置 → 代理」填写代理地址（socks5://主机:端口）"),
+                cx,
+            );
             self.open(Target::Project, window, cx);
             return;
         }
-        let res = proxy_setting::build(mode, &url, no_proxy).and_then(|cfg| proxy_setting::write(self.project.root(), cfg.as_ref()));
+        let res = proxy_setting::build(mode, &url, no_proxy)
+            .and_then(|cfg| proxy_setting::write(self.project.root(), cfg.as_ref()));
         match res {
             Ok(()) => {
                 self.reload_files(window, cx);
-                window.push_notification(Notification::success(format!("代理：{}", mode.label())), cx);
+                window.push_notification(
+                    Notification::success(format!("代理：{}", mode.label())),
+                    cx,
+                );
             }
             Err(e) => window.push_notification(Notification::error(format!("{e:#}")), cx),
         }
     }
 
     /// 「⋯」菜单里的代理模式（勾选当前模式）与代理设置入口
-    pub(super) fn proxy_menu_items(menu: PopupMenu, view: &WeakEntity<Workspace>, mode: Mode) -> PopupMenu {
+    pub(super) fn proxy_menu_items(
+        menu: PopupMenu,
+        view: &WeakEntity<Workspace>,
+        mode: Mode,
+    ) -> PopupMenu {
         let mut menu = menu.separator().item(PopupMenuItem::label("网络代理"));
         for m in [Mode::System, Mode::On, Mode::Off] {
             let view = view.clone();
-            menu = menu.item(PopupMenuItem::new(m.label()).checked(m == mode).on_click(move |_, window, cx| {
-                let _ = view.update(cx, |w, cx| w.set_proxy_mode(m, window, cx));
-            }));
+            menu = menu.item(PopupMenuItem::new(m.label()).checked(m == mode).on_click(
+                move |_, window, cx| {
+                    let _ = view.update(cx, |w, cx| w.set_proxy_mode(m, window, cx));
+                },
+            ));
         }
-        menu.item(menu_item(view, "代理设置…", IconName::Settings2, |w, window, cx| w.open(Target::Project, window, cx)))
+        menu.item(menu_item(
+            view,
+            "代理设置…",
+            IconName::Settings2,
+            |w, window, cx| w.open(Target::Project, window, cx),
+        ))
     }
 }

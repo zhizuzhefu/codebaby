@@ -54,7 +54,12 @@ pub enum ProxyPolicy {
 impl Proxy {
     pub fn parse(url: &str) -> Result<Self> {
         let url = url.trim();
-        let (scheme, rest) = url.split_once("://").ok_or_else(|| anyhow!("代理地址 {} 缺少协议：写 socks5://主机:端口 或 http://主机:端口", redact(url)))?;
+        let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+            anyhow!(
+                "代理地址 {} 缺少协议：写 socks5://主机:端口 或 http://主机:端口",
+                redact(url)
+            )
+        })?;
         let kind = match scheme.to_ascii_lowercase().as_str() {
             "http" => Kind::Http,
             "socks5" | "socks" => Kind::Socks5,
@@ -67,7 +72,9 @@ impl Proxy {
             None => (None, rest),
         };
         let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-            let (h, p) = v6.split_once(']').ok_or_else(|| anyhow!("代理地址 {} 不对", redact(url)))?;
+            let (h, p) = v6
+                .split_once(']')
+                .ok_or_else(|| anyhow!("代理地址 {} 不对", redact(url)))?;
             (h.to_string(), p.strip_prefix(':'))
         } else {
             match hostport.rsplit_once(':') {
@@ -79,7 +86,9 @@ impl Proxy {
             bail!("代理地址 {} 不对：写 socks5://主机:端口", redact(url));
         }
         let port = match port {
-            Some(p) => p.parse().map_err(|_| anyhow!("代理地址 {} 的端口不对", redact(url)))?,
+            Some(p) => p
+                .parse()
+                .map_err(|_| anyhow!("代理地址 {} 的端口不对", redact(url)))?,
             None => 1080,
         };
         let (user, pass) = match auth {
@@ -89,7 +98,14 @@ impl Proxy {
             },
             None => (None, None),
         };
-        Ok(Self { kind, host, port, user, pass, no_proxy: vec![] })
+        Ok(Self {
+            kind,
+            host,
+            port,
+            user,
+            pass,
+            no_proxy: vec![],
+        })
     }
 
     fn scheme(&self) -> &'static str {
@@ -101,7 +117,11 @@ impl Proxy {
     }
 
     fn host_port(&self) -> String {
-        if self.host.contains(':') { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) }
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// 带账号密码的完整地址（交给 libcurl）
@@ -122,7 +142,12 @@ impl Proxy {
     /// 等价 curl 命令的 `--noproxy`（libcurl 的写法：.example.com 匹配子域）
     pub fn curl_no_proxy(&self) -> String {
         let mut list: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
-        list.extend(self.no_proxy.iter().map(|h| h.trim().trim_start_matches("*.").to_string()).filter(|h| !h.is_empty()));
+        list.extend(
+            self.no_proxy
+                .iter()
+                .map(|h| h.trim().trim_start_matches("*.").to_string())
+                .filter(|h| !h.is_empty()),
+        );
         list.join(",")
     }
 }
@@ -144,7 +169,10 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -158,7 +186,13 @@ fn pct_decode(s: &str) -> String {
 
 fn pct_encode(s: &str) -> String {
     s.bytes()
-        .map(|c| if c.is_ascii_alphanumeric() || b"-._~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || b"-._~".contains(&c) {
+                (c as char).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
         .collect()
 }
 
@@ -166,7 +200,12 @@ fn pct_encode(s: &str) -> String {
 pub fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = hp.strip_prefix('[') {
         let (h, p) = rest.split_once(']').unwrap_or((rest, ""));
-        return (h.to_string(), p.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port));
+        return (
+            h.to_string(),
+            p.strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port),
+        );
     }
     match hp.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse().unwrap_or(default_port)),
@@ -176,12 +215,17 @@ pub fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
 
 pub fn is_loopback(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    h == "localhost" || h.ends_with(".localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// noProxy 规则：`*` 全部；`example.com` / `.example.com` / `*.example.com` 含子域；IP；IPv4 网段 `10.0.0.0/8`
 pub fn bypassed(rules: &[String], host: &str) -> bool {
-    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     rules.iter().any(|r| {
         let r = r.trim().to_ascii_lowercase();
         if r.is_empty() {
@@ -191,8 +235,16 @@ pub fn bypassed(rules: &[String], host: &str) -> bool {
             return true;
         }
         if let Some((net, bits)) = r.split_once('/') {
-            if let (Ok(IpAddr::V4(net)), Ok(bits), Ok(IpAddr::V4(ip))) = (net.parse::<IpAddr>(), bits.parse::<u32>(), host.parse::<IpAddr>()) {
-                let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits.min(32)) };
+            if let (Ok(IpAddr::V4(net)), Ok(bits), Ok(IpAddr::V4(ip))) = (
+                net.parse::<IpAddr>(),
+                bits.parse::<u32>(),
+                host.parse::<IpAddr>(),
+            ) {
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits.min(32))
+                };
                 return u32::from(net) & mask == u32::from(ip) & mask;
             }
             return false;
@@ -204,16 +256,28 @@ pub fn bypassed(rules: &[String], host: &str) -> bool {
 
 impl ProxyPolicy {
     /// 项目配置 + 环境变量覆盖 → 规则。`render` 替换 url 里的 {{变量}}
-    pub fn resolve(cfg: Option<&crate::config::ProxyConfig>, render: impl Fn(&str) -> String) -> Result<Self> {
+    pub fn resolve(
+        cfg: Option<&crate::config::ProxyConfig>,
+        render: impl Fn(&str) -> String,
+    ) -> Result<Self> {
         let no_proxy = cfg.map(|c| c.no_proxy.clone()).unwrap_or_default();
-        if let Some(v) = std::env::var(ENV_OVERRIDE).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        if let Some(v) = std::env::var(ENV_OVERRIDE)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
             return match v.to_ascii_lowercase().as_str() {
                 "off" | "none" | "direct" | "0" | "false" => Ok(Self::Off),
                 "env" | "system" => Ok(Self::System),
-                _ => Ok(Self::On(Proxy { no_proxy, ..Proxy::parse(&v).with_context(|| format!("环境变量 {ENV_OVERRIDE}"))? })),
+                _ => Ok(Self::On(Proxy {
+                    no_proxy,
+                    ..Proxy::parse(&v).with_context(|| format!("环境变量 {ENV_OVERRIDE}"))?
+                })),
             };
         }
-        let Some(cfg) = cfg else { return Ok(Self::System) };
+        let Some(cfg) = cfg else {
+            return Ok(Self::System);
+        };
         if !cfg.enabled {
             return Ok(Self::Off);
         }
@@ -224,7 +288,10 @@ impl ProxyPolicy {
         if url.contains("{{") {
             bail!("proxy.url 里的变量没有定义：{}", redact(&url));
         }
-        Ok(Self::On(Proxy { no_proxy, ..Proxy::parse(&url).context("codebaby.json 的 proxy.url")? }))
+        Ok(Self::On(Proxy {
+            no_proxy,
+            ..Proxy::parse(&url).context("codebaby.json 的 proxy.url")?
+        }))
     }
 
     /// 连接 host 用哪个代理（None = 直连）。`tls` 只在跟随系统时用来选 HTTPS / HTTP 代理
@@ -254,20 +321,47 @@ impl ProxyPolicy {
         let hp = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let hp = hp.rsplit_once('@').map(|(_, h)| h).unwrap_or(hp);
         let (host, _) = split_host_port(hp, 0);
-        let tls = matches!(scheme.to_ascii_lowercase().as_str(), "https" | "wss" | "grpcs");
+        let tls = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "wss" | "grpcs"
+        );
         self.route(&host, tls)
     }
 
     /// 跟随系统时代理从哪来（给人看）
     fn system_source(&self) -> String {
         if let Some((name, url, _)) = env_proxy(true).or_else(|| env_proxy(false)) {
-            return format!("跟随系统：环境变量 {name}（{}）", Proxy::parse(&url).map(|p| p.display()).unwrap_or_else(|_| redact(&url)));
+            return format!(
+                "跟随系统：环境变量 {name}（{}）",
+                Proxy::parse(&url)
+                    .map(|p| p.display())
+                    .unwrap_or_else(|_| redact(&url))
+            );
         }
         let sys = system_settings();
-        let found: Vec<String> = [("HTTP", &sys.http, Kind::Http), ("HTTPS", &sys.https, Kind::Http), ("SOCKS", &sys.socks, Kind::Socks5h)]
-            .into_iter()
-            .filter_map(|(label, hp, kind)| hp.as_ref().map(|(h, p)| format!("{label} {}", Proxy { kind, host: h.clone(), port: *p, user: None, pass: None, no_proxy: vec![] }.display())))
-            .collect();
+        let found: Vec<String> = [
+            ("HTTP", &sys.http, Kind::Http),
+            ("HTTPS", &sys.https, Kind::Http),
+            ("SOCKS", &sys.socks, Kind::Socks5h),
+        ]
+        .into_iter()
+        .filter_map(|(label, hp, kind)| {
+            hp.as_ref().map(|(h, p)| {
+                format!(
+                    "{label} {}",
+                    Proxy {
+                        kind,
+                        host: h.clone(),
+                        port: *p,
+                        user: None,
+                        pass: None,
+                        no_proxy: vec![]
+                    }
+                    .display()
+                )
+            })
+        })
+        .collect();
         match (found.is_empty(), sys.pac) {
             (false, _) => format!("跟随系统：系统代理设置（{}）", found.join(" · ")),
             (true, true) => "跟随系统：系统使用 PAC 自动配置，codebaby 暂不支持，按直连处理（Web 用例的浏览器仍按 PAC）".into(),
@@ -281,7 +375,11 @@ impl ProxyPolicy {
             Self::System => self.system_source(),
             Self::Off => "已禁用（全部直连）".into(),
             Self::On(p) => {
-                let extra = if p.no_proxy.is_empty() { String::new() } else { format!("，{} 直连", p.no_proxy.join(" / ")) };
+                let extra = if p.no_proxy.is_empty() {
+                    String::new()
+                } else {
+                    format!("，{} 直连", p.no_proxy.join(" / "))
+                };
                 format!("{}{extra}", p.display())
             }
         }
@@ -289,19 +387,43 @@ impl ProxyPolicy {
 }
 
 fn env_var(names: &[&'static str]) -> Option<(&'static str, String)> {
-    names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()).map(|v| (*n, v)))
+    names.iter().find_map(|n| {
+        std::env::var(n)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (*n, v))
+    })
 }
 
 fn env_proxy_set() -> bool {
-    env_var(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]).is_some()
+    env_var(&[
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ])
+    .is_some()
 }
 
 /// 环境变量里的代理：(变量名, 地址, NO_PROXY)
 fn env_proxy(tls: bool) -> Option<(&'static str, String, Vec<String>)> {
-    let (name, url) = if tls { env_var(&["https_proxy", "HTTPS_PROXY"]) } else { env_var(&["http_proxy", "HTTP_PROXY"]) }.or_else(|| env_var(&["all_proxy", "ALL_PROXY"]))?;
-    let no = env_var(&["no_proxy", "NO_PROXY"]).map(|(_, v)| v.split(',').map(String::from).collect()).unwrap_or_default();
+    let (name, url) = if tls {
+        env_var(&["https_proxy", "HTTPS_PROXY"])
+    } else {
+        env_var(&["http_proxy", "HTTP_PROXY"])
+    }
+    .or_else(|| env_var(&["all_proxy", "ALL_PROXY"]))?;
+    let no = env_var(&["no_proxy", "NO_PROXY"])
+        .map(|(_, v)| v.split(',').map(String::from).collect())
+        .unwrap_or_default();
     // 环境变量里常见不带协议的 host:port，按 http 代理理解
-    let url = if url.contains("://") { url } else { format!("http://{url}") };
+    let url = if url.contains("://") {
+        url
+    } else {
+        format!("http://{url}")
+    };
     Some((name, url, no))
 }
 
@@ -321,7 +443,9 @@ pub struct SystemSettings {
 impl SystemSettings {
     fn route(&self, host: &str, tls: bool) -> Option<Proxy> {
         let simple = !host.contains('.') && !host.contains(':');
-        if (simple && (self.exclude_simple || self.exceptions.iter().any(|e| e == "<local>"))) || bypassed(&self.exceptions, host) {
+        if (simple && (self.exclude_simple || self.exceptions.iter().any(|e| e == "<local>")))
+            || bypassed(&self.exceptions, host)
+        {
             return None;
         }
         let web = if tls { &self.https } else { &self.http };
@@ -330,14 +454,24 @@ impl SystemSettings {
             (None, Some(hp)) => (Kind::Socks5h, hp.clone()),
             _ => return None,
         };
-        Some(Proxy { kind, host: h, port: p, user: None, pass: None, no_proxy: vec![] })
+        Some(Proxy {
+            kind,
+            host: h,
+            port: p,
+            user: None,
+            pass: None,
+            no_proxy: vec![],
+        })
     }
 }
 
 /// 系统设置的快照：几秒内复用（每个连接都要查，系统设置改了很快生效）
 fn system_settings() -> SystemSettings {
     static CACHE: OnceLock<Mutex<Option<(std::time::Instant, SystemSettings)>>> = OnceLock::new();
-    let mut c = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some((at, s)) = c.as_ref() {
         if at.elapsed() < Duration::from_secs(3) {
             return s.clone();
@@ -355,24 +489,48 @@ fn read_system_settings() -> SystemSettings {
     use system_configuration::core_foundation::dictionary::CFDictionary;
     use system_configuration::core_foundation::number::CFNumber;
     use system_configuration::core_foundation::string::CFString;
-    let Some(map) = system_configuration::dynamic_store::SCDynamicStoreBuilder::new("codebaby").build().get_proxies() else {
+    let Some(map) = system_configuration::dynamic_store::SCDynamicStoreBuilder::new("codebaby")
+        .build()
+        .get_proxies()
+    else {
         return SystemSettings::default();
     };
-    let get = |map: &CFDictionary<CFString, CFType>, k: &str| map.find(CFString::new(k)).map(|v| v.clone());
-    let num = |k: &str| get(&map, k).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i32()).unwrap_or(0);
+    let get = |map: &CFDictionary<CFString, CFType>, k: &str| {
+        map.find(CFString::new(k)).map(|v| v.clone())
+    };
+    let num = |k: &str| {
+        get(&map, k)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i32())
+            .unwrap_or(0)
+    };
     let pair = |enable: &str, host: &str, port: &str| {
         if num(enable) != 1 {
             return None;
         }
-        let h = get(&map, host).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).filter(|s| !s.is_empty())?;
-        let p = u16::try_from(num(port)).ok().filter(|p| *p > 0).unwrap_or(8080);
+        let h = get(&map, host)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())?;
+        let p = u16::try_from(num(port))
+            .ok()
+            .filter(|p| *p > 0)
+            .unwrap_or(8080);
         Some((h, p))
     };
     let exceptions = get(&map, "ExceptionsList")
         .and_then(|v| v.downcast::<CFArray>())
         .map(|a| {
             a.iter()
-                .filter_map(|ptr| unsafe { CFType::wrap_under_get_rule(*ptr as system_configuration::core_foundation::base::CFTypeRef) }.downcast::<CFString>().map(|s| s.to_string()))
+                .filter_map(|ptr| {
+                    unsafe {
+                        CFType::wrap_under_get_rule(
+                            *ptr as system_configuration::core_foundation::base::CFTypeRef,
+                        )
+                    }
+                    .downcast::<CFString>()
+                    .map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -408,26 +566,46 @@ fn dial_direct(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpS
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("无法解析 {host}"))))
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("无法解析 {host}"))
+    }))
 }
 
 /// 按规则建立到 host:port 的 TCP 连接（直连或经代理），之后的读写与直连无异
-pub fn connect(policy: &ProxyPolicy, host: &str, port: u16, tls: bool, timeout: Duration) -> Result<TcpStream> {
+pub fn connect(
+    policy: &ProxyPolicy,
+    host: &str,
+    port: u16,
+    tls: bool,
+    timeout: Duration,
+) -> Result<TcpStream> {
     let host = host.trim_matches(['[', ']']);
     match policy.route(host, tls) {
-        None => dial_direct(host, port, timeout).with_context(|| format!("连接 {host}:{port} 失败")),
+        None => {
+            dial_direct(host, port, timeout).with_context(|| format!("连接 {host}:{port} 失败"))
+        }
         Some(p) => via(&p, host, port, timeout),
     }
 }
 
 /// tokio 版：拨号在阻塞线程里做，完成后交给运行时
-pub async fn connect_async(policy: ProxyPolicy, host: String, port: u16, tls: bool, timeout: Duration) -> std::io::Result<tokio::net::TcpStream> {
+pub async fn connect_async(
+    policy: ProxyPolicy,
+    host: String,
+    port: u16,
+    tls: bool,
+    timeout: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
     let s = tokio::task::spawn_blocking(move || connect(&policy, &host, port, tls, timeout))
         .await
         .map_err(std::io::Error::other)?
         .map_err(|e| {
             // 保留底层错误类型（拒绝连接 / 超时…），上层据此给出说明
-            let kind = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).map(|io| io.kind()).unwrap_or(std::io::ErrorKind::Other);
+            let kind = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<std::io::Error>())
+                .map(|io| io.kind())
+                .unwrap_or(std::io::ErrorKind::Other);
             std::io::Error::new(kind, format!("{e:#}"))
         })?;
     s.set_nonblocking(true)?;
@@ -437,7 +615,8 @@ pub async fn connect_async(policy: ProxyPolicy, host: String, port: u16, tls: bo
 }
 
 fn via(p: &Proxy, host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
-    let mut s = dial_direct(&p.host, p.port, timeout).with_context(|| format!("连接代理 {} 失败", p.display()))?;
+    let mut s = dial_direct(&p.host, p.port, timeout)
+        .with_context(|| format!("连接代理 {} 失败", p.display()))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     s.set_nodelay(true).ok();
@@ -453,10 +632,15 @@ fn via(p: &Proxy, host: &str, port: u16, timeout: Duration) -> Result<TcpStream>
 
 fn http_connect(s: &mut TcpStream, p: &Proxy, host: &str, port: u16) -> Result<()> {
     use base64::Engine;
-    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(u) = &p.user {
-        let token = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{}", p.pass.as_deref().unwrap_or_default()));
+        let token = base64::engine::general_purpose::STANDARD
+            .encode(format!("{u}:{}", p.pass.as_deref().unwrap_or_default()));
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
     req.push_str("\r\n");
@@ -473,7 +657,11 @@ fn http_connect(s: &mut TcpStream, p: &Proxy, host: &str, port: u16) -> Result<(
             bail!("代理的回复过长");
         }
     }
-    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+    let line = String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let code = line.split_whitespace().nth(1).unwrap_or_default();
     match code {
         "200" => Ok(()),
@@ -484,7 +672,8 @@ fn http_connect(s: &mut TcpStream, p: &Proxy, host: &str, port: u16) -> Result<(
 
 /// 代理本身能否连上（SOCKS5 还会完成认证，账号密码错了在这里就能发现）
 pub fn probe(p: &Proxy, timeout: Duration) -> Result<()> {
-    let mut s = dial_direct(&p.host, p.port, timeout).with_context(|| format!("连不上代理 {}", p.display()))?;
+    let mut s = dial_direct(&p.host, p.port, timeout)
+        .with_context(|| format!("连不上代理 {}", p.display()))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     if matches!(p.kind, Kind::Socks5 | Kind::Socks5h) {
@@ -532,7 +721,16 @@ fn socks5_request(s: &mut TcpStream, p: &Proxy, host: &str, port: u16) -> Result
     let ip = match p.kind {
         Kind::Socks5 => match host.parse::<IpAddr>() {
             Ok(ip) => Some(ip),
-            Err(_) => Some((host, port).to_socket_addrs().with_context(|| format!("本机解析 {host} 失败（要让代理解析域名用 socks5h://）"))?.next().ok_or_else(|| anyhow!("本机解析 {host} 失败"))?.ip()),
+            Err(_) => Some(
+                (host, port)
+                    .to_socket_addrs()
+                    .with_context(|| {
+                        format!("本机解析 {host} 失败（要让代理解析域名用 socks5h://）")
+                    })?
+                    .next()
+                    .ok_or_else(|| anyhow!("本机解析 {host} 失败"))?
+                    .ip(),
+            ),
         },
         _ => host.parse::<IpAddr>().ok(),
     };
@@ -586,7 +784,9 @@ fn socks5_request(s: &mut TcpStream, p: &Proxy, host: &str, port: u16) -> Result
 
 /// 双向转发，任一方向结束就关闭两端
 fn splice(a: TcpStream, b: TcpStream) {
-    let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
+    let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else {
+        return;
+    };
     let (mut a, mut b) = (a, b);
     let t = std::thread::spawn(move || {
         let _ = std::io::copy(&mut a2, &mut b2);
@@ -713,7 +913,12 @@ pub fn forward(proxy: &Proxy, host: &str, port: u16) -> Result<SocketAddr> {
     if let Some(a) = map.get(&key) {
         return Ok(*a);
     }
-    let seed = key.0.bytes().chain(host.bytes()).chain(port.to_be_bytes()).fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    let seed = key
+        .0
+        .bytes()
+        .chain(host.bytes())
+        .chain(port.to_be_bytes())
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
     let mut listener = None;
     for i in 0..50u32 {
         let p = 40000 + ((seed.wrapping_add(i)) % 10000) as u16;
@@ -727,7 +932,10 @@ pub fn forward(proxy: &Proxy, host: &str, port: u16) -> Result<SocketAddr> {
         None => TcpListener::bind("127.0.0.1:0").context("启动本地转发失败")?,
     };
     let addr = listener.local_addr()?;
-    let policy = ProxyPolicy::On(Proxy { no_proxy: vec![], ..proxy.clone() });
+    let policy = ProxyPolicy::On(Proxy {
+        no_proxy: vec![],
+        ..proxy.clone()
+    });
     let target = host.to_string();
     std::thread::spawn(move || {
         for c in listener.incoming().flatten() {
@@ -750,11 +958,20 @@ mod tests {
     #[test]
     fn parses_proxy_urls() {
         let p = Proxy::parse("socks5h://u%40x:p%3Aw@10.0.0.1:1081").unwrap();
-        assert_eq!((p.kind, p.host.as_str(), p.port), (Kind::Socks5h, "10.0.0.1", 1081));
-        assert_eq!((p.user.as_deref(), p.pass.as_deref()), (Some("u@x"), Some("p:w")));
+        assert_eq!(
+            (p.kind, p.host.as_str(), p.port),
+            (Kind::Socks5h, "10.0.0.1", 1081)
+        );
+        assert_eq!(
+            (p.user.as_deref(), p.pass.as_deref()),
+            (Some("u@x"), Some("p:w"))
+        );
         assert_eq!(p.url(), "socks5h://u%40x:p%3Aw@10.0.0.1:1081");
         assert_eq!(p.display(), "socks5h://10.0.0.1:1081");
-        assert_eq!(Proxy::parse("http://[::1]:8080").unwrap().host_port(), "[::1]:8080");
+        assert_eq!(
+            Proxy::parse("http://[::1]:8080").unwrap().host_port(),
+            "[::1]:8080"
+        );
         assert_eq!(Proxy::parse("socks5://proxy").unwrap().port, 1080);
         assert!(Proxy::parse("127.0.0.1:1080").is_err());
         assert!(Proxy::parse("https://p:1").is_err());
@@ -763,19 +980,35 @@ mod tests {
 
     #[test]
     fn bypass_rules() {
-        let r: Vec<String> = ["corp.internal", "*.svc", ".lan", "10.0.0.0/8", "192.168.1.5"].map(String::from).to_vec();
+        let r: Vec<String> = [
+            "corp.internal",
+            "*.svc",
+            ".lan",
+            "10.0.0.0/8",
+            "192.168.1.5",
+        ]
+        .map(String::from)
+        .to_vec();
         assert!(bypassed(&r, "corp.internal") && bypassed(&r, "api.corp.internal"));
         assert!(bypassed(&r, "a.b.svc") && bypassed(&r, "nas.lan"));
         assert!(bypassed(&r, "10.2.3.4") && !bypassed(&r, "11.2.3.4"));
         assert!(bypassed(&r, "192.168.1.5") && !bypassed(&r, "example.com"));
         assert!(!bypassed(&r, "notcorp.internal"));
         assert!(bypassed(&["*".into()], "anything"));
-        assert!(is_loopback("localhost") && is_loopback("127.0.0.5") && is_loopback("[::1]") && !is_loopback("10.0.0.1"));
+        assert!(
+            is_loopback("localhost")
+                && is_loopback("127.0.0.5")
+                && is_loopback("[::1]")
+                && !is_loopback("10.0.0.1")
+        );
     }
 
     #[test]
     fn policy_routes() {
-        let p = Proxy { no_proxy: vec!["corp".into()], ..Proxy::parse("socks5://h:1").unwrap() };
+        let p = Proxy {
+            no_proxy: vec!["corp".into()],
+            ..Proxy::parse("socks5://h:1").unwrap()
+        };
         let on = ProxyPolicy::On(p);
         assert!(on.route("example.com", true).is_some());
         assert!(on.route("x.corp", true).is_none());
@@ -788,12 +1021,30 @@ mod tests {
         if std::env::var(ENV_OVERRIDE).is_ok() {
             return;
         }
-        let cfg = |enabled: bool, url: &str| crate::config::ProxyConfig { enabled, url: url.into(), no_proxy: vec!["corp".into()] };
+        let cfg = |enabled: bool, url: &str| crate::config::ProxyConfig {
+            enabled,
+            url: url.into(),
+            no_proxy: vec!["corp".into()],
+        };
         let render = |s: &str| s.replace("{{proxyPass}}", "s3cret");
-        assert_eq!(ProxyPolicy::resolve(None, render).unwrap(), ProxyPolicy::System);
-        assert_eq!(ProxyPolicy::resolve(Some(&cfg(false, "socks5://h:1")), render).unwrap(), ProxyPolicy::Off);
-        let ProxyPolicy::On(p) = ProxyPolicy::resolve(Some(&cfg(true, "socks5://me:{{proxyPass}}@h:1")), render).unwrap() else { panic!() };
-        assert_eq!((p.pass.as_deref(), p.no_proxy.as_slice()), (Some("s3cret"), ["corp".to_string()].as_slice()));
+        assert_eq!(
+            ProxyPolicy::resolve(None, render).unwrap(),
+            ProxyPolicy::System
+        );
+        assert_eq!(
+            ProxyPolicy::resolve(Some(&cfg(false, "socks5://h:1")), render).unwrap(),
+            ProxyPolicy::Off
+        );
+        let ProxyPolicy::On(p) =
+            ProxyPolicy::resolve(Some(&cfg(true, "socks5://me:{{proxyPass}}@h:1")), render)
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (p.pass.as_deref(), p.no_proxy.as_slice()),
+            (Some("s3cret"), ["corp".to_string()].as_slice())
+        );
         assert!(ProxyPolicy::resolve(Some(&cfg(true, "")), render).is_err());
         assert!(ProxyPolicy::resolve(Some(&cfg(true, "socks5://{{nope}}:1")), render).is_err());
         assert!(!ProxyPolicy::On(p).describe().contains("s3cret"));
@@ -809,11 +1060,23 @@ mod tests {
             exclude_simple: false,
             pac: false,
         };
-        assert_eq!(sys.route("example.com", false).map(|p| p.display()), Some("http://10.0.0.2:7890".into()));
-        assert_eq!(sys.route("example.com", true).map(|p| p.display()), Some("socks5h://10.0.0.2:7891".into()), "没有 HTTPS 代理时用 SOCKS");
+        assert_eq!(
+            sys.route("example.com", false).map(|p| p.display()),
+            Some("http://10.0.0.2:7890".into())
+        );
+        assert_eq!(
+            sys.route("example.com", true).map(|p| p.display()),
+            Some("socks5h://10.0.0.2:7891".into()),
+            "没有 HTTPS 代理时用 SOCKS"
+        );
         assert!(sys.route("nas.local", false).is_none());
         assert!(sys.route("192.168.3.4", false).is_none());
-        assert!(sys.route("intranet", false).is_none(), "<local> = 不带点的主机名");
-        assert!(SystemSettings::default().route("example.com", true).is_none());
+        assert!(
+            sys.route("intranet", false).is_none(),
+            "<local> = 不带点的主机名"
+        );
+        assert!(SystemSettings::default()
+            .route("example.com", true)
+            .is_none());
     }
 }

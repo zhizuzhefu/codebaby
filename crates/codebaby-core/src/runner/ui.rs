@@ -5,9 +5,14 @@
 //! 断言 / 等待通过时框出验证到的元素（绿框）；失败时另存现场（页面结构、控制台、网络 / logcat）。
 use super::{discover, leftover_error, CaseResult, Exchanged, RunEvent, RunOptions, Runner};
 use crate::config::ui::ScreenshotPolicy;
-use crate::config::{CaptureSource, IfBlock, Locator, Protocol, Repeat, TestCase, UiAction, UiKind, UiState, UiStep};
+use crate::config::{
+    CaptureSource, IfBlock, Locator, Protocol, Repeat, TestCase, UiAction, UiKind, UiState, UiStep,
+};
 use crate::engine::cdp::{self, Browser};
-use crate::engine::ui::{self as eui, Actionable, Element, Mark, MarkKind, StepRecord, UiDriver, UiEvidence, UiStepStatus};
+use crate::engine::ui::{
+    self as eui, Actionable, Element, Mark, MarkKind, StepRecord, UiDriver, UiEvidence,
+    UiStepStatus,
+};
 use crate::script::{ReqData, RespData, TestOutcome};
 use crate::vars::{VarVal, Vars};
 use std::collections::BTreeMap;
@@ -67,7 +72,10 @@ struct Failed {
 
 impl Failed {
     fn new(why: impl Into<String>) -> Self {
-        Failed { why: why.into(), marks: vec![] }
+        Failed {
+            why: why.into(),
+            marks: vec![],
+        }
     }
 }
 
@@ -106,7 +114,9 @@ fn render_locator(l: &Locator, v: &Vars) -> Locator {
 
 /// 步骤的人话描述（变量已替换）：点击 按钮「登录」/ 填写 输入框「手机号」= 138…
 pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
-    let Some(a) = s.action() else { return "（每一步只能写一个动作）".into() };
+    let Some(a) = s.action() else {
+        return "（每一步只能写一个动作）".into();
+    };
     let target = s.locator().map(|l| l.describe()).unwrap_or_default();
     let clip = |t: &str| {
         let one = t.replace('\n', " ");
@@ -118,12 +128,38 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
     };
     let mut d = match a {
         UiAction::Goto => format!("打开 {}", s.goto.clone().unwrap_or_default()),
-        UiAction::Click | UiAction::LongPress | UiAction::Hover => format!("{} {target}", if kind == UiKind::Android && a == UiAction::Click { "点按" } else { a.label() }),
-        UiAction::Fill => format!("填写 {target} = 「{}」", clip(s.value.as_deref().unwrap_or_default())),
-        UiAction::Select => format!("在{} 选择「{}」", target.replacen("输入框", "下拉框", 1), s.value.clone().unwrap_or_default()),
-        UiAction::Type => format!("输入「{}」", clip(s.type_text.as_deref().unwrap_or_default())),
+        UiAction::Click | UiAction::LongPress | UiAction::Hover => format!(
+            "{} {target}",
+            if kind == UiKind::Android && a == UiAction::Click {
+                "点按"
+            } else {
+                a.label()
+            }
+        ),
+        UiAction::Fill => format!(
+            "填写 {target} = 「{}」",
+            clip(s.value.as_deref().unwrap_or_default())
+        ),
+        UiAction::Select => format!(
+            "在{} 选择「{}」",
+            target.replacen("输入框", "下拉框", 1),
+            s.value.clone().unwrap_or_default()
+        ),
+        UiAction::Type => format!(
+            "输入「{}」",
+            clip(s.type_text.as_deref().unwrap_or_default())
+        ),
         UiAction::Press => format!("按键 {}", s.press.clone().unwrap_or_default()),
-        UiAction::Swipe => format!("向{}滑动", match s.swipe.as_deref().unwrap_or_default() { "up" => "上", "down" => "下", "left" => "左", "right" => "右", other => other }),
+        UiAction::Swipe => format!(
+            "向{}滑动",
+            match s.swipe.as_deref().unwrap_or_default() {
+                "up" => "上",
+                "down" => "下",
+                "left" => "左",
+                "right" => "右",
+                other => other,
+            }
+        ),
         UiAction::Back => "返回".into(),
         UiAction::Launch => match (kind, s.clear_data == Some(true)) {
             (UiKind::Desktop, _) => "重新启动应用".into(),
@@ -131,9 +167,20 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
             _ => "启动应用".into(),
         },
         UiAction::Stop => "关闭应用".into(),
-        UiAction::WaitFor | UiAction::Expect => format!("{} {}", a.label(), s.locator().map(|l| l.describe_condition()).unwrap_or_default()),
+        UiAction::WaitFor | UiAction::Expect => format!(
+            "{} {}",
+            a.label(),
+            s.locator()
+                .map(|l| l.describe_condition())
+                .unwrap_or_default()
+        ),
         UiAction::Screenshot => format!("截图「{}」", s.screenshot.clone().unwrap_or_default()),
-        UiAction::Wait => format!("静候 {}", s.wait.map(|w| w.describe()).unwrap_or_else(|| "0 ms".into())),
+        UiAction::Wait => format!(
+            "静候 {}",
+            s.wait
+                .map(|w| w.describe())
+                .unwrap_or_else(|| "0 ms".into())
+        ),
         UiAction::Repeat => {
             let r = s.repeat.clone().unwrap_or_default();
             let mut bound = vec![];
@@ -146,7 +193,11 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
                 None => {}
             }
             if !r.cycle.is_empty() {
-                let keys: Vec<String> = r.cycle.iter().map(|(k, v)| format!("{k}×{}", v.len())).collect();
+                let keys: Vec<String> = r
+                    .cycle
+                    .iter()
+                    .map(|(k, v)| format!("{k}×{}", v.len()))
+                    .collect();
                 bound.push(format!("轮换 {}", keys.join("、")));
             }
             if let Some(u) = &r.until {
@@ -156,10 +207,19 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
         }
         UiAction::If => {
             let b = s.if_.clone().unwrap_or_default();
-            format!("如果 {}（满足 {} 步 / 否则 {} 步）", b.when.describe_condition(), b.then.len(), b.else_.len())
+            format!(
+                "如果 {}（满足 {} 步 / 否则 {} 步）",
+                b.when.describe_condition(),
+                b.then.len(),
+                b.else_.len()
+            )
         }
         UiAction::Notify => {
-            let m = s.notify.as_ref().map(|n| n.message().to_string()).unwrap_or_default();
+            let m = s
+                .notify
+                .as_ref()
+                .map(|n| n.message().to_string())
+                .unwrap_or_default();
             format!("通知 {}", clip(&m))
         }
         UiAction::Break => "跳出循环".into(),
@@ -168,13 +228,26 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
         d.push_str("（可选）");
     }
     if !s.capture.is_empty() {
-        d.push_str(&format!("，捕获 {}", s.capture.keys().cloned().collect::<Vec<_>>().join("、")));
+        d.push_str(&format!(
+            "，捕获 {}",
+            s.capture.keys().cloned().collect::<Vec<_>>().join("、")
+        ));
     }
     d
 }
 
 fn file_slug(s: &str) -> String {
-    let out: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
     out.trim_matches('_').to_string()
 }
 
@@ -189,11 +262,21 @@ fn find_all(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<Vec<Element>>
 
 /// 这一步有没有用到屏幕文字识别（定位或捕获里写了 `ocr`）
 fn uses_ocr(step: &UiStep) -> bool {
-    step.locator().is_some_and(|l| l.is_ocr()) || step.capture.values().any(|c| matches!(c, CaptureSource::Element(l) if l.is_ocr()))
+    step.locator().is_some_and(|l| l.is_ocr())
+        || step
+            .capture
+            .values()
+            .any(|c| matches!(c, CaptureSource::Element(l) if l.is_ocr()))
 }
 
 /// 等到唯一的目标元素（need_action：还要可用、位置稳定、没被遮挡）
-fn wait_element(d: &mut dyn UiDriver, loc: &Locator, deadline: Instant, need_action: bool, cancelled: &dyn Fn() -> bool) -> Result<Element, WaitErr> {
+fn wait_element(
+    d: &mut dyn UiDriver,
+    loc: &Locator,
+    deadline: Instant,
+    need_action: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Element, WaitErr> {
     let desc = loc.describe();
     let poll = d.kind().poll();
     let mut why = String::new();
@@ -218,12 +301,33 @@ fn wait_element(d: &mut dyn UiDriver, loc: &Locator, deadline: Instant, need_act
             },
             None => match vis.len() {
                 0 => {
-                    why = if total > 0 { format!("找到了{desc}，但不可见") } else { format!("没有找到{desc}") };
+                    why = if total > 0 {
+                        format!("找到了{desc}，但不可见")
+                    } else {
+                        format!("没有找到{desc}")
+                    };
                     None
                 }
                 1 => Some(vis.remove(0)),
                 k => {
-                    let texts: Vec<String> = vis.iter().take(5).map(|e| if e.text.is_empty() { e.tag.clone() } else { format!("「{}」", e.text.chars().take(30).collect::<String>().replace('\n', " ")) }).collect();
+                    let texts: Vec<String> = vis
+                        .iter()
+                        .take(5)
+                        .map(|e| {
+                            if e.text.is_empty() {
+                                e.tag.clone()
+                            } else {
+                                format!(
+                                    "「{}」",
+                                    e.text
+                                        .chars()
+                                        .take(30)
+                                        .collect::<String>()
+                                        .replace('\n', " ")
+                                )
+                            }
+                        })
+                        .collect();
                     let rects = vis.iter().take(20).map(|e| e.rect).collect();
                     return Err(WaitErr::Fatal(format!("找到 {k} 个{desc}（{}{}）：加 \"nth\" 指定第几个（从 0 开始），或把名称写完整并加 \"exact\": true", texts.join("、"), if k > 5 { "…" } else { "" }), rects));
                 }
@@ -237,7 +341,9 @@ fn wait_element(d: &mut dyn UiDriver, loc: &Locator, deadline: Instant, need_act
                 return Ok(el);
             }
             if el.visual {
-                let steady = prev_visual.is_some_and(|p| (p.x - el.rect.x).abs() <= 3.0 && (p.y - el.rect.y).abs() <= 3.0);
+                let steady = prev_visual.is_some_and(|p| {
+                    (p.x - el.rect.x).abs() <= 3.0 && (p.y - el.rect.y).abs() <= 3.0
+                });
                 if steady {
                     return Ok(el);
                 }
@@ -248,7 +354,10 @@ fn wait_element(d: &mut dyn UiDriver, loc: &Locator, deadline: Instant, need_act
                 why = format!("{desc}是禁用状态");
                 last = Some(el);
             } else {
-                match d.actionable(&el).map_err(|e| WaitErr::Fatal(format!("{e:#}"), vec![]))? {
+                match d
+                    .actionable(&el)
+                    .map_err(|e| WaitErr::Fatal(format!("{e:#}"), vec![]))?
+                {
                     Actionable::Ok(el) => return Ok(el),
                     Actionable::NotYet(w) => {
                         why = format!("{desc}{w}");
@@ -265,14 +374,21 @@ fn wait_element(d: &mut dyn UiDriver, loc: &Locator, deadline: Instant, need_act
 }
 
 /// 条件检查一次：(是否满足, 不满足的原因, 验证到的元素位置)
-fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, String, Vec<eui::Rect>)> {
+fn check_once(
+    d: &mut dyn UiDriver,
+    loc: &Locator,
+) -> anyhow::Result<(bool, String, Vec<eui::Rect>)> {
     let exact = loc.exact.unwrap_or(false);
     let mut problems: Vec<String> = vec![];
     let mut rects = vec![];
     if loc.url.is_some() || loc.title.is_some() || loc.activity.is_some() {
         let p = d.page()?;
         if let Some(u) = &loc.url {
-            if !(if exact { p.location == *u } else { p.location.contains(u.as_str()) }) {
+            if !(if exact {
+                p.location == *u
+            } else {
+                p.location.contains(u.as_str())
+            }) {
                 problems.push(format!("当前地址是 {}", p.location));
             }
         }
@@ -283,7 +399,15 @@ fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, Stri
         }
         if let Some(a) = &loc.activity {
             if !p.title.contains(a.as_str()) {
-                problems.push(format!("当前界面是 {}（{}）", if p.title.is_empty() { "未知" } else { &p.title }, p.location));
+                problems.push(format!(
+                    "当前界面是 {}（{}）",
+                    if p.title.is_empty() {
+                        "未知"
+                    } else {
+                        &p.title
+                    },
+                    p.location
+                ));
             }
         }
     }
@@ -295,7 +419,11 @@ fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, Stri
         let total = els.len();
         let vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
         let matching: Vec<Element> = match &loc.has_text {
-            Some(t) => vis.iter().filter(|e| eui::text_matches(&e.text, t, false)).cloned().collect(),
+            Some(t) => vis
+                .iter()
+                .filter(|e| eui::text_matches(&e.text, t, false))
+                .cloned()
+                .collect(),
             None => vis.clone(),
         };
         if let Some(n) = loc.count {
@@ -315,9 +443,14 @@ fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, Stri
             };
             match target {
                 None => problems.push(match (&loc.has_text, vis.first()) {
-                    (Some(_), Some(e)) => format!("{desc}的文字是「{}」", e.text.chars().take(80).collect::<String>()),
+                    (Some(_), Some(e)) => format!(
+                        "{desc}的文字是「{}」",
+                        e.text.chars().take(80).collect::<String>()
+                    ),
                     _ if total > 0 => format!("找到了{desc}，但不可见"),
-                    _ if loc.nth.is_some() && !matching.is_empty() => format!("只找到 {} 个{desc}", matching.len()),
+                    _ if loc.nth.is_some() && !matching.is_empty() => {
+                        format!("只找到 {} 个{desc}", matching.len())
+                    }
                     _ => format!("没有找到{desc}"),
                 }),
                 Some(el) => {
@@ -330,7 +463,9 @@ fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, Stri
                     };
                     if !state_ok {
                         let actual = match loc.state {
-                            Some(UiState::Enabled | UiState::Disabled) => if el.enabled { "可用" } else { "禁用" }.to_string(),
+                            Some(UiState::Enabled | UiState::Disabled) => {
+                                if el.enabled { "可用" } else { "禁用" }.to_string()
+                            }
                             _ => match el.checked {
                                 Some(true) => "已勾选".into(),
                                 Some(false) => "未勾选".into(),
@@ -341,7 +476,11 @@ fn check_once(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<(bool, Stri
                     }
                     if let Some(want) = &loc.value {
                         let actual = el.value.clone().unwrap_or_else(|| el.text.clone());
-                        if !(if exact { actual == *want } else { actual.contains(want.as_str()) }) {
+                        if !(if exact {
+                            actual == *want
+                        } else {
+                            actual.contains(want.as_str())
+                        }) {
                             problems.push(format!("{desc}的值是「{actual}」"));
                         }
                     }
@@ -395,14 +534,24 @@ pub(crate) fn loop_progress_text(lp: &LoopState) -> String {
         None => format!("第 {} 轮", lp.iter),
     };
     t.push_str(&format!("，已运行 {}", human_duration(elapsed)));
-    if let Some(ms) = lp.spec.for_ms.filter(|ms| *ms != crate::config::ui::FOREVER_MS) {
+    if let Some(ms) = lp
+        .spec
+        .for_ms
+        .filter(|ms| *ms != crate::config::ui::FOREVER_MS)
+    {
         t.push_str(&format!("（最长 {}）", human_duration(ms)));
     }
     t
 }
 
 /// 丢掉一轮循环留下的步骤记录、截图与断言结果。`notify`（通知）的记录保留：它们是「发生过什么」的证据
-fn trim_iteration(ev: &mut UiEvidence, outcomes: &mut Vec<TestOutcome>, dir: &Path, ev_mark: usize, out_mark: usize) {
+fn trim_iteration(
+    ev: &mut UiEvidence,
+    outcomes: &mut Vec<TestOutcome>,
+    dir: &Path,
+    ev_mark: usize,
+    out_mark: usize,
+) {
     let dropped: Vec<StepRecord> = ev.steps.drain(ev_mark.min(ev.steps.len())..).collect();
     for r in dropped {
         if r.action == "notify" {
@@ -416,14 +565,25 @@ fn trim_iteration(ev: &mut UiEvidence, outcomes: &mut Vec<TestOutcome>, dir: &Pa
 
 impl Runner {
     /// 本用例的证据目录：(绝对路径, 记录用的路径)
-    fn evidence_dir(&self, dc: &discover::DiscoveredCase, name: &str, opts: &RunOptions) -> (PathBuf, String) {
+    fn evidence_dir(
+        &self,
+        dc: &discover::DiscoveredCase,
+        name: &str,
+        opts: &RunOptions,
+    ) -> (PathBuf, String) {
         let (base, root) = match &opts.artifacts {
             Some(a) => (a.dir.clone(), Some(a.root.clone())),
             None => {
                 let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
                 let d = ui
                     .fallback_dir
-                    .get_or_insert_with(|| std::env::temp_dir().join("codebaby-evidence").join(format!("{}-{}", crate::history::now_ms(), std::process::id())))
+                    .get_or_insert_with(|| {
+                        std::env::temp_dir().join("codebaby-evidence").join(format!(
+                            "{}-{}",
+                            crate::history::now_ms(),
+                            std::process::id()
+                        ))
+                    })
                     .clone();
                 (d, None)
             }
@@ -459,7 +619,12 @@ impl Runner {
         result.method = "WEB".into();
         let mut url = vars.render(&spec.url);
         if !case.pre.is_empty() {
-            let req = ReqData { method: "GET".into(), url: url.clone(), headers: Default::default(), body: None };
+            let req = ReqData {
+                method: "GET".into(),
+                url: url.clone(),
+                headers: Default::default(),
+                body: None,
+            };
             if let Some(rd) = self.run_pre_script(dc, case, env_view, req, result)? {
                 url = rd.url;
             }
@@ -467,7 +632,12 @@ impl Runner {
         }
         result.url = url.clone();
         if opts.dry_run {
-            result.body_preview = Some(super::clip_preview(&describe_case(&spec.steps, &spec.on_fail, vars, UiKind::Web)));
+            result.body_preview = Some(super::clip_preview(&describe_case(
+                &spec.steps,
+                &spec.on_fail,
+                vars,
+                UiKind::Web,
+            )));
             self.redact_result(result);
             return None;
         }
@@ -476,7 +646,9 @@ impl Runner {
             return None;
         }
         let cfg = self.ctx.project.web.clone();
-        let headed = opts.headed || cfg.headed.unwrap_or(false) || std::env::var("CODEBABY_HEADED").is_ok_and(|v| v == "1" || v == "true");
+        let headed = opts.headed
+            || cfg.headed.unwrap_or(false)
+            || std::env::var("CODEBABY_HEADED").is_ok_and(|v| v == "1" || v == "true");
         let viewport = spec.viewport.or(cfg.viewport).unwrap_or_default();
         let nav_timeout = Duration::from_millis(self.ctx.project.timeout_ms.max(1000));
         let res = self.ui.clone();
@@ -484,11 +656,23 @@ impl Runner {
         // 复用上一个用例的浏览器：进程还在、调试连接还通、界面模式 / 远程地址 / 代理相同
         let remote = cdp::endpoint(cfg.endpoint.as_deref()).map(|e| cdp::redact_url(&e));
         let reuse = guard.browser.as_mut().is_some_and(|b| {
-            b.alive() && b.headed == headed && b.remote == remote && b.proxy == self.ctx.proxy && b.cdp.call(None, "Browser.getVersion", serde_json::json!({}), Duration::from_secs(5)).is_ok()
+            b.alive()
+                && b.headed == headed
+                && b.remote == remote
+                && b.proxy == self.ctx.proxy
+                && b.cdp
+                    .call(
+                        None,
+                        "Browser.getVersion",
+                        serde_json::json!({}),
+                        Duration::from_secs(5),
+                    )
+                    .is_ok()
         });
         if !reuse {
             guard.browser = None;
-            let launched = cdp::open_browser(&cfg, &self.ctx.proxy, headed, Duration::from_secs(30));
+            let launched =
+                cdp::open_browser(&cfg, &self.ctx.proxy, headed, Duration::from_secs(30));
             match launched {
                 Ok(b) => guard.browser = Some(b),
                 Err(e) => {
@@ -498,7 +682,11 @@ impl Runner {
             }
         }
         let browser = guard.browser.as_mut().unwrap();
-        let mut page = match crate::engine::web::WebPage::open(browser, (viewport.width, viewport.height), nav_timeout) {
+        let mut page = match crate::engine::web::WebPage::open(
+            browser,
+            (viewport.width, viewport.height),
+            nav_timeout,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 result.error = Some(format!("打开浏览器标签页失败：{e:#}"));
@@ -514,7 +702,19 @@ impl Runner {
         let (dir, display) = self.evidence_dir(dc, &result.name, opts);
         let policy = cfg.screenshots.unwrap_or_default();
         let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
-        let (outcomes, evidence) = self.ui_steps(&mut page, dc, row, &crate::config::with_regions(&spec.steps, &case.regions), &crate::config::with_regions(&spec.on_fail, &case.regions), Open::Goto(url), step_timeout, &dir, display, policy, opts);
+        let (outcomes, evidence) = self.ui_steps(
+            &mut page,
+            dc,
+            row,
+            &crate::config::with_regions(&spec.steps, &case.regions),
+            &crate::config::with_regions(&spec.on_fail, &case.regions),
+            Open::Goto(url),
+            step_timeout,
+            &dir,
+            display,
+            policy,
+            opts,
+        );
         if self.ctx.project.cookies {
             let now = crate::history::now_ms();
             for c in page.cookies() {
@@ -564,7 +764,12 @@ impl Runner {
             None => app.clone(),
         };
         if opts.dry_run {
-            result.body_preview = Some(super::clip_preview(&describe_case(&spec.steps, &spec.on_fail, vars, UiKind::Android)));
+            result.body_preview = Some(super::clip_preview(&describe_case(
+                &spec.steps,
+                &spec.on_fail,
+                vars,
+                UiKind::Android,
+            )));
             self.redact_result(result);
             return None;
         }
@@ -578,18 +783,33 @@ impl Runner {
             let mut adb = android::Adb::from_config(&cfg, &self.ctx.proxy)?;
             let serial = adb.pick_serial(cfg.serial.as_deref())?;
             let launch_timeout = Duration::from_millis(self.ctx.project.timeout_ms.max(5000));
-            let dev = android::Device::connect(adb, serial, app.clone(), activity.clone(), launch_timeout)?;
+            let dev = android::Device::connect(
+                adb,
+                serial,
+                app.clone(),
+                activity.clone(),
+                launch_timeout,
+            )?;
             if let Some(apk) = &spec.apk {
                 let p = vars.render(apk);
-                let root = discover::find_project_root(&dc.path).unwrap_or_else(|| PathBuf::from("."));
-                let path = if Path::new(&p).is_absolute() { PathBuf::from(&p) } else { root.join(&p) };
+                let root =
+                    discover::find_project_root(&dc.path).unwrap_or_else(|| PathBuf::from("."));
+                let path = if Path::new(&p).is_absolute() {
+                    PathBuf::from(&p)
+                } else {
+                    root.join(&p)
+                };
                 if !path.is_file() {
                     anyhow::bail!("APK 不存在：{}", path.display());
                 }
                 let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
                 if !ui.installed.contains(&path) {
-                    self.emit(RunEvent::Log { file: dc.rel.clone(), line: format!("安装 {}", path.display()) });
-                    dev.install(&path).map_err(|e| anyhow::anyhow!("安装 APK 失败：{e:#}"))?;
+                    self.emit(RunEvent::Log {
+                        file: dc.rel.clone(),
+                        line: format!("安装 {}", path.display()),
+                    });
+                    dev.install(&path)
+                        .map_err(|e| anyhow::anyhow!("安装 APK 失败：{e:#}"))?;
                     ui.installed.push(path);
                 }
             }
@@ -606,14 +826,31 @@ impl Runner {
         let (dir, display) = self.evidence_dir(dc, &result.name, opts);
         let policy = cfg.screenshots.unwrap_or_default();
         let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
-        let (outcomes, evidence) = self.ui_steps(&mut dev, dc, row, &crate::config::with_regions(&spec.steps, &case.regions), &crate::config::with_regions(&spec.on_fail, &case.regions), if spec.attach == Some(true) { Open::Attach } else { Open::Launch(spec.clear_data.unwrap_or(false)) }, step_timeout, &dir, display, policy, opts);
+        let (outcomes, evidence) = self.ui_steps(
+            &mut dev,
+            dc,
+            row,
+            &crate::config::with_regions(&spec.steps, &case.regions),
+            &crate::config::with_regions(&spec.on_fail, &case.regions),
+            if spec.attach == Some(true) {
+                Open::Attach
+            } else {
+                Open::Launch(spec.clear_data.unwrap_or(false))
+            },
+            step_timeout,
+            &dir,
+            display,
+            policy,
+            opts,
+        );
         let info = dev.page().unwrap_or_default();
         let resp = RespData {
             status: 0,
             time_ms: started.elapsed().as_millis() as u64,
             size: 0,
             headers: vec![],
-            body: serde_json::json!({ "package": info.location, "activity": info.title }).to_string(),
+            body: serde_json::json!({ "package": info.location, "activity": info.title })
+                .to_string(),
             protocol: Protocol::Android,
             frames: vec![],
             evidence: Some(evidence),
@@ -641,7 +878,12 @@ impl Runner {
             None => app.clone(),
         };
         if opts.dry_run {
-            result.body_preview = Some(super::clip_preview(&describe_case(&spec.steps, &spec.on_fail, vars, UiKind::Desktop)));
+            result.body_preview = Some(super::clip_preview(&describe_case(
+                &spec.steps,
+                &spec.on_fail,
+                vars,
+                UiKind::Desktop,
+            )));
             self.redact_result(result);
             return None;
         }
@@ -663,7 +905,19 @@ impl Runner {
         let (dir, display) = self.evidence_dir(dc, &result.name, opts);
         let policy = cfg.screenshots.unwrap_or_default();
         let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
-        let (outcomes, evidence) = self.ui_steps(&mut app_driver, dc, row, &crate::config::with_regions(&spec.steps, &case.regions), &crate::config::with_regions(&spec.on_fail, &case.regions), Open::Launch(spec.restart.unwrap_or(false)), step_timeout, &dir, display, policy, opts);
+        let (outcomes, evidence) = self.ui_steps(
+            &mut app_driver,
+            dc,
+            row,
+            &crate::config::with_regions(&spec.steps, &case.regions),
+            &crate::config::with_regions(&spec.on_fail, &case.regions),
+            Open::Launch(spec.restart.unwrap_or(false)),
+            step_timeout,
+            &dir,
+            display,
+            policy,
+            opts,
+        );
         let info = app_driver.page().unwrap_or_default();
         let resp = RespData {
             status: 0,
@@ -700,9 +954,18 @@ impl Runner {
                 return None;
             }
         };
-        result.url = if target.address == host { host.clone() } else { format!("{host} · {}", target.address) };
+        result.url = if target.address == host {
+            host.clone()
+        } else {
+            format!("{host} · {}", target.address)
+        };
         if opts.dry_run {
-            result.body_preview = Some(super::clip_preview(&describe_case(&spec.steps, &spec.on_fail, vars, UiKind::Vnc)));
+            result.body_preview = Some(super::clip_preview(&describe_case(
+                &spec.steps,
+                &spec.on_fail,
+                vars,
+                UiKind::Vnc,
+            )));
             self.redact_result(result);
             return None;
         }
@@ -713,11 +976,24 @@ impl Runner {
         }
         let started = Instant::now();
         let connect_timeout = Duration::from_millis(self.ctx.project.timeout_ms.max(10_000));
-        let mut remote = rkvm::Remote::new(target, connect_timeout).with_proxy(self.ctx.proxy.clone());
+        let mut remote =
+            rkvm::Remote::new(target, connect_timeout).with_proxy(self.ctx.proxy.clone());
         let (dir, display) = self.evidence_dir(dc, &result.name, opts);
         let policy = cfg.screenshots.unwrap_or_default();
         let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
-        let (outcomes, evidence) = self.ui_steps(&mut remote, dc, row, &crate::config::with_regions(&spec.steps, &case.regions), &crate::config::with_regions(&spec.on_fail, &case.regions), Open::Connect(host), step_timeout, &dir, display, policy, opts);
+        let (outcomes, evidence) = self.ui_steps(
+            &mut remote,
+            dc,
+            row,
+            &crate::config::with_regions(&spec.steps, &case.regions),
+            &crate::config::with_regions(&spec.on_fail, &case.regions),
+            Open::Connect(host),
+            step_timeout,
+            &dir,
+            display,
+            policy,
+            opts,
+        );
         let info = remote.page().unwrap_or_default();
         let resp = RespData {
             status: 0,
@@ -752,7 +1028,10 @@ impl Runner {
         let started = Instant::now();
         crate::engine::ocr::set_languages(self.ctx.project.ocr.languages.clone());
         let mut ocr_failed = false;
-        let mut ev = UiEvidence { dir: display, ..Default::default() };
+        let mut ev = UiEvidence {
+            dir: display,
+            ..Default::default()
+        };
         let mut outcomes: Vec<TestOutcome> = vec![];
         let _ = std::fs::create_dir_all(dir);
         let all_shots = policy == ScreenshotPolicy::Steps;
@@ -762,8 +1041,16 @@ impl Runner {
 
         // 截图并标注，保存为 dir/name；失败不影响用例结论（记一条说明）。
         // reuse：本步只是看（断言 / 等待）、刚用屏幕文字识别截过图，就直接用那一张（不改变画面，省一次截图）
-        let snap = |d: &mut dyn UiDriver, name: &str, marks: &[Mark], reuse: bool| -> Result<String, String> {
-            let reused = if reuse { crate::engine::ocr_match::take_fresh_shot(Duration::from_millis(1500)) } else { None };
+        let snap = |d: &mut dyn UiDriver,
+                    name: &str,
+                    marks: &[Mark],
+                    reuse: bool|
+         -> Result<String, String> {
+            let reused = if reuse {
+                crate::engine::ocr_match::take_fresh_shot(Duration::from_millis(1500))
+            } else {
+                None
+            };
             let shot = match reused {
                 Some(s) => s,
                 None => d.screenshot().map_err(|e| format!("截图失败：{e:#}"))?,
@@ -795,24 +1082,42 @@ impl Runner {
         ev.environment = d.environment();
         let t_open = started.elapsed().as_millis() as u64;
         let open_failed = open_res.is_err();
-        let shot = if all_shots || open_failed { snap(d, "00-open.jpg", &[], false).ok() } else { None };
+        let shot = if all_shots || open_failed {
+            snap(d, "00-open.jpg", &[], false).ok()
+        } else {
+            None
+        };
         let mut rec = StepRecord {
             index: 0,
             action: "open".into(),
             title: open_title.clone(),
-            status: if open_failed { UiStepStatus::Failed } else { UiStepStatus::Passed },
+            status: if open_failed {
+                UiStepStatus::Failed
+            } else {
+                UiStepStatus::Passed
+            },
             at_ms: 0,
             duration_ms: t_open,
             screenshot: shot,
             detail: None,
         };
-        self.emit(RunEvent::Log { file: rel.clone(), line: self.redact_str(&format!("{} #0 {open_title}  {t_open}ms", if open_failed { "✘" } else { "✔" })) });
+        self.emit(RunEvent::Log {
+            file: rel.clone(),
+            line: self.redact_str(&format!(
+                "{} #0 {open_title}  {t_open}ms",
+                if open_failed { "✘" } else { "✔" }
+            )),
+        });
         if let Err(e) = open_res {
             let why = format!("{e:#}");
             rec.detail = Some(why.clone());
             self.emit_ui_step(&rel, &ev.dir, &rec);
             ev.steps.push(rec);
-            outcomes.push(TestOutcome { expr: format!("#0 {open_title}"), pass: false, detail: Some(why) });
+            outcomes.push(TestOutcome {
+                expr: format!("#0 {open_title}"),
+                pass: false,
+                detail: Some(why),
+            });
             ev.artifacts = d.failure_scene(dir);
             return (outcomes, ev);
         }
@@ -822,8 +1127,13 @@ impl Runner {
         // ---- 逐步执行：用一个栈展开 repeat / if 的子步骤 ----
         let mut failed = false;
         let all_shots_base = all_shots;
-        let project_root = discover::find_project_root(&dc.path).unwrap_or_else(|| PathBuf::from("."));
-        let mut stack: Vec<Frame> = vec![Frame { steps: steps.to_vec(), pos: 0, lp: None }];
+        let project_root =
+            discover::find_project_root(&dc.path).unwrap_or_else(|| PathBuf::from("."));
+        let mut stack: Vec<Frame> = vec![Frame {
+            steps: steps.to_vec(),
+            pos: 0,
+            lp: None,
+        }];
         let mut n = 0usize;
         'run: loop {
             if cancelled() {
@@ -833,7 +1143,9 @@ impl Runner {
             // ---- 这一层的步骤用完了：循环要判断是否再来一轮 ----
             if top.pos >= top.steps.len() {
                 let mut frame = stack.pop().expect("非空");
-                let Some(mut lp) = frame.lp.take() else { continue };
+                let Some(mut lp) = frame.lp.take() else {
+                    continue;
+                };
                 let name = lp.spec.var_name().to_string();
                 let v = {
                     let mut v = self.vars_for(&dc.chain);
@@ -853,8 +1165,16 @@ impl Runner {
                 }
                 if stop.is_none() && until_err.is_none() {
                     if lp.spec.effective_times().is_some_and(|t| lp.iter >= t) {
-                        stop = Some(if lp.spec.times.is_some() { format!("达到 times = {} 次", lp.iter) } else { format!("轮换的每个值都轮过了（共 {} 轮）", lp.iter) });
-                    } else if lp.spec.for_ms.is_some_and(|ms| lp.started.elapsed().as_millis() as u64 >= ms) {
+                        stop = Some(if lp.spec.times.is_some() {
+                            format!("达到 times = {} 次", lp.iter)
+                        } else {
+                            format!("轮换的每个值都轮过了（共 {} 轮）", lp.iter)
+                        });
+                    } else if lp
+                        .spec
+                        .for_ms
+                        .is_some_and(|ms| lp.started.elapsed().as_millis() as u64 >= ms)
+                    {
                         stop = Some(format!("达到 forMs = {} ms", lp.spec.for_ms.unwrap_or(0)));
                     }
                 }
@@ -864,7 +1184,8 @@ impl Runner {
                     lp.iter += 1;
                     lp.ev_mark = ev.steps.len();
                     lp.out_mark = outcomes.len();
-                    self.runtime_vars.insert(name, VarVal::Str(lp.iter.to_string()));
+                    self.runtime_vars
+                        .insert(name, VarVal::Str(lp.iter.to_string()));
                     for (k, val) in lp.spec.cycle_values(lp.iter) {
                         self.runtime_vars.insert(k, VarVal::Str(val));
                     }
@@ -880,16 +1201,46 @@ impl Runner {
                 // 循环结束：记一条汇总（最后一轮的步骤记录保留在它前面）
                 n += 1;
                 let at = started.elapsed().as_millis() as u64;
-                let why = stop.clone().or(until_err.clone()).unwrap_or_else(|| "已取消".into());
+                let why = stop
+                    .clone()
+                    .or(until_err.clone())
+                    .unwrap_or_else(|| "已取消".into());
                 let title = format!("重复结束：共 {} 次，{}", lp.iter, why);
-                let shot = if all_shots_base { snap(d, &format!("{n:02}-repeat.jpg"), &[], false).ok() } else { None };
-                let status = if until_err.is_some() { UiStepStatus::Failed } else { UiStepStatus::Passed };
-                self.emit(RunEvent::Log { file: rel.clone(), line: self.redact_str(&format!("{} #{n} {title}", if until_err.is_some() { "✘" } else { "✔" })) });
-                let rec = StepRecord { index: n, action: "repeat".into(), title, status, at_ms: at, duration_ms: lp.started.elapsed().as_millis() as u64, screenshot: shot, detail: None };
+                let shot = if all_shots_base {
+                    snap(d, &format!("{n:02}-repeat.jpg"), &[], false).ok()
+                } else {
+                    None
+                };
+                let status = if until_err.is_some() {
+                    UiStepStatus::Failed
+                } else {
+                    UiStepStatus::Passed
+                };
+                self.emit(RunEvent::Log {
+                    file: rel.clone(),
+                    line: self.redact_str(&format!(
+                        "{} #{n} {title}",
+                        if until_err.is_some() { "✘" } else { "✔" }
+                    )),
+                });
+                let rec = StepRecord {
+                    index: n,
+                    action: "repeat".into(),
+                    title,
+                    status,
+                    at_ms: at,
+                    duration_ms: lp.started.elapsed().as_millis() as u64,
+                    screenshot: shot,
+                    detail: None,
+                };
                 self.emit_ui_step(&rel, &ev.dir, &rec);
                 ev.steps.push(rec);
                 if let Some(e) = until_err {
-                    outcomes.push(TestOutcome { expr: format!("#{n} 重复的 until 条件"), pass: false, detail: Some(e) });
+                    outcomes.push(TestOutcome {
+                        expr: format!("#{n} 重复的 until 条件"),
+                        pass: false,
+                        detail: Some(e),
+                    });
                     failed = true;
                     break 'run;
                 }
@@ -915,7 +1266,8 @@ impl Runner {
             let step = render_step(raw, &v);
             let step_ocr = uses_ocr(&step);
             // 只看不动（断言 / 等待）：证据截图可以直接用屏幕文字识别刚用的那一张
-            let observe_only = step_ocr && matches!(step.action(), Some(UiAction::WaitFor | UiAction::Expect));
+            let observe_only =
+                step_ocr && matches!(step.action(), Some(UiAction::WaitFor | UiAction::Expect));
             if step_ocr {
                 let _ = crate::engine::ocr_match::take_note();
             }
@@ -931,7 +1283,11 @@ impl Runner {
                     return Err(Failed::new("每一步只能写一个动作"));
                 };
                 if !action.supported(kind) {
-                    return Err(Failed::new(format!("{} 用例不支持 {}", kind.label(), action.key(kind))));
+                    return Err(Failed::new(format!(
+                        "{} 用例不支持 {}",
+                        kind.label(),
+                        action.key(kind)
+                    )));
                 }
                 if let Some(e) = leftover_error(&step.texts()) {
                     return Err(Failed::new(e));
@@ -939,12 +1295,37 @@ impl Runner {
                 let optional = step.optional == Some(true);
                 let wait_err = |e: WaitErr| -> Result<Done, Failed> {
                     match e {
-                        WaitErr::Timeout(why, _) if optional => Ok(Done { marks: Some(vec![]), shot: None, detail: Some(format!("跳过：{why}")), skipped: true, asserted: false, title: None }),
+                        WaitErr::Timeout(why, _) if optional => Ok(Done {
+                            marks: Some(vec![]),
+                            shot: None,
+                            detail: Some(format!("跳过：{why}")),
+                            skipped: true,
+                            asserted: false,
+                            title: None,
+                        }),
                         WaitErr::Timeout(why, el) => Err(Failed {
                             why: format!("{} 秒内{why}", timeout.as_secs_f64()),
-                            marks: el.map(|e| vec![Mark { rect: e.rect, kind: MarkKind::Failure, point: None }]).unwrap_or_default(),
+                            marks: el
+                                .map(|e| {
+                                    vec![Mark {
+                                        rect: e.rect,
+                                        kind: MarkKind::Failure,
+                                        point: None,
+                                    }]
+                                })
+                                .unwrap_or_default(),
                         }),
-                        WaitErr::Fatal(why, rects) => Err(Failed { why, marks: rects.into_iter().map(|r| Mark { rect: r, kind: MarkKind::Failure, point: None }).collect() }),
+                        WaitErr::Fatal(why, rects) => Err(Failed {
+                            why,
+                            marks: rects
+                                .into_iter()
+                                .map(|r| Mark {
+                                    rect: r,
+                                    kind: MarkKind::Failure,
+                                    point: None,
+                                })
+                                .collect(),
+                        }),
                     }
                 };
                 let loc = step.locator().cloned().unwrap_or_default();
@@ -956,7 +1337,21 @@ impl Runner {
                         };
                         let point = el.rect.center();
                         // 操作前拍：标出点了哪里
-                        let shot = if all_shots { snap(d, &shot_name(key), &[Mark { rect: el.rect, kind: MarkKind::Action, point: Some(point) }], false).ok() } else { None };
+                        let shot = if all_shots {
+                            snap(
+                                d,
+                                &shot_name(key),
+                                &[Mark {
+                                    rect: el.rect,
+                                    kind: MarkKind::Action,
+                                    point: Some(point),
+                                }],
+                                false,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
                         let r = match action {
                             UiAction::Click => d.click(&el),
                             UiAction::LongPress => d.long_press(&el),
@@ -964,7 +1359,14 @@ impl Runner {
                         };
                         r.map_err(|e| Failed::new(format!("{e:#}")))?;
                         d.settle(timeout);
-                        Ok(Done { marks: None, shot, detail: None, skipped: false, asserted: false, title: None })
+                        Ok(Done {
+                            marks: None,
+                            shot,
+                            detail: None,
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                     UiAction::Fill | UiAction::Select => {
                         let el = match wait_element(d, &loc, deadline, true, &cancelled) {
@@ -972,70 +1374,172 @@ impl Runner {
                             Err(e) => return wait_err(e),
                         };
                         let value = step.value.clone().unwrap_or_default();
-                        let mark = Mark { rect: el.rect, kind: MarkKind::Action, point: None };
+                        let mark = Mark {
+                            rect: el.rect,
+                            kind: MarkKind::Action,
+                            point: None,
+                        };
                         let mut title = None;
                         let detail = if action == UiAction::Fill {
-                            d.fill(&el, &value).map_err(|e| Failed { why: format!("{e:#}"), marks: vec![mark] })?;
+                            d.fill(&el, &value).map_err(|e| Failed {
+                                why: format!("{e:#}"),
+                                marks: vec![mark],
+                            })?;
                             if el.secret {
                                 title = Some(format!("填写 {} = ••••••", loc.describe()));
                             }
                             None
                         } else {
-                            let chosen = d.select(&el, &value).map_err(|e| Failed { why: format!("{e:#}"), marks: vec![mark] })?;
+                            let chosen = d.select(&el, &value).map_err(|e| Failed {
+                                why: format!("{e:#}"),
+                                marks: vec![mark],
+                            })?;
                             Some(format!("选中「{chosen}」"))
                         };
                         d.settle(timeout);
-                        Ok(Done { marks: Some(vec![mark]), shot: None, detail, skipped: false, asserted: false, title })
+                        Ok(Done {
+                            marks: Some(vec![mark]),
+                            shot: None,
+                            detail,
+                            skipped: false,
+                            asserted: false,
+                            title,
+                        })
                     }
                     UiAction::WaitFor | UiAction::Expect => {
                         let mut last = String::new();
                         loop {
                             match check_once(d, &loc) {
                                 Ok((true, _, rects)) => {
-                                    let marks = rects.into_iter().map(|r| Mark { rect: r, kind: MarkKind::Verified, point: None }).collect();
-                                    return Ok(Done { marks: Some(marks), shot: None, detail: None, skipped: false, asserted: true, title: None });
+                                    let marks = rects
+                                        .into_iter()
+                                        .map(|r| Mark {
+                                            rect: r,
+                                            kind: MarkKind::Verified,
+                                            point: None,
+                                        })
+                                        .collect();
+                                    return Ok(Done {
+                                        marks: Some(marks),
+                                        shot: None,
+                                        detail: None,
+                                        skipped: false,
+                                        asserted: true,
+                                        title: None,
+                                    });
                                 }
                                 Ok((false, why, rects)) => {
                                     last = why;
                                     if Instant::now() >= deadline || cancelled() {
                                         if optional {
-                                            return Ok(Done { marks: Some(vec![]), shot: None, detail: Some(format!("跳过：{last}")), skipped: true, asserted: false, title: None });
+                                            return Ok(Done {
+                                                marks: Some(vec![]),
+                                                shot: None,
+                                                detail: Some(format!("跳过：{last}")),
+                                                skipped: true,
+                                                asserted: false,
+                                                title: None,
+                                            });
                                         }
-                                        return Err(Failed { why: format!("{} 秒内没有满足：{last}", timeout.as_secs_f64()), marks: rects.into_iter().map(|r| Mark { rect: r, kind: MarkKind::Failure, point: None }).collect() });
+                                        return Err(Failed {
+                                            why: format!(
+                                                "{} 秒内没有满足：{last}",
+                                                timeout.as_secs_f64()
+                                            ),
+                                            marks: rects
+                                                .into_iter()
+                                                .map(|r| Mark {
+                                                    rect: r,
+                                                    kind: MarkKind::Failure,
+                                                    point: None,
+                                                })
+                                                .collect(),
+                                        });
                                     }
                                 }
-                                Err(e) => return Err(Failed::new(format!("{e:#}{}", if last.is_empty() { String::new() } else { format!("（之前：{last}）") }))),
+                                Err(e) => {
+                                    return Err(Failed::new(format!(
+                                        "{e:#}{}",
+                                        if last.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("（之前：{last}）")
+                                        }
+                                    )))
+                                }
                             }
                             std::thread::sleep(kind.poll());
                         }
                     }
                     UiAction::Goto => {
-                        d.goto(step.goto.as_deref().unwrap_or_default()).map_err(|e| Failed::new(format!("{e:#}")))?;
+                        d.goto(step.goto.as_deref().unwrap_or_default())
+                            .map_err(|e| Failed::new(format!("{e:#}")))?;
                         d.settle(timeout);
-                        Ok(Done { marks: Some(vec![]), shot: None, detail: None, skipped: false, asserted: false, title: None })
+                        Ok(Done {
+                            marks: Some(vec![]),
+                            shot: None,
+                            detail: None,
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                     UiAction::Wait => {
                         let w = step.wait.unwrap_or(crate::config::Wait::Ms(0));
                         let ms = w.pick();
                         let until = Instant::now() + Duration::from_millis(ms);
                         while Instant::now() < until && !cancelled() {
-                            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                            std::thread::sleep(
+                                until
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(100)),
+                            );
                         }
-                        let detail = matches!(w, crate::config::Wait::Range(_)).then(|| format!("本次等了 {ms} ms"));
-                        Ok(Done { marks: None, shot: None, detail, skipped: false, asserted: false, title: None })
+                        let detail = matches!(w, crate::config::Wait::Range(_))
+                            .then(|| format!("本次等了 {ms} ms"));
+                        Ok(Done {
+                            marks: None,
+                            shot: None,
+                            detail,
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                     UiAction::Notify => {
                         let n = step.notify.as_ref().expect("notify");
-                        let hook = n.webhook().map(str::to_string).or_else(|| self.ctx.project.notify.webhook.as_ref().map(|h| v.render(h)));
+                        let hook = n.webhook().map(str::to_string).or_else(|| {
+                            self.ctx
+                                .project
+                                .notify
+                                .webhook
+                                .as_ref()
+                                .map(|h| v.render(h))
+                        });
                         match self.notify_once(n.message(), hook.as_deref(), &project_root) {
-                            Ok(detail) => Ok(Done { marks: Some(vec![]), shot: None, detail: Some(detail), skipped: false, asserted: false, title: None }),
-                            Err(why) if optional => Ok(Done { marks: Some(vec![]), shot: None, detail: Some(format!("跳过：{why}")), skipped: true, asserted: false, title: None }),
+                            Ok(detail) => Ok(Done {
+                                marks: Some(vec![]),
+                                shot: None,
+                                detail: Some(detail),
+                                skipped: false,
+                                asserted: false,
+                                title: None,
+                            }),
+                            Err(why) if optional => Ok(Done {
+                                marks: Some(vec![]),
+                                shot: None,
+                                detail: Some(format!("跳过：{why}")),
+                                skipped: true,
+                                asserted: false,
+                                title: None,
+                            }),
                             Err(why) => Err(Failed::new(why)),
                         }
                     }
                     UiAction::If => {
                         let blk = step.if_.as_ref().expect("if");
-                        let until = Instant::now() + Duration::from_millis(step.timeout_ms.unwrap_or(0));
+                        let until =
+                            Instant::now() + Duration::from_millis(step.timeout_ms.unwrap_or(0));
                         let (hit, rects) = loop {
                             match check_once(d, &blk.when) {
                                 Ok((ok, _, rects)) => {
@@ -1048,17 +1552,51 @@ impl Runner {
                             std::thread::sleep(kind.poll());
                         };
                         let branch = if hit { &blk.then } else { &blk.else_ };
-                        let detail = format!("条件{}，执行 {} 里的 {} 步", if hit { "满足" } else { "不满足" }, if hit { "then" } else { "else" }, branch.len());
-                        next_frame = Some(Frame { steps: branch.clone(), pos: 0, lp: None });
-                        let marks = if hit { rects.into_iter().map(|r| Mark { rect: r, kind: MarkKind::Verified, point: None }).collect() } else { vec![] };
-                        Ok(Done { marks: Some(marks), shot: None, detail: Some(detail), skipped: false, asserted: false, title: None })
+                        let detail = format!(
+                            "条件{}，执行 {} 里的 {} 步",
+                            if hit { "满足" } else { "不满足" },
+                            if hit { "then" } else { "else" },
+                            branch.len()
+                        );
+                        next_frame = Some(Frame {
+                            steps: branch.clone(),
+                            pos: 0,
+                            lp: None,
+                        });
+                        let marks = if hit {
+                            rects
+                                .into_iter()
+                                .map(|r| Mark {
+                                    rect: r,
+                                    kind: MarkKind::Verified,
+                                    point: None,
+                                })
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        Ok(Done {
+                            marks: Some(marks),
+                            shot: None,
+                            detail: Some(detail),
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                     UiAction::Break => {
                         if loop_depth == 0 {
                             return Err(Failed::new("break 只能写在 repeat 里面"));
                         }
                         do_break = true;
-                        Ok(Done { marks: None, shot: None, detail: Some("跳出循环".into()), skipped: false, asserted: false, title: None })
+                        Ok(Done {
+                            marks: None,
+                            shot: None,
+                            detail: Some("跳出循环".into()),
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                     UiAction::Repeat => {
                         let r = step.repeat.as_ref().expect("repeat");
@@ -1072,26 +1610,65 @@ impl Runner {
                             return Err(Failed::new("repeat 里没有步骤"));
                         }
                         if loop_depth >= Repeat::MAX_DEPTH {
-                            return Err(Failed::new(format!("repeat 嵌套太深（最多 {} 层）", Repeat::MAX_DEPTH)));
+                            return Err(Failed::new(format!(
+                                "repeat 嵌套太深（最多 {} 层）",
+                                Repeat::MAX_DEPTH
+                            )));
                         }
-                        next_frame = Some(Frame { steps: r.steps.clone(), pos: 0, lp: Some(LoopState { spec: r.clone(), iter: 1, started: Instant::now(), ev_mark: 0, out_mark: 0, broke: false }) });
-                        Ok(Done { marks: None, shot: None, detail: None, skipped: false, asserted: false, title: None })
+                        next_frame = Some(Frame {
+                            steps: r.steps.clone(),
+                            pos: 0,
+                            lp: Some(LoopState {
+                                spec: r.clone(),
+                                iter: 1,
+                                started: Instant::now(),
+                                ev_mark: 0,
+                                out_mark: 0,
+                                broke: false,
+                            }),
+                        });
+                        Ok(Done {
+                            marks: None,
+                            shot: None,
+                            detail: None,
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
-                    UiAction::Screenshot => Ok(Done { marks: Some(vec![]), shot: None, detail: None, skipped: false, asserted: false, title: None }),
+                    UiAction::Screenshot => Ok(Done {
+                        marks: Some(vec![]),
+                        shot: None,
+                        detail: None,
+                        skipped: false,
+                        asserted: false,
+                        title: None,
+                    }),
                     other => {
                         let r = match other {
-                            UiAction::Type => d.type_text(step.type_text.as_deref().unwrap_or_default()),
+                            UiAction::Type => {
+                                d.type_text(step.type_text.as_deref().unwrap_or_default())
+                            }
                             UiAction::Press => d.press(step.press.as_deref().unwrap_or_default()),
                             UiAction::Swipe => d.swipe(step.swipe.as_deref().unwrap_or_default()),
                             UiAction::Back => d.back(),
                             // 桌面应用的 launch 步骤 = 重新启动（先正常退出）
-                            UiAction::Launch => d.launch(kind == UiKind::Desktop || step.clear_data == Some(true)),
+                            UiAction::Launch => {
+                                d.launch(kind == UiKind::Desktop || step.clear_data == Some(true))
+                            }
                             UiAction::Stop => d.stop(),
                             _ => unreachable!(),
                         };
                         r.map_err(|e| Failed::new(format!("{e:#}")))?;
                         d.settle(timeout);
-                        Ok(Done { marks: Some(vec![]), shot: None, detail: None, skipped: false, asserted: false, title: None })
+                        Ok(Done {
+                            marks: Some(vec![]),
+                            shot: None,
+                            detail: None,
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
                     }
                 }
             })();
@@ -1102,7 +1679,8 @@ impl Runner {
                     if let Some(lp) = f.lp.as_mut() {
                         lp.ev_mark = ev.steps.len();
                         lp.out_mark = outcomes.len();
-                        self.runtime_vars.insert(lp.spec.var_name().to_string(), VarVal::Str("1".into()));
+                        self.runtime_vars
+                            .insert(lp.spec.var_name().to_string(), VarVal::Str("1".into()));
                         for (k, val) in lp.spec.cycle_values(1) {
                             self.runtime_vars.insert(k, VarVal::Str(val));
                         }
@@ -1139,20 +1717,26 @@ impl Runner {
 
             // ---- 捕获 ----
             let res = match res {
-                Ok(mut done) if !done.skipped && !step.capture.is_empty() => match self.ui_capture(d, &step, deadline, &cancelled) {
-                    Ok(got) => {
-                        let text = got.iter().map(|(k, v)| format!("{k} = {}", super::clip_preview_short(v))).collect::<Vec<_>>().join("，");
-                        for (k, val) in got {
-                            self.runtime_vars.insert(k, VarVal::Str(val));
+                Ok(mut done) if !done.skipped && !step.capture.is_empty() => {
+                    match self.ui_capture(d, &step, deadline, &cancelled) {
+                        Ok(got) => {
+                            let text = got
+                                .iter()
+                                .map(|(k, v)| format!("{k} = {}", super::clip_preview_short(v)))
+                                .collect::<Vec<_>>()
+                                .join("，");
+                            for (k, val) in got {
+                                self.runtime_vars.insert(k, VarVal::Str(val));
+                            }
+                            done.detail = Some(match done.detail {
+                                Some(d) => format!("{d}；捕获 {text}"),
+                                None => format!("捕获 {text}"),
+                            });
+                            Ok(done)
                         }
-                        done.detail = Some(match done.detail {
-                            Some(d) => format!("{d}；捕获 {text}"),
-                            None => format!("捕获 {text}"),
-                        });
-                        Ok(done)
+                        Err(f) => Err(f),
                     }
-                    Err(f) => Err(f),
-                },
+                }
                 other => other,
             };
 
@@ -1168,7 +1752,14 @@ impl Runner {
                         (Some(s), _) => Some(s),
                         (None, Some(marks)) if all_shots || step.screenshot.is_some() => {
                             let name = match &step.screenshot {
-                                Some(label) => format!("{n:02}-{}.jpg", { let s = file_slug(label); if s.is_empty() { "screenshot".to_string() } else { s } }),
+                                Some(label) => format!("{n:02}-{}.jpg", {
+                                    let s = file_slug(label);
+                                    if s.is_empty() {
+                                        "screenshot".to_string()
+                                    } else {
+                                        s
+                                    }
+                                }),
                                 None => shot_name(key),
                             };
                             match snap(d, &name, &marks, observe_only) {
@@ -1182,13 +1773,35 @@ impl Runner {
                         _ => None,
                     };
                     if done.asserted {
-                        outcomes.push(TestOutcome { expr: format!("#{n} {title}"), pass: true, detail: None });
+                        outcomes.push(TestOutcome {
+                            expr: format!("#{n} {title}"),
+                            pass: true,
+                            detail: None,
+                        });
                     }
-                    (if done.skipped { UiStepStatus::Skipped } else { UiStepStatus::Passed }, shot, done.detail)
+                    (
+                        if done.skipped {
+                            UiStepStatus::Skipped
+                        } else {
+                            UiStepStatus::Passed
+                        },
+                        shot,
+                        done.detail,
+                    )
                 }
                 Err(f) => {
-                    let shot = snap(d, &shot_name(&format!("{key}-failed")), &f.marks, observe_only).ok();
-                    outcomes.push(TestOutcome { expr: format!("#{n} {title}"), pass: false, detail: Some(f.why.clone()) });
+                    let shot = snap(
+                        d,
+                        &shot_name(&format!("{key}-failed")),
+                        &f.marks,
+                        observe_only,
+                    )
+                    .ok();
+                    outcomes.push(TestOutcome {
+                        expr: format!("#{n} {title}"),
+                        pass: false,
+                        detail: Some(f.why.clone()),
+                    });
                     failed = true;
                     ocr_failed = step_ocr;
                     (UiStepStatus::Failed, shot, Some(f.why))
@@ -1204,8 +1817,20 @@ impl Runner {
                 UiStepStatus::Failed => "✘",
                 UiStepStatus::Skipped => "⇣",
             };
-            self.emit(RunEvent::Log { file: rel.clone(), line: self.redact_str(&format!("{mark} #{n} {title}  {duration}ms")) });
-            let rec = StepRecord { index: n, action: key.to_string(), title, status, at_ms: at, duration_ms: duration, screenshot: shot, detail };
+            self.emit(RunEvent::Log {
+                file: rel.clone(),
+                line: self.redact_str(&format!("{mark} #{n} {title}  {duration}ms")),
+            });
+            let rec = StepRecord {
+                index: n,
+                action: key.to_string(),
+                title,
+                status,
+                at_ms: at,
+                duration_ms: duration,
+                screenshot: shot,
+                detail,
+            };
             // 循环里的步骤只写日志：实时面板每轮都追加会越跑越长；通知命令和失败照常推送
             if !in_loop || rec.action == "notify" || rec.status == UiStepStatus::Failed {
                 self.emit_ui_step(&rel, &ev.dir, &rec);
@@ -1217,7 +1842,16 @@ impl Runner {
                     if let Some(lp) = &f.lp {
                         n += 1;
                         let title = format!("重复在第 {} 次中途失败", lp.iter);
-                        let rec = StepRecord { index: n, action: "repeat".into(), title, status: UiStepStatus::Failed, at_ms: started.elapsed().as_millis() as u64, duration_ms: lp.started.elapsed().as_millis() as u64, screenshot: None, detail: None };
+                        let rec = StepRecord {
+                            index: n,
+                            action: "repeat".into(),
+                            title,
+                            status: UiStepStatus::Failed,
+                            at_ms: started.elapsed().as_millis() as u64,
+                            duration_ms: lp.started.elapsed().as_millis() as u64,
+                            screenshot: None,
+                            detail: None,
+                        };
                         self.emit_ui_step(&rel, &ev.dir, &rec);
                         ev.steps.push(rec);
                     }
@@ -1245,7 +1879,16 @@ impl Runner {
         let at = started.elapsed().as_millis() as u64;
         if !failed {
             let shot = snap(d, &format!("{n:02}-final.jpg"), &[], false).ok();
-            let rec = StepRecord { index: n, action: "final".into(), title: "结束画面".into(), status: UiStepStatus::Passed, at_ms: at, duration_ms: 0, screenshot: shot, detail: None };
+            let rec = StepRecord {
+                index: n,
+                action: "final".into(),
+                title: "结束画面".into(),
+                status: UiStepStatus::Passed,
+                at_ms: at,
+                duration_ms: 0,
+                screenshot: shot,
+                detail: None,
+            };
             self.emit_ui_step(&rel, &ev.dir, &rec);
             ev.steps.push(rec);
         } else {
@@ -1255,19 +1898,41 @@ impl Runner {
                 if let Some(frame) = crate::engine::ocr::take_last() {
                     let text = serde_json::to_string_pretty(&frame.to_json()).unwrap_or_default();
                     if crate::fsx::write(dir.join("ocr.json"), text.as_bytes()).is_ok() {
-                        ev.artifacts.push(eui::Artifact { label: "屏幕文字识别（OCR）".into(), file: "ocr.json".into() });
+                        ev.artifacts.push(eui::Artifact {
+                            label: "屏幕文字识别（OCR）".into(),
+                            file: "ocr.json".into(),
+                        });
                     }
                 }
             }
         }
         // ---- 失败回调（onFail）：用例失败时运行通知命令；失败了也不改变用例的结论 ----
         if failed && !on_fail.is_empty() && !cancelled() {
-            let why = outcomes.iter().rev().find(|o| !o.pass).and_then(|o| o.detail.clone().or_else(|| Some(o.expr.clone()))).unwrap_or_else(|| "用例失败".into());
-            let failed_step = ev.steps.iter().rev().find(|r| r.status == UiStepStatus::Failed && r.action != "repeat").map(|r| r.title.clone()).unwrap_or_default();
+            let why = outcomes
+                .iter()
+                .rev()
+                .find(|o| !o.pass)
+                .and_then(|o| o.detail.clone().or_else(|| Some(o.expr.clone())))
+                .unwrap_or_else(|| "用例失败".into());
+            let failed_step = ev
+                .steps
+                .iter()
+                .rev()
+                .find(|r| r.status == UiStepStatus::Failed && r.action != "repeat")
+                .map(|r| r.title.clone())
+                .unwrap_or_default();
             // 失败原因可能很长（带整屏识别结果）：通知里只留开头
-            let why = if why.chars().count() > 200 { format!("{}…", why.chars().take(200).collect::<String>()) } else { why };
-            self.runtime_vars.insert("error".into(), VarVal::Str(self.redact_str(&why)));
-            self.runtime_vars.insert("failedStep".into(), VarVal::Str(self.redact_str(&failed_step)));
+            let why = if why.chars().count() > 200 {
+                format!("{}…", why.chars().take(200).collect::<String>())
+            } else {
+                why
+            };
+            self.runtime_vars
+                .insert("error".into(), VarVal::Str(self.redact_str(&why)));
+            self.runtime_vars.insert(
+                "failedStep".into(),
+                VarVal::Str(self.redact_str(&failed_step)),
+            );
             let v = {
                 let mut v = self.vars_for(&dc.chain);
                 if let Some(row) = row {
@@ -1282,17 +1947,46 @@ impl Runner {
                 let t0 = Instant::now();
                 let (status, detail) = match st.notify.as_ref() {
                     Some(n) => {
-                        let hook = n.webhook().map(str::to_string).or_else(|| self.ctx.project.notify.webhook.as_ref().map(|h| v.render(h)));
+                        let hook = n.webhook().map(str::to_string).or_else(|| {
+                            self.ctx
+                                .project
+                                .notify
+                                .webhook
+                                .as_ref()
+                                .map(|h| v.render(h))
+                        });
                         match self.notify_once(n.message(), hook.as_deref(), &project_root) {
                             Ok(d) => (UiStepStatus::Passed, Some(d)),
                             Err(w) => (UiStepStatus::Failed, Some(w)),
                         }
                     }
-                    None => (UiStepStatus::Failed, Some("失败回调里只能写 notify".to_string())),
+                    None => (
+                        UiStepStatus::Failed,
+                        Some("失败回调里只能写 notify".to_string()),
+                    ),
                 };
                 let title = format!("失败回调：{}", describe_ui_step(&st, kind));
-                self.emit(RunEvent::Log { file: rel.clone(), line: self.redact_str(&format!("{} #{k} {title}", if status == UiStepStatus::Passed { "✔" } else { "✘" })) });
-                let rec = StepRecord { index: k, action: "notify".into(), title, status, at_ms: started.elapsed().as_millis() as u64, duration_ms: t0.elapsed().as_millis() as u64, screenshot: None, detail };
+                self.emit(RunEvent::Log {
+                    file: rel.clone(),
+                    line: self.redact_str(&format!(
+                        "{} #{k} {title}",
+                        if status == UiStepStatus::Passed {
+                            "✔"
+                        } else {
+                            "✘"
+                        }
+                    )),
+                });
+                let rec = StepRecord {
+                    index: k,
+                    action: "notify".into(),
+                    title,
+                    status,
+                    at_ms: started.elapsed().as_millis() as u64,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    screenshot: None,
+                    detail,
+                };
                 self.emit_ui_step(&rel, &ev.dir, &rec);
                 ev.steps.push(rec);
             }
@@ -1301,8 +1995,18 @@ impl Runner {
     }
 
     /// 发一条通知：弹本机通知、记日志、有 webhook 就 POST。内容里 secret 变量的值先脱敏
-    fn notify_once(&self, message: &str, webhook: Option<&str>, project_root: &Path) -> Result<String, String> {
-        let r = super::notify::send(&self.redact_str(message), webhook, project_root, &self.ctx.proxy);
+    fn notify_once(
+        &self,
+        message: &str,
+        webhook: Option<&str>,
+        project_root: &Path,
+    ) -> Result<String, String> {
+        let r = super::notify::send(
+            &self.redact_str(message),
+            webhook,
+            project_root,
+            &self.ctx.proxy,
+        );
         match r.error {
             Some(e) if r.done.is_empty() => Err(e),
             Some(e) => Err(format!("{e}（已完成：{}）", r.done.join("、"))),
@@ -1311,12 +2015,20 @@ impl Runner {
     }
 
     /// 本步完成后的捕获：(变量名, 值)
-    fn ui_capture(&mut self, d: &mut dyn UiDriver, step: &UiStep, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Vec<(String, String)>, Failed> {
+    fn ui_capture(
+        &mut self,
+        d: &mut dyn UiDriver,
+        step: &UiStep,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<(String, String)>, Failed> {
         let mut got = vec![];
         for (name, src) in &step.capture {
             let raw = match src {
                 CaptureSource::Builtin(b) => {
-                    let p = d.page().map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?;
+                    let p = d
+                        .page()
+                        .map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?;
                     match b.as_str() {
                         "url" | "package" | "app" | "host" => p.location,
                         "title" | "activity" | "window" | "desktop" => p.title,
@@ -1324,12 +2036,22 @@ impl Runner {
                     }
                 }
                 CaptureSource::Element(loc) => {
-                    let el = wait_element(d, loc, deadline, false, cancelled).map_err(|e| match e {
-                        WaitErr::Timeout(w, _) | WaitErr::Fatal(w, _) => Failed::new(format!("捕获 {name}：{w}")),
-                    })?;
+                    let el =
+                        wait_element(d, loc, deadline, false, cancelled).map_err(|e| match e {
+                            WaitErr::Timeout(w, _) | WaitErr::Fatal(w, _) => {
+                                Failed::new(format!("捕获 {name}：{w}"))
+                            }
+                        })?;
                     match &loc.attr {
-                        Some(a) => d.attr(&el, a).map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?.ok_or_else(|| Failed::new(format!("捕获 {name}：元素没有属性 {a}")))?,
-                        None => el.value.clone().filter(|v| !v.is_empty()).unwrap_or(el.text.clone()),
+                        Some(a) => d
+                            .attr(&el, a)
+                            .map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?
+                            .ok_or_else(|| Failed::new(format!("捕获 {name}：元素没有属性 {a}")))?,
+                        None => el
+                            .value
+                            .clone()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(el.text.clone()),
                     }
                 }
             };
@@ -1339,9 +2061,18 @@ impl Runner {
             };
             let val = match regex {
                 Some(re) => {
-                    let re = regex::Regex::new(&re).map_err(|e| Failed::new(format!("捕获 {name}：正则写法有误：{e}")))?;
-                    let caps = re.captures(&raw).ok_or_else(|| Failed::new(format!("捕获 {name}：「{}」里没有匹配正则的内容", super::clip_preview_short(&raw))))?;
-                    caps.get(1).or(caps.get(0)).map(|m| m.as_str().to_string()).unwrap_or_default()
+                    let re = regex::Regex::new(&re)
+                        .map_err(|e| Failed::new(format!("捕获 {name}：正则写法有误：{e}")))?;
+                    let caps = re.captures(&raw).ok_or_else(|| {
+                        Failed::new(format!(
+                            "捕获 {name}：「{}」里没有匹配正则的内容",
+                            super::clip_preview_short(&raw)
+                        ))
+                    })?;
+                    caps.get(1)
+                        .or(caps.get(0))
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default()
                 }
                 None => raw,
             };
@@ -1372,9 +2103,18 @@ fn render_step(s: &UiStep, v: &Vars) -> UiStep {
         value: r(&s.value),
         notify: s.notify.as_ref().map(|n| match n {
             crate::config::Notify::Text(t) => crate::config::Notify::Text(v.render(t)),
-            crate::config::Notify::Spec(sp) => crate::config::Notify::Spec(crate::config::NotifySpec { message: v.render(&sp.message), webhook: sp.webhook.as_ref().map(|w| v.render(w)) }),
+            crate::config::Notify::Spec(sp) => {
+                crate::config::Notify::Spec(crate::config::NotifySpec {
+                    message: v.render(&sp.message),
+                    webhook: sp.webhook.as_ref().map(|w| v.render(w)),
+                })
+            }
         }),
-        if_: s.if_.as_ref().map(|b| IfBlock { when: render_locator(&b.when, v), then: b.then.clone(), else_: b.else_.clone() }),
+        if_: s.if_.as_ref().map(|b| IfBlock {
+            when: render_locator(&b.when, v),
+            then: b.then.clone(),
+            else_: b.else_.clone(),
+        }),
         capture: s
             .capture
             .iter()
@@ -1382,7 +2122,9 @@ fn render_step(s: &UiStep, v: &Vars) -> UiStep {
                 (
                     k.clone(),
                     match c {
-                        CaptureSource::Element(l) => CaptureSource::Element(Box::new(render_locator(l, v))),
+                        CaptureSource::Element(l) => {
+                            CaptureSource::Element(Box::new(render_locator(l, v)))
+                        }
                         other => other.clone(),
                     },
                 )
@@ -1413,7 +2155,11 @@ pub fn describe_case(steps: &[UiStep], on_fail: &[UiStep], vars: &Vars, kind: Ui
 fn describe_into(steps: &[UiStep], vars: &Vars, kind: UiKind, depth: usize, out: &mut Vec<String>) {
     let pad = "  ".repeat(depth);
     for (i, s) in steps.iter().enumerate() {
-        out.push(format!("{pad}#{} {}", i + 1, describe_ui_step(&render_step(s, vars), kind)));
+        out.push(format!(
+            "{pad}#{} {}",
+            i + 1,
+            describe_ui_step(&render_step(s, vars), kind)
+        ));
         if let Some(r) = &s.repeat {
             describe_into(&r.steps, vars, kind, depth + 1, out);
         }
@@ -1432,7 +2178,16 @@ mod tests {
     use super::*;
 
     fn rec(index: usize, action: &str, shot: Option<&str>) -> StepRecord {
-        StepRecord { index, action: action.into(), title: String::new(), status: UiStepStatus::Passed, at_ms: 0, duration_ms: 0, screenshot: shot.map(String::from), detail: None }
+        StepRecord {
+            index,
+            action: action.into(),
+            title: String::new(),
+            status: UiStepStatus::Passed,
+            at_ms: 0,
+            duration_ms: 0,
+            screenshot: shot.map(String::from),
+            detail: None,
+        }
     }
 
     #[test]
@@ -1440,9 +2195,26 @@ mod tests {
         assert_eq!(human_duration(35_000), "35 秒");
         assert_eq!(human_duration(552_000), "9 分 12 秒");
         assert_eq!(human_duration(3_720_000), "1 小时 02 分");
-        let lp = |times: Option<u32>, for_ms: Option<u64>| LoopState { spec: Repeat { times, for_ms, ..Default::default() }, iter: 12, started: Instant::now(), ev_mark: 0, out_mark: 0, broke: false };
-        assert_eq!(loop_progress_text(&lp(Some(20), None)), "第 12/20 轮，已运行 0 秒");
-        assert_eq!(loop_progress_text(&lp(None, Some(28_800_000))), "第 12 轮，已运行 0 秒（最长 8 小时 00 分）");
+        let lp = |times: Option<u32>, for_ms: Option<u64>| LoopState {
+            spec: Repeat {
+                times,
+                for_ms,
+                ..Default::default()
+            },
+            iter: 12,
+            started: Instant::now(),
+            ev_mark: 0,
+            out_mark: 0,
+            broke: false,
+        };
+        assert_eq!(
+            loop_progress_text(&lp(Some(20), None)),
+            "第 12/20 轮，已运行 0 秒"
+        );
+        assert_eq!(
+            loop_progress_text(&lp(None, Some(28_800_000))),
+            "第 12 轮，已运行 0 秒（最长 8 小时 00 分）"
+        );
     }
 
     #[test]
@@ -1452,17 +2224,39 @@ mod tests {
             std::fs::write(dir.path().join(f), b"x").unwrap();
         }
         let mut ev = UiEvidence {
-            steps: vec![rec(0, "open", None), rec(1, "tap", Some("01-keep.jpg")), rec(2, "tap", Some("02-tap.jpg")), rec(3, "notify", None), rec(4, "expect", Some("03-final.jpg"))],
+            steps: vec![
+                rec(0, "open", None),
+                rec(1, "tap", Some("01-keep.jpg")),
+                rec(2, "tap", Some("02-tap.jpg")),
+                rec(3, "notify", None),
+                rec(4, "expect", Some("03-final.jpg")),
+            ],
             ..Default::default()
         };
         let mut outcomes = vec![
-            TestOutcome { expr: "前".into(), pass: true, detail: None },
-            TestOutcome { expr: "本轮".into(), pass: true, detail: None },
+            TestOutcome {
+                expr: "前".into(),
+                pass: true,
+                detail: None,
+            },
+            TestOutcome {
+                expr: "本轮".into(),
+                pass: true,
+                detail: None,
+            },
         ];
         // 本轮从第 2 条记录、第 1 条断言开始
         trim_iteration(&mut ev, &mut outcomes, dir.path(), 2, 1);
-        assert_eq!(ev.steps.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 1, 3], "只丢本轮的，notify 保留");
+        assert_eq!(
+            ev.steps.iter().map(|s| s.index).collect::<Vec<_>>(),
+            [0, 1, 3],
+            "只丢本轮的，notify 保留"
+        );
         assert_eq!(outcomes.len(), 1);
-        assert!(dir.path().join("01-keep.jpg").exists() && !dir.path().join("02-tap.jpg").exists() && !dir.path().join("03-final.jpg").exists());
+        assert!(
+            dir.path().join("01-keep.jpg").exists()
+                && !dir.path().join("02-tap.jpg").exists()
+                && !dir.path().join("03-final.jpg").exists()
+        );
     }
 }

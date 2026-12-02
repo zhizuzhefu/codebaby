@@ -3,7 +3,12 @@
 use super::*;
 
 /// 统一报告输出（run / workflow 共用）
-pub(crate) fn emit_report(fmt: &str, results: &[runner::CaseResult], run_report: &report::RunReport, verbose: bool) {
+pub(crate) fn emit_report(
+    fmt: &str,
+    results: &[runner::CaseResult],
+    run_report: &report::RunReport,
+    verbose: bool,
+) {
     match fmt {
         "json" => {
             let mut r = report::RunReport::new(results, verbose, run_report.meta.clone());
@@ -19,7 +24,9 @@ pub(crate) fn emit_report(fmt: &str, results: &[runner::CaseResult], run_report:
         }
         "html" => {
             let path = PathBuf::from("report.html");
-            let root = std::env::current_dir().ok().and_then(|d| session::project_root(&d));
+            let root = std::env::current_dir()
+                .ok()
+                .and_then(|d| session::project_root(&d));
             codebaby_core::fsx::write(&path, report::render_html(run_report, root.as_deref())).ok();
             eprintln!("\x1b[2mHTML 报告: {}\x1b[0m", path.display());
             term::print_summary(results, run_report.compare.as_ref());
@@ -34,7 +41,9 @@ pub(crate) fn emit_report(fmt: &str, results: &[runner::CaseResult], run_report:
 pub(crate) fn check_report_format(fmt: &str) -> Result<(), String> {
     match fmt {
         "term" | "json" | "html" | "junit" => Ok(()),
-        other => Err(format!("不支持的报告格式 {other}（可选 term / json / html / junit）")),
+        other => Err(format!(
+            "不支持的报告格式 {other}（可选 term / json / html / junit）"
+        )),
     }
 }
 
@@ -82,7 +91,10 @@ pub(crate) fn live_steps_hook() -> runner::EventHook {
                     (Some(d), UiStepStatus::Failed) => format!("\n    \x1b[31m{d}\x1b[0m"),
                     _ => String::new(),
                 };
-                eprintln!("  {mark} \x1b[2m#{}\x1b[0m {}  \x1b[2m{}ms\x1b[0m{detail}", step.index, step.title, step.duration_ms);
+                eprintln!(
+                    "  {mark} \x1b[2m#{}\x1b[0m {}  \x1b[2m{}ms\x1b[0m{detail}",
+                    step.index, step.title, step.duration_ms
+                );
             }
             runner::RunEvent::LoopProgress { file, text, .. } => {
                 if *last != *file {

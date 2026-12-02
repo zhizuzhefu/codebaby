@@ -15,31 +15,148 @@ pub const QUICKSTART: &str = include_str!("../../../docs/guide/quickstart.md");
 
 /// 主题：(名称, 中文别名, 标题, 正文)
 pub const TOPICS: &[(&str, &[&str], &str, &str)] = &[
-    ("expect", &["断言"], "断言全集", include_str!("../../../docs/guide/expect.md")),
-    ("capture", &["捕获", "串联"], "捕获与串联", include_str!("../../../docs/guide/capture.md")),
-    ("vars", &["变量"], "变量进阶", include_str!("../../../docs/guide/vars.md")),
-    ("flow", &["流程", "workflow"], "流程", include_str!("../../../docs/guide/flow.md")),
-    ("auth", &["鉴权", "登录"], "配方：鉴权登录", include_str!("../../../docs/guide/auth.md")),
-    ("e2e", &["链路"], "配方：多步链路", include_str!("../../../docs/guide/e2e.md")),
-    ("mixed", &["混合", "多端", "跨端"], "配方：多端混合（API + Web + 手机）", include_str!("../../../docs/guide/mixed.md")),
-    ("data", &["数据驱动", "数据"], "配方：数据驱动", include_str!("../../../docs/guide/data.md")),
-    ("setup", &["造数", "清数"], "配方：造数清数", include_str!("../../../docs/guide/setup.md")),
-    ("env", &["环境", "固定环境"], "环境与固定环境", include_str!("../../../docs/guide/env.md")),
-    ("grpc", &["rpc"], "gRPC", include_str!("../../../docs/guide/grpc.md")),
-    ("ws", &["websocket", "长连接"], "WebSocket", include_str!("../../../docs/guide/ws.md")),
-    ("web", &["界面", "浏览器", "页面"], "Web 界面验收", include_str!("../../../docs/guide/web.md")),
-    ("android", &["安卓", "app", "手机"], "Android 界面验收", include_str!("../../../docs/guide/android.md")),
-    ("desktop", &["mac", "桌面", "macos", "agent-desktop"], "Mac 桌面应用验收", include_str!("../../../docs/guide/desktop.md")),
-    ("vnc", &["远程桌面", "远程", "rfb", "kvm", "rkvm", "屏幕共享"], "远程桌面（VNC）验收", include_str!("../../../docs/guide/vnc.md")),
-    ("ocr", &["文字识别", "屏幕文字", "识别"], "屏幕文字识别（OCR）", include_str!("../../../docs/guide/ocr.md")),
-    ("control", &["循环", "监控", "回调", "条件", "随机等待", "repeat", "notify", "通知"], "循环、条件、随机等待与通知", include_str!("../../../docs/guide/control.md")),
-    ("proxy", &["代理", "socks", "socks5"], "代理", include_str!("../../../docs/guide/proxy.md")),
-    ("scripts", &["脚本", "js"], "进阶 JS 脚本", include_str!("../../../docs/guide/scripts.md")),
-    ("cli", &["命令", "协议"], "命令与调度协议", include_str!("../../../docs/guide/cli.md")),
+    (
+        "expect",
+        &["断言"],
+        "断言全集",
+        include_str!("../../../docs/guide/expect.md"),
+    ),
+    (
+        "capture",
+        &["捕获", "串联"],
+        "捕获与串联",
+        include_str!("../../../docs/guide/capture.md"),
+    ),
+    (
+        "vars",
+        &["变量"],
+        "变量进阶",
+        include_str!("../../../docs/guide/vars.md"),
+    ),
+    (
+        "flow",
+        &["流程", "workflow"],
+        "流程",
+        include_str!("../../../docs/guide/flow.md"),
+    ),
+    (
+        "auth",
+        &["鉴权", "登录"],
+        "配方：鉴权登录",
+        include_str!("../../../docs/guide/auth.md"),
+    ),
+    (
+        "e2e",
+        &["链路"],
+        "配方：多步链路",
+        include_str!("../../../docs/guide/e2e.md"),
+    ),
+    (
+        "mixed",
+        &["混合", "多端", "跨端"],
+        "配方：多端混合（API + Web + 手机）",
+        include_str!("../../../docs/guide/mixed.md"),
+    ),
+    (
+        "data",
+        &["数据驱动", "数据"],
+        "配方：数据驱动",
+        include_str!("../../../docs/guide/data.md"),
+    ),
+    (
+        "setup",
+        &["造数", "清数"],
+        "配方：造数清数",
+        include_str!("../../../docs/guide/setup.md"),
+    ),
+    (
+        "env",
+        &["环境", "固定环境"],
+        "环境与固定环境",
+        include_str!("../../../docs/guide/env.md"),
+    ),
+    (
+        "grpc",
+        &["rpc"],
+        "gRPC",
+        include_str!("../../../docs/guide/grpc.md"),
+    ),
+    (
+        "ws",
+        &["websocket", "长连接"],
+        "WebSocket",
+        include_str!("../../../docs/guide/ws.md"),
+    ),
+    (
+        "web",
+        &["界面", "浏览器", "页面"],
+        "Web 界面验收",
+        include_str!("../../../docs/guide/web.md"),
+    ),
+    (
+        "android",
+        &["安卓", "app", "手机"],
+        "Android 界面验收",
+        include_str!("../../../docs/guide/android.md"),
+    ),
+    (
+        "desktop",
+        &["mac", "桌面", "macos", "agent-desktop"],
+        "Mac 桌面应用验收",
+        include_str!("../../../docs/guide/desktop.md"),
+    ),
+    (
+        "vnc",
+        &["远程桌面", "远程", "rfb", "kvm", "rkvm", "屏幕共享"],
+        "远程桌面（VNC）验收",
+        include_str!("../../../docs/guide/vnc.md"),
+    ),
+    (
+        "ocr",
+        &["文字识别", "屏幕文字", "识别"],
+        "屏幕文字识别（OCR）",
+        include_str!("../../../docs/guide/ocr.md"),
+    ),
+    (
+        "control",
+        &[
+            "循环",
+            "监控",
+            "回调",
+            "条件",
+            "随机等待",
+            "repeat",
+            "notify",
+            "通知",
+        ],
+        "循环、条件、随机等待与通知",
+        include_str!("../../../docs/guide/control.md"),
+    ),
+    (
+        "proxy",
+        &["代理", "socks", "socks5"],
+        "代理",
+        include_str!("../../../docs/guide/proxy.md"),
+    ),
+    (
+        "scripts",
+        &["脚本", "js"],
+        "进阶 JS 脚本",
+        include_str!("../../../docs/guide/scripts.md"),
+    ),
+    (
+        "cli",
+        &["命令", "协议"],
+        "命令与调度协议",
+        include_str!("../../../docs/guide/cli.md"),
+    ),
 ];
 
 fn header() -> String {
-    format!("<!-- codebaby {} · `codebaby guide` 输出，与已安装版本一致 -->\n\n", env!("CARGO_PKG_VERSION"))
+    format!(
+        "<!-- codebaby {} · `codebaby guide` 输出，与已安装版本一致 -->\n\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// 默认输出：速查卡
@@ -52,7 +169,9 @@ pub fn topic(name: &str) -> Option<String> {
     let n = name.trim().to_lowercase();
     match n.as_str() {
         "" | "quickstart" | "速查" | "速查卡" => return Some(quickstart()),
-        "ref" | "reference" | "字段" | "字段参考" => return Some(format!("{}{}", header(), reference())),
+        "ref" | "reference" | "字段" | "字段参考" => {
+            return Some(format!("{}{}", header(), reference()))
+        }
         "all" | "全部" => return Some(full()),
         _ => {}
     }
@@ -64,8 +183,14 @@ pub fn topic(name: &str) -> Option<String> {
 
 /// 主题清单（未知主题时提示）
 pub fn topic_list() -> String {
-    let mut lines: Vec<String> = TOPICS.iter().map(|(k, alias, title, _)| format!("  {k:<8} {title}（{}）", alias.join(" / "))).collect();
-    lines.push(format!("  {:<8} 全部字段参考（由 JSON Schema 生成）", "ref"));
+    let mut lines: Vec<String> = TOPICS
+        .iter()
+        .map(|(k, alias, title, _)| format!("  {k:<8} {title}（{}）", alias.join(" / ")))
+        .collect();
+    lines.push(format!(
+        "  {:<8} 全部字段参考（由 JSON Schema 生成）",
+        "ref"
+    ));
     lines.push(format!("  {:<8} 速查卡 + 全部主题 + 字段参考", "all"));
     lines.join("\n")
 }
@@ -73,7 +198,11 @@ pub fn topic_list() -> String {
 /// 全部：速查卡 + 各主题 + 字段参考
 pub fn full() -> String {
     let mut out = vec![quickstart()];
-    out.extend(TOPICS.iter().map(|(_, _, _, text)| text.trim_end().to_string()));
+    out.extend(
+        TOPICS
+            .iter()
+            .map(|(_, _, _, text)| text.trim_end().to_string()),
+    );
     out.push(reference());
     out.join("\n\n---\n\n")
 }
@@ -84,22 +213,38 @@ pub fn full() -> String {
 pub fn reference() -> String {
     let mut out = String::from("# 字段参考\n\n> `codebaby guide ref` · 由内置 JSON Schema 生成，与 validate 使用同一份；完整 Schema：`codebaby schema --all`\n");
     for (file, schema) in [
-        ("用例 collections/**/NN-名称.json", crate::validate::CASE_SCHEMA),
+        (
+            "用例 collections/**/NN-名称.json",
+            crate::validate::CASE_SCHEMA,
+        ),
         ("集合 collection.json", crate::validate::COLLECTION_SCHEMA),
         ("环境 envs/<环境>.json", crate::validate::ENV_SCHEMA),
         ("项目 codebaby.json", crate::validate::PROJECT_SCHEMA),
     ] {
         let root: Value = serde_json::from_str(schema).expect("内置 schema");
-        out.push_str(&format!("\n## {file}\n\n| 字段 | 类型 | 说明 |\n|------|------|------|\n"));
+        out.push_str(&format!(
+            "\n## {file}\n\n| 字段 | 类型 | 说明 |\n|------|------|------|\n"
+        ));
         for (name, ty, desc) in schema_rows(&root) {
-            out.push_str(&format!("| `{name}` | {ty} | {} |\n", desc.replace('|', "\\|").replace('\n', " ")));
+            out.push_str(&format!(
+                "| `{name}` | {ty} | {} |\n",
+                desc.replace('|', "\\|").replace('\n', " ")
+            ));
         }
     }
     let case: Value = serde_json::from_str(crate::validate::CASE_SCHEMA).expect("内置 schema");
-    if let Some(ops) = case.pointer("/definitions/matcher/anyOf/1/properties").and_then(Value::as_object) {
+    if let Some(ops) = case
+        .pointer("/definitions/matcher/anyOf/1/properties")
+        .and_then(Value::as_object)
+    {
         out.push_str("\n## expect 运算符\n\n| 运算符 | 说明 |\n|--------|------|\n");
         for (op, def) in ops {
-            out.push_str(&format!("| `{op}` | {} |\n", def.get("description").and_then(Value::as_str).unwrap_or_default()));
+            out.push_str(&format!(
+                "| `{op}` | {} |\n",
+                def.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ));
         }
     }
     out
@@ -113,27 +258,51 @@ pub fn schema_rows(root: &Value) -> Vec<(String, String, String)> {
 }
 
 fn resolve<'a>(root: &'a Value, v: &'a Value) -> &'a Value {
-    match v.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')) {
+    match v
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix('#'))
+    {
         Some(ptr) => root.pointer(ptr).unwrap_or(v),
         None => v,
     }
 }
 
 /// seen：正在展开的 $ref。步骤可以嵌套自己（repeat / if 里还是步骤），遇到已在展开的引用只列这一行、不再往里走
-fn walk(root: &Value, node: &Value, prefix: &str, rows: &mut Vec<(String, String, String)>, seen: &mut Vec<String>) {
+fn walk(
+    root: &Value,
+    node: &Value,
+    prefix: &str,
+    rows: &mut Vec<(String, String, String)>,
+    seen: &mut Vec<String>,
+) {
     let node = resolve(root, node);
-    let Some(props) = node.get("properties").and_then(Value::as_object) else { return };
+    let Some(props) = node.get("properties").and_then(Value::as_object) else {
+        return;
+    };
     let ref_of = |v: &Value| v.get("$ref").and_then(Value::as_str).map(str::to_string);
     for (key, raw) in props {
         let def = resolve(root, raw);
         // 旧写法（仍然能读，fmt 会改成规范写法）不进字段参考：guide 只展示规范写法
-        if raw.get("deprecated").and_then(Value::as_bool).unwrap_or(false) {
+        if raw
+            .get("deprecated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             continue;
         }
         let name = format!("{prefix}{key}");
-        let desc = raw.get("description").or_else(|| def.get("description")).and_then(Value::as_str).unwrap_or_default().to_string();
+        let desc = raw
+            .get("description")
+            .or_else(|| def.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         rows.push((name.clone(), type_of(root, def), desc));
-        let mut descend = |r: Option<String>, target: &Value, path: String, rows: &mut Vec<(String, String, String)>| {
+        let mut descend = |r: Option<String>,
+                           target: &Value,
+                           path: String,
+                           rows: &mut Vec<(String, String, String)>| {
             if let Some(r) = &r {
                 if seen.contains(r) {
                     return;
@@ -149,11 +318,27 @@ fn walk(root: &Value, node: &Value, prefix: &str, rows: &mut Vec<(String, String
             descend(ref_of(raw), def, format!("{name}."), rows);
         }
         // 命名对象：workflows.<名称>.steps
-        if let Some(ap_raw) = def.get("additionalProperties").filter(|a| resolve(root, a).get("properties").is_some()) {
-            descend(ref_of(ap_raw), resolve(root, ap_raw), format!("{name}.<名称>."), rows);
+        if let Some(ap_raw) = def
+            .get("additionalProperties")
+            .filter(|a| resolve(root, a).get("properties").is_some())
+        {
+            descend(
+                ref_of(ap_raw),
+                resolve(root, ap_raw),
+                format!("{name}.<名称>."),
+                rows,
+            );
         }
-        if let Some(items_raw) = def.get("items").filter(|i| resolve(root, i).get("properties").is_some()) {
-            descend(ref_of(items_raw), resolve(root, items_raw), format!("{name}[]."), rows);
+        if let Some(items_raw) = def
+            .get("items")
+            .filter(|i| resolve(root, i).get("properties").is_some())
+        {
+            descend(
+                ref_of(items_raw),
+                resolve(root, items_raw),
+                format!("{name}[]."),
+                rows,
+            );
         }
     }
 }
@@ -161,15 +346,31 @@ fn walk(root: &Value, node: &Value, prefix: &str, rows: &mut Vec<(String, String
 fn type_of(root: &Value, def: &Value) -> String {
     let def = resolve(root, def);
     if let Some(e) = def.get("enum").and_then(Value::as_array) {
-        return e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" / ");
+        return e
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" / ");
     }
     let one = |d: &Value| -> Option<String> {
         match d.get("type")? {
-            Value::String(t) => Some(match (t.as_str(), d.get("items").and_then(|i| i.get("type")).and_then(Value::as_str)) {
-                ("array", Some(it)) => format!("{it}[]"),
-                (t, _) => t.to_string(),
-            }),
-            Value::Array(ts) => Some(ts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" / ")),
+            Value::String(t) => Some(
+                match (
+                    t.as_str(),
+                    d.get("items")
+                        .and_then(|i| i.get("type"))
+                        .and_then(Value::as_str),
+                ) {
+                    ("array", Some(it)) => format!("{it}[]"),
+                    (t, _) => t.to_string(),
+                },
+            ),
+            Value::Array(ts) => Some(
+                ts.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            ),
             _ => None,
         }
     };
@@ -227,7 +428,15 @@ pub const CLAUDE_RULE_REL: &str = ".claude/rules/codebaby.md";
 const SUBDIR_NOTE_PREFIX: &str = "> codebaby 项目目录：`";
 
 /// 常见的业务仓库标志文件：与 `.git` 同时出现时视为宿主业务仓，不写根目录 AGENTS.md / CLAUDE.md
-const HOST_MARKERS: &[&str] = &["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+const HOST_MARKERS: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+];
 
 /// 项目里 AI 入口（AGENTS.md 或 .claude/rules/codebaby.md）的状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,10 +472,16 @@ pub fn find_git_root(start: &Path) -> Option<PathBuf> {
         if start.is_absolute() {
             start.to_path_buf()
         } else {
-            std::env::current_dir().map(|c| c.join(start)).unwrap_or_else(|_| start.to_path_buf())
+            std::env::current_dir()
+                .map(|c| c.join(start))
+                .unwrap_or_else(|_| start.to_path_buf())
         }
     });
-    let mut dir = if abs.is_dir() { abs } else { abs.parent()?.to_path_buf() };
+    let mut dir = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent()?.to_path_buf()
+    };
     loop {
         if dir.join(".git").exists() {
             return Some(dir);
@@ -284,7 +499,10 @@ fn claude_rule_content(rel_dir: Option<&str>) -> String {
             let mut lines = AGENTS_MD.lines();
             let head = lines.next().unwrap_or_default();
             let rest: Vec<&str> = lines.collect();
-            format!("{head}\n\n{SUBDIR_NOTE_PREFIX}{rel}/`（执行命令前先进入该目录）\n{}\n", rest.join("\n"))
+            format!(
+                "{head}\n\n{SUBDIR_NOTE_PREFIX}{rel}/`（执行命令前先进入该目录）\n{}\n",
+                rest.join("\n")
+            )
         }
         None => AGENTS_MD.to_string(),
     }
@@ -369,9 +587,13 @@ pub fn agent_entry_status(root: &Path) -> AgentEntryStatus {
 }
 
 fn agent_entry_status_in(root: &Path, past: &[&str]) -> AgentEntryStatus {
-    let agents = std::fs::read_to_string(root.join("AGENTS.md")).ok().map(|t| classify_agents(&t, AGENTS_MD, past));
+    let agents = std::fs::read_to_string(root.join("AGENTS.md"))
+        .ok()
+        .map(|t| classify_agents(&t, AGENTS_MD, past));
     let (rule_path, _) = claude_rule_target(root);
-    let rule = std::fs::read_to_string(&rule_path).ok().map(|t| classify_agents(&normalize_rule_text(&t), AGENTS_MD, past));
+    let rule = std::fs::read_to_string(&rule_path)
+        .ok()
+        .map(|t| classify_agents(&normalize_rule_text(&t), AGENTS_MD, past));
     let statuses: Vec<AgentEntryStatus> = [agents, rule].into_iter().flatten().collect();
     if statuses.is_empty() {
         AgentEntryStatus::Missing
@@ -395,25 +617,37 @@ pub fn write_agent_entry_with(root: &Path, update: bool) -> Result<Vec<ScaffoldE
 }
 
 /// claude_rules = true：显式写入 `.claude/rules/codebaby.md`
-pub fn write_agent_entry_opts(root: &Path, update: bool, claude_rules: bool) -> Result<Vec<ScaffoldEntry>> {
+pub fn write_agent_entry_opts(
+    root: &Path,
+    update: bool,
+    claude_rules: bool,
+) -> Result<Vec<ScaffoldEntry>> {
     write_agent_entry_in(root, update, claude_rules, PAST_AGENTS_SHA256)
 }
 
-fn write_agent_entry_in(root: &Path, update: bool, claude_rules: bool, past: &[&str]) -> Result<Vec<ScaffoldEntry>> {
+fn write_agent_entry_in(
+    root: &Path,
+    update: bool,
+    claude_rules: bool,
+    past: &[&str],
+) -> Result<Vec<ScaffoldEntry>> {
     let git_root = find_git_root(root);
     if claude_rules || is_host_git_repo(root, git_root.as_deref(), past) {
         let (path, rel) = claude_rule_target(root);
         let content = claude_rule_content(rel.as_deref());
         let stale = update
-            && std::fs::read_to_string(&path)
-                .ok()
-                .is_some_and(|t| classify_agents(&normalize_rule_text(&t), AGENTS_MD, past) == AgentEntryStatus::Outdated);
+            && std::fs::read_to_string(&path).ok().is_some_and(|t| {
+                classify_agents(&normalize_rule_text(&t), AGENTS_MD, past)
+                    == AgentEntryStatus::Outdated
+            });
         let created = !path.exists() || stale;
         if created {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("创建目录失败: {}", parent.display()))?;
             }
-            crate::fsx::write(&path, &content).with_context(|| format!("写入失败: {}", path.display()))?;
+            crate::fsx::write(&path, &content)
+                .with_context(|| format!("写入失败: {}", path.display()))?;
         }
         return Ok(vec![ScaffoldEntry { path, created }]);
     }
@@ -423,12 +657,13 @@ fn write_agent_entry_in(root: &Path, update: bool, claude_rules: bool, past: &[&
         let path = root.join(name);
         let stale = update
             && name == "AGENTS.md"
-            && std::fs::read_to_string(&path)
-                .ok()
-                .is_some_and(|t| classify_agents(&t, AGENTS_MD, past) == AgentEntryStatus::Outdated);
+            && std::fs::read_to_string(&path).ok().is_some_and(|t| {
+                classify_agents(&t, AGENTS_MD, past) == AgentEntryStatus::Outdated
+            });
         let created = !path.exists() || stale;
         if created {
-            crate::fsx::write(&path, content).with_context(|| format!("写入失败: {}", path.display()))?;
+            crate::fsx::write(&path, content)
+                .with_context(|| format!("写入失败: {}", path.display()))?;
         }
         out.push(ScaffoldEntry { path, created });
     }
@@ -443,14 +678,18 @@ mod tests {
     #[test]
     fn agents_template_history_is_maintained() {
         /// 当前模板 [`AGENTS_MD`] 的 SHA-256
-        const CURRENT_AGENTS_SHA256: &str = "4819eaacce869afdc88065aa65bba1508117b8377e4f6d7bddac436d25c0dc35";
+        const CURRENT_AGENTS_SHA256: &str =
+            "4819eaacce869afdc88065aa65bba1508117b8377e4f6d7bddac436d25c0dc35";
         assert_eq!(
             sha256_hex(AGENTS_MD),
             CURRENT_AGENTS_SHA256,
             "AGENTS_MD 改了：把改动前的哈希追加到 PAST_AGENTS_SHA256，并把 CURRENT_AGENTS_SHA256 改成 {}",
             sha256_hex(AGENTS_MD)
         );
-        assert!(!PAST_AGENTS_SHA256.contains(&CURRENT_AGENTS_SHA256), "当前模板不该出现在历史列表里");
+        assert!(
+            !PAST_AGENTS_SHA256.contains(&CURRENT_AGENTS_SHA256),
+            "当前模板不该出现在历史列表里"
+        );
     }
 
     #[test]
@@ -458,42 +697,82 @@ mod tests {
         let past_text = "# codebaby 接口测试项目\n旧版模板\n";
         let past = [sha256_hex(past_text)];
         let past: Vec<&str> = past.iter().map(String::as_str).collect();
-        assert_eq!(classify_agents(AGENTS_MD, AGENTS_MD, &past), AgentEntryStatus::Current);
+        assert_eq!(
+            classify_agents(AGENTS_MD, AGENTS_MD, &past),
+            AgentEntryStatus::Current
+        );
         // 恰好是历史版本 = 没人改过：可以更新
-        assert_eq!(classify_agents(past_text, AGENTS_MD, &past), AgentEntryStatus::Outdated);
+        assert_eq!(
+            classify_agents(past_text, AGENTS_MD, &past),
+            AgentEntryStatus::Outdated
+        );
         // 标题相同但被用户改过 / 追加过：当作自己维护的
-        assert_eq!(classify_agents(&format!("{past_text}我们团队的约定：…\n"), AGENTS_MD, &past), AgentEntryStatus::Custom);
-        assert_eq!(classify_agents(&format!("{AGENTS_MD}\n- 自己加的一条\n"), AGENTS_MD, &past), AgentEntryStatus::Custom);
-        assert_eq!(classify_agents("# 我自己的说明\n", AGENTS_MD, &past), AgentEntryStatus::Custom);
+        assert_eq!(
+            classify_agents(&format!("{past_text}我们团队的约定：…\n"), AGENTS_MD, &past),
+            AgentEntryStatus::Custom
+        );
+        assert_eq!(
+            classify_agents(&format!("{AGENTS_MD}\n- 自己加的一条\n"), AGENTS_MD, &past),
+            AgentEntryStatus::Custom
+        );
+        assert_eq!(
+            classify_agents("# 我自己的说明\n", AGENTS_MD, &past),
+            AgentEntryStatus::Custom
+        );
     }
 
     #[test]
     fn quickstart_is_small_and_topics_resolve() {
-        assert!(QUICKSTART.len() <= 6 * 1024, "速查卡应保持在 6KB 内：{} 字节", QUICKSTART.len());
+        assert!(
+            QUICKSTART.len() <= 6 * 1024,
+            "速查卡应保持在 6KB 内：{} 字节",
+            QUICKSTART.len()
+        );
         for (key, alias, _, _) in TOPICS {
             assert!(topic(key).is_some(), "{key}");
             for a in *alias {
                 assert_eq!(topic(a), topic(key), "{a}");
             }
-            assert!(QUICKSTART.contains(&format!("`{key}`")), "速查卡末尾要列出主题 {key}");
+            assert!(
+                QUICKSTART.contains(&format!("`{key}`")),
+                "速查卡末尾要列出主题 {key}"
+            );
         }
         assert!(topic("ref").unwrap().contains("| `expect.body` |"));
         assert!(topic("nope").is_none());
         let all = full();
-        assert!(all.contains("# codebaby 速查卡") && all.contains("# 字段参考") && all.contains("# 配方：数据驱动"));
+        assert!(
+            all.contains("# codebaby 速查卡")
+                && all.contains("# 字段参考")
+                && all.contains("# 配方：数据驱动")
+        );
     }
 
     /// 字段参考由 schema 生成：每个字段都必须有说明，否则参考表里会出现空格子
     #[test]
     fn every_schema_field_is_described() {
-        for schema in [crate::validate::CASE_SCHEMA, crate::validate::COLLECTION_SCHEMA, crate::validate::ENV_SCHEMA, crate::validate::PROJECT_SCHEMA] {
+        for schema in [
+            crate::validate::CASE_SCHEMA,
+            crate::validate::COLLECTION_SCHEMA,
+            crate::validate::ENV_SCHEMA,
+            crate::validate::PROJECT_SCHEMA,
+        ] {
             let root: Value = serde_json::from_str(schema).unwrap();
             for (name, ty, desc) in schema_rows(&root) {
-                assert!(!desc.trim().is_empty(), "{} 的字段 {name}（{ty}）缺少 description", root["title"]);
+                assert!(
+                    !desc.trim().is_empty(),
+                    "{} 的字段 {name}（{ty}）缺少 description",
+                    root["title"]
+                );
             }
         }
         let r = reference();
-        for row in ["| `request.method` | GET / POST", "| `expect.status` |", "| `workflows.<名称>.steps[].run` |", "| `capture` | object |"] {
+        for row in [
+            "| `request.method` | GET / POST",
+            "| `expect.status` |",
+            "| `workflows.<名称>.steps[].run` |",
+            "| `capture` | object |",
+        ] {
             assert!(r.contains(row), "{row}\n{r}");
         }
     }
@@ -501,15 +780,26 @@ mod tests {
     /// 校验 / 改写提示里写的「guide <主题>」必须是真实主题（提示即入口）
     #[test]
     fn hints_point_to_real_topics() {
-        let sources = [include_str!("teach.rs"), include_str!("validate.rs"), include_str!("expect.rs"), include_str!("../../codebaby-cli/src/main.rs")];
+        let sources = [
+            include_str!("teach.rs"),
+            include_str!("validate.rs"),
+            include_str!("expect.rs"),
+            include_str!("../../codebaby-cli/src/main.rs"),
+        ];
         let mut seen = 0;
         for src in sources {
             for part in src.split("guide ").skip(1) {
-                let word: String = part.chars().take_while(|c| c.is_ascii_lowercase() || *c == '2').collect();
+                let word: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || *c == '2')
+                    .collect();
                 if word.is_empty() || matches!(word.as_str(), "all" | "ref") {
                     continue;
                 }
-                assert!(topic(&word).is_some(), "提示里引用了不存在的主题 guide {word}");
+                assert!(
+                    topic(&word).is_some(),
+                    "提示里引用了不存在的主题 guide {word}"
+                );
                 seen += 1;
             }
         }
@@ -523,22 +813,42 @@ mod tests {
         let old = "# codebaby 接口测试项目\n\n旧版内容\n";
         let past = [sha256_hex(old)];
         let past: Vec<&str> = past.iter().map(String::as_str).collect();
-        assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Missing);
+        assert_eq!(
+            agent_entry_status_in(root, &past),
+            AgentEntryStatus::Missing
+        );
         write_agent_entry_in(root, false, false, &past).unwrap();
-        assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Current);
+        assert_eq!(
+            agent_entry_status_in(root, &past),
+            AgentEntryStatus::Current
+        );
         std::fs::write(root.join("AGENTS.md"), old).unwrap();
-        assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Outdated);
+        assert_eq!(
+            agent_entry_status_in(root, &past),
+            AgentEntryStatus::Outdated
+        );
         write_agent_entry_in(root, false, false, &past).unwrap();
-        assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Outdated, "不带 update 不覆盖");
+        assert_eq!(
+            agent_entry_status_in(root, &past),
+            AgentEntryStatus::Outdated,
+            "不带 update 不覆盖"
+        );
         let e = write_agent_entry_in(root, true, false, &past).unwrap();
         assert!(e[0].created && !e[1].created);
-        assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Current);
+        assert_eq!(
+            agent_entry_status_in(root, &past),
+            AgentEntryStatus::Current
+        );
         // 旧版基础上用户改过：不再提示，更新也不覆盖
         let edited = format!("{old}我们团队的约定：…\n");
         std::fs::write(root.join("AGENTS.md"), &edited).unwrap();
         assert_eq!(agent_entry_status_in(root, &past), AgentEntryStatus::Custom);
         write_agent_entry_in(root, true, false, &past).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("AGENTS.md")).unwrap(), edited, "用户改过的文件永不覆盖");
+        assert_eq!(
+            std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            edited,
+            "用户改过的文件永不覆盖"
+        );
     }
 
     #[test]
@@ -547,8 +857,13 @@ mod tests {
         std::fs::write(dir.path().join("CLAUDE.md"), "mine\n").unwrap();
         let entries = write_agent_entry(dir.path()).unwrap();
         assert!(entries[0].created && !entries[1].created);
-        assert_eq!(std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(), "mine\n");
-        assert!(std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap().contains("codebaby guide"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            "mine\n"
+        );
+        assert!(std::fs::read_to_string(dir.path().join("AGENTS.md"))
+            .unwrap()
+            .contains("codebaby guide"));
     }
 
     #[test]
@@ -566,21 +881,38 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].created);
         let rule_path = repo.join(CLAUDE_RULE_REL);
-        assert_eq!(std::fs::canonicalize(&entries[0].path).unwrap(), std::fs::canonicalize(&rule_path).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(&entries[0].path).unwrap(),
+            std::fs::canonicalize(&rule_path).unwrap()
+        );
         let rule = std::fs::read_to_string(&rule_path).unwrap();
         assert!(rule.contains("`e2e/`"), "{rule}");
         assert_eq!(agent_entry_status(&e2e), AgentEntryStatus::Current);
-        assert_eq!(std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), "# host claude\n");
-        assert_eq!(std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(), "# host agents\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(),
+            "# host claude\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+            "# host agents\n"
+        );
         assert!(!e2e.join("AGENTS.md").exists());
         assert!(!e2e.join("CLAUDE.md").exists());
 
         // 根目录模式（宿主仓已有 CLAUDE.md）：同样不覆盖宿主文件
         std::fs::remove_file(&rule_path).unwrap();
         let root_entries = write_agent_entry(repo).unwrap();
-        assert_eq!(std::fs::canonicalize(&root_entries[0].path).unwrap(), std::fs::canonicalize(&rule_path).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(&root_entries[0].path).unwrap(),
+            std::fs::canonicalize(&rule_path).unwrap()
+        );
         assert!(root_entries[0].created);
-        assert!(!std::fs::read_to_string(&rule_path).unwrap().contains(SUBDIR_NOTE_PREFIX));
-        assert_eq!(std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), "# host claude\n");
+        assert!(!std::fs::read_to_string(&rule_path)
+            .unwrap()
+            .contains(SUBDIR_NOTE_PREFIX));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("CLAUDE.md")).unwrap(),
+            "# host claude\n"
+        );
     }
 }

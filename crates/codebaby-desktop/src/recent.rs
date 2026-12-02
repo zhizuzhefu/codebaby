@@ -12,7 +12,10 @@ pub fn app_dir() -> Option<PathBuf> {
     Some(if cfg!(target_os = "macos") {
         home?.join("Library/Application Support/codebaby")
     } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home.map(|h| h.join(".config")))?.join("codebaby")
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".config")))?
+            .join("codebaby")
     })
 }
 

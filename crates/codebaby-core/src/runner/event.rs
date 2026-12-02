@@ -14,22 +14,48 @@ use std::sync::Arc;
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum RunEvent {
     #[serde(rename_all = "camelCase")]
-    RunStarted { id: String, env: String, source: String, planned: usize },
+    RunStarted {
+        id: String,
+        env: String,
+        source: String,
+        planned: usize,
+    },
     /// 流程步骤开始（index 从 0 起）
     #[serde(rename_all = "camelCase")]
-    StepStarted { index: usize, total: usize, label: String, run: String, planned: usize },
+    StepStarted {
+        index: usize,
+        total: usize,
+        label: String,
+        run: String,
+        planned: usize,
+    },
     #[serde(rename_all = "camelCase")]
-    StepFinished { index: usize, passed: usize, failed: usize, skipped: usize },
+    StepFinished {
+        index: usize,
+        passed: usize,
+        failed: usize,
+        skipped: usize,
+    },
     #[serde(rename_all = "camelCase")]
     CaseStarted { file: String, name: String },
     #[serde(rename_all = "camelCase")]
     Log { file: String, line: String },
     /// 界面用例刚完成的一步（`dir` 是证据目录，`step.screenshot` 在其中；用例结束后同样的记录在 `caseFinished` 的 `response.evidence` 里）
     #[serde(rename_all = "camelCase")]
-    UiStep { file: String, dir: String, step: StepRecord },
+    UiStep {
+        file: String,
+        dir: String,
+        step: StepRecord,
+    },
     /// 最外层 `repeat` 每开始一轮发一条：长时间监控时循环里的步骤不逐条推送，实时面板 / 终端靠它看出还在跑、跑到哪了
     #[serde(rename_all = "camelCase")]
-    LoopProgress { file: String, dir: String, round: u32, elapsed_ms: u64, text: String },
+    LoopProgress {
+        file: String,
+        dir: String,
+        round: u32,
+        elapsed_ms: u64,
+        text: String,
+    },
     #[serde(rename_all = "camelCase")]
     CaseFinished { result: CaseReport },
     /// 非用例级提示（teardown 失败等）

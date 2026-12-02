@@ -48,12 +48,21 @@ pub fn load_env(root: &Path, env: &str) -> anyhow::Result<Option<EnvFile>> {
     let base_path = env_path(root, env);
     let local_path = local_env_path(root, env);
     let mut base = match base_path.exists() {
-        true => Some(super::load_strict::<EnvFile>(&base_path).with_context(|| format!("环境文件 {env} 加载失败"))?),
+        true => Some(
+            super::load_strict::<EnvFile>(&base_path)
+                .with_context(|| format!("环境文件 {env} 加载失败"))?,
+        ),
         false => None,
     };
     if local_path.exists() {
-        let local = super::load_strict::<EnvFile>(&local_path).with_context(|| format!("本机覆盖 envs/{env}{LOCAL_SUFFIX} 加载失败"))?;
-        base.get_or_insert_with(|| EnvFile { vars: StringVars::default() }).vars.0.extend(local.vars.0);
+        let local = super::load_strict::<EnvFile>(&local_path)
+            .with_context(|| format!("本机覆盖 envs/{env}{LOCAL_SUFFIX} 加载失败"))?;
+        base.get_or_insert_with(|| EnvFile {
+            vars: StringVars::default(),
+        })
+        .vars
+        .0
+        .extend(local.vars.0);
     }
     Ok(base)
 }

@@ -8,7 +8,10 @@ fn main() -> anyhow::Result<()> {
     let addr = args.next().expect("用法：probe <地址> [截图.ppm]");
     let out = args.next();
     let opts = rkvm::Options {
-        credentials: rkvm::Credentials { username: std::env::var("RKVM_USER").ok(), password: std::env::var("RKVM_PASS").ok() },
+        credentials: rkvm::Credentials {
+            username: std::env::var("RKVM_USER").ok(),
+            password: std::env::var("RKVM_PASS").ok(),
+        },
         timeout: Duration::from_secs(15),
         ..Default::default()
     };
@@ -16,8 +19,27 @@ fn main() -> anyhow::Result<()> {
     let c = rkvm::Client::connect(&addr, &opts)?;
     let i = c.info();
     println!("连接 {} 用时 {:?}", i.addr, t.elapsed());
-    println!("服务端版本 {} → 协议 {}.{}，认证 {}（服务端提供：{}）", i.server_version, i.protocol.0, i.protocol.1, i.security.label(), i.offered.iter().map(|t| t.code().to_string()).collect::<Vec<_>>().join(","));
-    println!("桌面「{}」{}×{}，原生像素 {} 位 / 色深 {}，首帧收到 {} 字节", i.name, i.width, i.height, i.native_bpp, i.native_depth, c.bytes_received());
+    println!(
+        "服务端版本 {} → 协议 {}.{}，认证 {}（服务端提供：{}）",
+        i.server_version,
+        i.protocol.0,
+        i.protocol.1,
+        i.security.label(),
+        i.offered
+            .iter()
+            .map(|t| t.code().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    println!(
+        "桌面「{}」{}×{}，原生像素 {} 位 / 色深 {}，首帧收到 {} 字节",
+        i.name,
+        i.width,
+        i.height,
+        i.native_bpp,
+        i.native_depth,
+        c.bytes_received()
+    );
     let quiet = c.wait_quiet(Duration::from_millis(300), Duration::from_secs(5))?;
     println!("画面稳定：{quiet}，更新序号 {}", c.seq());
     if let Some(path) = out {

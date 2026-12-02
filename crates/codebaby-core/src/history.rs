@@ -3,8 +3,8 @@
 //! CLI 与 Desktop 写入同一目录、同一协议（[`RunReport`]），
 //! AI 在终端跑过的每一次运行，人都能在 Desktop 的 History 面板看到。
 use crate::report::{CaseRef, Comparison, RunReport};
-use std::collections::BTreeMap;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,24 +23,48 @@ pub fn scratch_dir(root: &Path) -> PathBuf {
 
 /// 本次运行的证据目录：写历史的运行放在 `runs/<运行 ID>/`，单发放在 `scratch/<运行 ID>/`
 pub fn artifacts_for(root: &Path, id: &str, recorded: bool) -> crate::runner::ArtifactsDir {
-    let base = if recorded { runs_dir(root) } else { scratch_dir(root) };
+    let base = if recorded {
+        runs_dir(root)
+    } else {
+        scratch_dir(root)
+    };
     if !recorded {
         prune_dirs(&base, KEEP_SCRATCH.saturating_sub(1));
     }
-    crate::runner::ArtifactsDir { root: root.to_path_buf(), dir: base.join(id) }
+    crate::runner::ArtifactsDir {
+        root: root.to_path_buf(),
+        dir: base.join(id),
+    }
 }
 
 /// 运行时的代码版本（结果绑定到提交：哪个版本通过 / 失败一目了然）；不是 git 仓库或没装 git 时为 None
 pub fn git_info(root: &Path) -> Option<crate::report::GitInfo> {
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let commit = git(&["rev-parse", "HEAD"])?;
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
     // 只看已跟踪文件的改动：.codebaby/ 等未跟踪的本地状态不算「改过代码」
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-    Some(crate::report::GitInfo { commit, branch: if branch == "HEAD" { String::new() } else { branch }, dirty })
+    let dirty =
+        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    Some(crate::report::GitInfo {
+        commit,
+        branch: if branch == "HEAD" {
+            String::new()
+        } else {
+            branch
+        },
+        dirty,
+    })
 }
 
 pub fn state_dir(root: &Path) -> PathBuf {
@@ -52,7 +76,10 @@ pub fn runs_dir(root: &Path) -> PathBuf {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 运行 ID：时间戳在前保证文件名序 = 时间序
@@ -64,7 +91,11 @@ pub fn new_run_id(source: &str, started_at_ms: u64) -> String {
 pub fn save(root: &Path, report: &RunReport) -> Result<PathBuf> {
     let dir = runs_dir(root);
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
-    let id = report.meta.as_ref().map(|m| m.id.clone()).unwrap_or_else(|| new_run_id("unknown", now_ms()));
+    let id = report
+        .meta
+        .as_ref()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| new_run_id("unknown", now_ms()));
     let path = dir.join(format!("{id}.json"));
     crate::fsx::write(&path, serde_json::to_vec_pretty(report)?)?;
     prune(&dir, KEEP_RUNS);
@@ -108,10 +139,15 @@ fn remove_artifacts(json: &Path) {
 
 /// 证据保留：最近 keep 次全部保留；更早的只保留有失败的；记录已删除的证据目录一并清掉
 fn prune_artifacts(dir: &Path, keep: usize) {
-    let mut ids: Vec<String> = run_files(dir).iter().filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect();
+    let mut ids: Vec<String> = run_files(dir)
+        .iter()
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
     ids.sort();
     ids.reverse();
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_dir() {
@@ -121,13 +157,20 @@ fn prune_artifacts(dir: &Path, keep: usize) {
         match ids.iter().position(|x| *x == id) {
             None => {
                 // 运行中的证据目录还没有记录文件：只清理一小时前的残留
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3600);
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d.as_secs() > 3600);
                 if old {
                     let _ = std::fs::remove_dir_all(&p);
                 }
             }
             Some(i) if i >= keep => {
-                let failed = load(&dir.join(format!("{id}.json"))).map(|r| r.failed > 0 || r.blocked.is_some()).unwrap_or(false);
+                let failed = load(&dir.join(format!("{id}.json")))
+                    .map(|r| r.failed > 0 || r.blocked.is_some())
+                    .unwrap_or(false);
                 if !failed {
                     let _ = std::fs::remove_dir_all(&p);
                 }
@@ -139,8 +182,14 @@ fn prune_artifacts(dir: &Path, keep: usize) {
 
 /// 只保留最新的 keep 个子目录（单发证据）
 fn prune_dirs(dir: &Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     if dirs.len() <= keep {
         return;
     }
@@ -167,7 +216,11 @@ pub fn clean(root: &Path, c: Clean) -> Result<usize> {
     let cutoff = c.older_than_ms.map(|d| now_ms().saturating_sub(d));
     let mut removed = 0;
     for f in files.iter().skip(c.keep.unwrap_or(0)) {
-        let started = f.file_stem().and_then(|s| s.to_str()).and_then(|s| s.split('-').next()).and_then(|t| t.parse::<u64>().ok());
+        let started = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split('-').next())
+            .and_then(|t| t.parse::<u64>().ok());
         if cutoff.is_some_and(|cut| started.is_none_or(|t| t >= cut)) {
             continue;
         }
@@ -182,7 +235,9 @@ pub fn clean(root: &Path, c: Clean) -> Result<usize> {
 pub fn parse_duration_ms(s: &str) -> Result<u64> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = num.parse().with_context(|| format!("无法解析时长: {s}（例如 30m / 12h / 7d）"))?;
+    let n: u64 = num
+        .parse()
+        .with_context(|| format!("无法解析时长: {s}（例如 30m / 12h / 7d）"))?;
     let unit_ms = match unit {
         "" | "d" => 86_400_000,
         "h" => 3_600_000,
@@ -202,7 +257,12 @@ pub fn list_paths(root: &Path) -> Vec<PathBuf> {
 
 fn run_files(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -220,7 +280,11 @@ pub fn last_status(root: &Path, env: &str) -> BTreeMap<CaseRef, bool> {
             continue;
         }
         for r in e.report.results.iter().filter(|r| !r.skipped) {
-            out.entry(CaseRef { file: r.file.clone(), name: r.name.clone() }).or_insert(r.passed);
+            out.entry(CaseRef {
+                file: r.file.clone(),
+                name: r.name.clone(),
+            })
+            .or_insert(r.passed);
         }
     }
     out
@@ -232,34 +296,63 @@ pub fn last_status(root: &Path, env: &str) -> BTreeMap<CaseRef, bool> {
 /// （如 `collections/03-布置作业`，含子目录）下的用例，时间范围也只看提供了这些结果的运行。没有可汇总的结果时 None。
 /// 汇总出的报告按用例文件序排列；证据（截图）仍指向各自那次运行的证据目录。
 pub fn merge_latest(runs: &[&RunReport], env: &str, collections: &[String]) -> Option<RunReport> {
-    let prefixes: Vec<String> = collections.iter().map(|c| format!("{}/", c.trim_end_matches('/'))).collect();
+    let prefixes: Vec<String> = collections
+        .iter()
+        .map(|c| format!("{}/", c.trim_end_matches('/')))
+        .collect();
     let mut seen: BTreeMap<CaseRef, &crate::report::CaseReport> = BTreeMap::new();
     let mut from: Vec<&crate::report::RunMeta> = vec![];
     for run in runs {
-        let Some(meta) = run.meta.as_ref().filter(|m| m.env == env && !m.dry_run && !m.cancelled) else { continue };
+        let Some(meta) = run
+            .meta
+            .as_ref()
+            .filter(|m| m.env == env && !m.dry_run && !m.cancelled)
+        else {
+            continue;
+        };
         let before = seen.len();
-        for r in run.results.iter().filter(|r| !r.skipped && (prefixes.is_empty() || prefixes.iter().any(|p| r.file.starts_with(p.as_str())))) {
-            seen.entry(CaseRef { file: r.file.clone(), name: r.name.clone() }).or_insert(r);
+        for r in run.results.iter().filter(|r| {
+            !r.skipped
+                && (prefixes.is_empty() || prefixes.iter().any(|p| r.file.starts_with(p.as_str())))
+        }) {
+            seen.entry(CaseRef {
+                file: r.file.clone(),
+                name: r.name.clone(),
+            })
+            .or_insert(r);
         }
         if seen.len() > before {
             from.push(meta);
         }
     }
     let newest = *from.first()?;
-    let oldest_start = from.iter().map(|m| m.started_at_ms).min().unwrap_or(newest.started_at_ms);
+    let oldest_start = from
+        .iter()
+        .map(|m| m.started_at_ms)
+        .min()
+        .unwrap_or(newest.started_at_ms);
     // 各次运行在不同代码版本上时，不把某一个提交当作整份汇总的版本
     let same_git = from.iter().all(|m| m.git == newest.git);
     let meta = crate::report::RunMeta {
         id: format!("latest-{env}"),
         source: "history".into(),
-        command: format!("codebaby export -e {env}{}", collections.iter().map(|c| format!(" -c {}", c.trim_end_matches('/'))).collect::<String>()),
+        command: format!(
+            "codebaby export -e {env}{}",
+            collections
+                .iter()
+                .map(|c| format!(" -c {}", c.trim_end_matches('/')))
+                .collect::<String>()
+        ),
         env: env.into(),
         started_at_ms: oldest_start,
         finished_at_ms: newest.finished_at_ms,
         git: if same_git { newest.git.clone() } else { None },
         ..Default::default()
     };
-    Some(RunReport::from_cases(seen.into_values().cloned().collect(), Some(meta)))
+    Some(RunReport::from_cases(
+        seen.into_values().cloned().collect(),
+        Some(meta),
+    ))
 }
 
 /// [`merge_latest`] 读取项目历史（CLI `history export` 用）
@@ -285,9 +378,13 @@ pub fn compare(baseline: &BTreeMap<CaseRef, bool>, report: &RunReport) -> Option
     }
     let mut c = Comparison::default();
     for r in report.results.iter().filter(|r| !r.skipped) {
-        let key = CaseRef { file: r.file.clone(), name: r.name.clone() };
+        let key = CaseRef {
+            file: r.file.clone(),
+            name: r.name.clone(),
+        };
         // verify 中同一用例可能执行多次（全部用例 + 流程步骤）：只记一次
-        if c.fixed.contains(&key) || c.still_failing.contains(&key) || c.new_failures.contains(&key) {
+        if c.fixed.contains(&key) || c.still_failing.contains(&key) || c.new_failures.contains(&key)
+        {
             continue;
         }
         match (baseline.get(&key), r.passed) {
@@ -302,7 +399,11 @@ pub fn compare(baseline: &BTreeMap<CaseRef, bool>, report: &RunReport) -> Option
 
 /// 最近一次结论为失败的用例文件（相对项目根，执行序；文件已删除的跳过）
 pub fn failed_files(root: &Path, env: &str) -> Vec<String> {
-    let mut files: Vec<String> = last_status(root, env).into_iter().filter(|(_, ok)| !ok).map(|(k, _)| k.file).collect();
+    let mut files: Vec<String> = last_status(root, env)
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(k, _)| k.file)
+        .collect();
     files.dedup();
     files.retain(|f| root.join(f).is_file());
     files
@@ -326,12 +427,22 @@ pub fn flaky(root: &Path, env: &str, current: &RunReport) -> Vec<CaseRef> {
     let mut seen: BTreeMap<(CaseRef, String), (bool, bool)> = BTreeMap::new();
     let mut add = |report: &RunReport| {
         let Some(meta) = &report.meta else { return };
-        let Some(git) = meta.git.as_ref().filter(|g| !g.dirty) else { return };
+        let Some(git) = meta.git.as_ref().filter(|g| !g.dirty) else {
+            return;
+        };
         if meta.dry_run || meta.env != env {
             return;
         }
         for r in report.results.iter().filter(|r| !r.skipped) {
-            let e = seen.entry((CaseRef { file: r.file.clone(), name: r.name.clone() }, git.commit.clone())).or_default();
+            let e = seen
+                .entry((
+                    CaseRef {
+                        file: r.file.clone(),
+                        name: r.name.clone(),
+                    },
+                    git.commit.clone(),
+                ))
+                .or_default();
             if r.passed {
                 e.0 = true;
             } else {
@@ -340,16 +451,27 @@ pub fn flaky(root: &Path, env: &str, current: &RunReport) -> Vec<CaseRef> {
         }
     };
     add(current);
-    let current_id = current.meta.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+    let current_id = current
+        .meta
+        .as_ref()
+        .map(|m| m.id.clone())
+        .unwrap_or_default();
     for path in list_paths(root).into_iter().take(21) {
-        if path.file_stem().is_some_and(|s| s.to_string_lossy() == current_id) {
+        if path
+            .file_stem()
+            .is_some_and(|s| s.to_string_lossy() == current_id)
+        {
             continue;
         }
         if let Ok(r) = load(&path) {
             add(&r);
         }
     }
-    let mut out: Vec<CaseRef> = seen.into_iter().filter(|(_, (p, f))| *p && *f).map(|((c, _), _)| c).collect();
+    let mut out: Vec<CaseRef> = seen
+        .into_iter()
+        .filter(|(_, (p, f))| *p && *f)
+        .map(|((c, _), _)| c)
+        .collect();
     out.dedup();
     out
 }
@@ -362,7 +484,11 @@ mod tests {
     fn save_run(root: &Path, started_at_ms: u64) -> String {
         let id = new_run_id("cli", started_at_ms);
         let id = format!("{id}-{started_at_ms}");
-        let meta = RunMeta { id: id.clone(), started_at_ms, ..Default::default() };
+        let meta = RunMeta {
+            id: id.clone(),
+            started_at_ms,
+            ..Default::default()
+        };
         save(root, &RunReport::from_cases(vec![], Some(meta))).unwrap();
         id
     }
@@ -373,17 +499,43 @@ mod tests {
         let root = dir.path();
         let now = now_ms();
         let day = 86_400_000;
-        let ids: Vec<String> = [10, 8, 3, 1, 0].iter().map(|d| save_run(root, now - d * day - 1000)).collect();
+        let ids: Vec<String> = [10, 8, 3, 1, 0]
+            .iter()
+            .map(|d| save_run(root, now - d * day - 1000))
+            .collect();
         assert_eq!(list(root).len(), 5);
 
         delete(root, &ids[4]).unwrap();
-        assert!(delete(root, &ids[4]).unwrap_err().to_string().contains("不存在"));
+        assert!(delete(root, &ids[4])
+            .unwrap_err()
+            .to_string()
+            .contains("不存在"));
         assert!(delete(root, "../x").is_err());
 
         // 7 天前的：10 天、8 天前两条
-        assert_eq!(clean(root, Clean { older_than_ms: Some(7 * day), ..Default::default() }).unwrap(), 2);
+        assert_eq!(
+            clean(
+                root,
+                Clean {
+                    older_than_ms: Some(7 * day),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            2
+        );
         // 只保留最近 1 条
-        assert_eq!(clean(root, Clean { keep: Some(1), ..Default::default() }).unwrap(), 1);
+        assert_eq!(
+            clean(
+                root,
+                Clean {
+                    keep: Some(1),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            1
+        );
         assert_eq!(list(root)[0].report.meta.as_ref().unwrap().id, ids[3]);
         // 全部清空
         assert_eq!(clean(root, Clean::default()).unwrap(), 1);
@@ -418,7 +570,13 @@ mod tests {
     }
 
     fn run_of(env: &str, started: u64, cases: Vec<crate::report::CaseReport>) -> RunReport {
-        let meta = RunMeta { id: format!("r{started}"), env: env.into(), started_at_ms: started, finished_at_ms: started + 1, ..Default::default() };
+        let meta = RunMeta {
+            id: format!("r{started}"),
+            env: env.into(),
+            started_at_ms: started,
+            finished_at_ms: started + 1,
+            ..Default::default()
+        };
         RunReport::from_cases(cases, Some(meta))
     }
 
@@ -428,28 +586,58 @@ mod tests {
         let other_env = run_of("prod", 25, vec![case_report("a.json", true)]);
         let mut dry = run_of("t", 20, vec![case_report("c.json", true)]);
         dry.meta.as_mut().unwrap().dry_run = true;
-        let older = run_of("t", 10, vec![case_report("a.json", false), case_report("b.json", false)]);
+        let older = run_of(
+            "t",
+            10,
+            vec![case_report("a.json", false), case_report("b.json", false)],
+        );
         let runs = [&newer, &other_env, &dry, &older];
 
         let merged = merge_latest(&runs, "t", &[]).unwrap();
-        let got: Vec<(&str, bool)> = merged.results.iter().map(|r| (r.file.as_str(), r.passed)).collect();
+        let got: Vec<(&str, bool)> = merged
+            .results
+            .iter()
+            .map(|r| (r.file.as_str(), r.passed))
+            .collect();
         // a 只在较早的运行里有（失败）；b 取较新的（通过）；其他环境与 dry-run 不算
         assert_eq!(got, vec![("a.json", false), ("b.json", true)]);
         assert_eq!((merged.total, merged.passed, merged.failed), (2, 1, 1));
         let m = merged.meta.unwrap();
-        assert_eq!((m.started_at_ms, m.finished_at_ms, m.env.as_str()), (10, 31, "t"));
+        assert_eq!(
+            (m.started_at_ms, m.finished_at_ms, m.env.as_str()),
+            (10, 31, "t")
+        );
         assert!(merge_latest(&runs, "nope", &[]).is_none());
         // 只要某个集合：时间范围只看提供了这些结果的运行
         let a = run_of("t", 5, vec![case_report("collections/x/1.json", true)]);
         let b = run_of("t", 90, vec![case_report("collections/y/1.json", false)]);
         let runs = [&b, &a];
         let only_x = merge_latest(&runs, "t", &["collections/x".to_string()]).unwrap();
-        assert_eq!((only_x.total, only_x.meta.as_ref().unwrap().started_at_ms, only_x.meta.as_ref().unwrap().finished_at_ms), (1, 5, 6));
+        assert_eq!(
+            (
+                only_x.total,
+                only_x.meta.as_ref().unwrap().started_at_ms,
+                only_x.meta.as_ref().unwrap().finished_at_ms
+            ),
+            (1, 5, 6)
+        );
         assert!(only_x.meta.unwrap().command.ends_with("-c collections/x"));
         assert!(merge_latest(&runs, "t", &["collections/z".to_string()]).is_none());
         // 多个集合一起：时间范围覆盖提供了结果的全部运行
-        let both = merge_latest(&runs, "t", &["collections/x".to_string(), "collections/y".to_string()]).unwrap();
-        assert_eq!((both.total, both.meta.as_ref().unwrap().started_at_ms), (2, 5));
-        assert!(both.meta.unwrap().command.ends_with("-c collections/x -c collections/y"));
+        let both = merge_latest(
+            &runs,
+            "t",
+            &["collections/x".to_string(), "collections/y".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            (both.total, both.meta.as_ref().unwrap().started_at_ms),
+            (2, 5)
+        );
+        assert!(both
+            .meta
+            .unwrap()
+            .command
+            .ends_with("-c collections/x -c collections/y"));
     }
 }

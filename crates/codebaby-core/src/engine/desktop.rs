@@ -31,13 +31,24 @@ const CALL: Duration = Duration::from_secs(40);
 pub fn find_agent_desktop(configured: Option<&str>) -> Result<PathBuf> {
     let named = |p: &str| -> Option<PathBuf> {
         let pb = PathBuf::from(p);
-        if pb.is_file() { Some(pb) } else { super::cdp::which(p) }
+        if pb.is_file() {
+            Some(pb)
+        } else {
+            super::cdp::which(p)
+        }
     };
-    if let Some(p) = std::env::var("CODEBABY_AGENT_DESKTOP").ok().filter(|s| !s.is_empty()) {
-        return named(&p).ok_or_else(|| anyhow!("找不到 agent-desktop：{p}（环境变量 CODEBABY_AGENT_DESKTOP）"));
+    if let Some(p) = std::env::var("CODEBABY_AGENT_DESKTOP")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        return named(&p).ok_or_else(|| {
+            anyhow!("找不到 agent-desktop：{p}（环境变量 CODEBABY_AGENT_DESKTOP）")
+        });
     }
     if let Some(p) = configured.filter(|s| !s.is_empty()) {
-        return named(p).ok_or_else(|| anyhow!("找不到 agent-desktop：{p}（codebaby.json 的 desktop.agentDesktop）"));
+        return named(p).ok_or_else(|| {
+            anyhow!("找不到 agent-desktop：{p}（codebaby.json 的 desktop.agentDesktop）")
+        });
     }
     if let Some(p) = super::cdp::which("agent-desktop") {
         return Ok(p);
@@ -45,18 +56,38 @@ pub fn find_agent_desktop(configured: Option<&str>) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut dirs: Vec<PathBuf> = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
     if let Some(h) = &home {
-        dirs.extend([h.join(".npm-global/bin"), h.join(".local/bin"), h.join(".cargo/bin"), h.join(".bun/bin"), h.join(".volta/bin")]);
+        dirs.extend([
+            h.join(".npm-global/bin"),
+            h.join(".local/bin"),
+            h.join(".cargo/bin"),
+            h.join(".bun/bin"),
+            h.join(".volta/bin"),
+        ]);
         if let Ok(rd) = std::fs::read_dir(h.join(".nvm/versions/node")) {
             dirs.extend(rd.flatten().map(|e| e.path().join("bin")));
         }
     }
-    if let Some(p) = dirs.into_iter().map(|d| d.join("agent-desktop")).find(|p| p.is_file()) {
+    if let Some(p) = dirs
+        .into_iter()
+        .map(|d| d.join("agent-desktop"))
+        .find(|p| p.is_file())
+    {
         return Ok(p);
     }
     // 最后问一次登录 shell：用户在 .zshrc 里配的 PATH
     if let Some(shell) = std::env::var("SHELL").ok().filter(|s| !s.is_empty()) {
-        if let Ok(out) = Command::new(shell).args(["-lic", "command -v agent-desktop"]).stdin(Stdio::null()).stderr(Stdio::null()).output() {
-            let found = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default().trim().to_string();
+        if let Ok(out) = Command::new(shell)
+            .args(["-lic", "command -v agent-desktop"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let found = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             if !found.is_empty() && Path::new(&found).is_file() {
                 return Ok(PathBuf::from(found));
             }
@@ -101,12 +132,21 @@ pub struct AgentDesktop {
 
 impl AgentDesktop {
     pub fn from_config(cfg: &crate::config::ui::DesktopConfig) -> Result<Self> {
-        Ok(Self { path: find_agent_desktop(cfg.agent_desktop.as_deref())?, headed: cfg.headed.unwrap_or(false) })
+        Ok(Self {
+            path: find_agent_desktop(cfg.agent_desktop.as_deref())?,
+            headed: cfg.headed.unwrap_or(false),
+        })
     }
 
     /// 运行并返回 `data`；信封 ok = false 时返回 [`AdError`]
     pub fn call(&self, args: &[&str], timeout: Duration) -> Result<Value> {
-        let mut child = Command::new(&self.path).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("运行 agent-desktop 失败：{}", self.path.display()))?;
+        let mut child = Command::new(&self.path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("运行 agent-desktop 失败：{}", self.path.display()))?;
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let out = std::thread::spawn(move || {
@@ -127,26 +167,61 @@ impl AgentDesktop {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("agent-desktop {} 超过 {} 秒没有结束（应用可能无响应）", args.first().copied().unwrap_or_default(), timeout.as_secs());
+                bail!(
+                    "agent-desktop {} 超过 {} 秒没有结束（应用可能无响应）",
+                    args.first().copied().unwrap_or_default(),
+                    timeout.as_secs()
+                );
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let out = out.join().unwrap_or_default();
-        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().to_string();
-        parse_envelope(&out).map_err(|e| if err.is_empty() { e } else { anyhow!("{e:#}（{}）", err.lines().last().unwrap_or_default()) })
+        let err = String::from_utf8_lossy(&err.join().unwrap_or_default())
+            .trim()
+            .to_string();
+        parse_envelope(&out).map_err(|e| {
+            if err.is_empty() {
+                e
+            } else {
+                anyhow!("{e:#}（{}）", err.lines().last().unwrap_or_default())
+            }
+        })
     }
 }
 
 /// 解析信封 `{"ok": true, "data": …}` / `{"ok": false, "error": {code, message, …}}`
 pub fn parse_envelope(bytes: &[u8]) -> Result<Value> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|_| anyhow!("agent-desktop 没有返回 JSON：{}", String::from_utf8_lossy(bytes).trim().chars().take(200).collect::<String>()))?;
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| {
+        anyhow!(
+            "agent-desktop 没有返回 JSON：{}",
+            String::from_utf8_lossy(bytes)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )
+    })?;
     if v.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(v.get("data").cloned().unwrap_or(Value::Null));
     }
     let e = v.get("error").cloned().unwrap_or(Value::Null);
-    let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    let delivery = e.pointer("/disposition/delivery").and_then(Value::as_str).unwrap_or("not_delivered");
-    Err(AdError { code: s("code"), message: s("message"), suggestion: s("suggestion"), maybe_delivered: delivery != "not_delivered" }.into())
+    let s = |k: &str| {
+        e.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let delivery = e
+        .pointer("/disposition/delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("not_delivered");
+    Err(AdError {
+        code: s("code"),
+        message: s("message"),
+        suggestion: s("suggestion"),
+        maybe_delivered: delivery != "not_delivered",
+    }
+    .into())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -191,7 +266,10 @@ impl Node {
     }
 
     fn text_input(&self) -> bool {
-        matches!(self.role.as_str(), "textfield" | "textarea" | "searchfield" | "combobox") || self.secret()
+        matches!(
+            self.role.as_str(),
+            "textfield" | "textarea" | "searchfield" | "combobox"
+        ) || self.secret()
     }
 }
 
@@ -211,7 +289,12 @@ pub struct Snapshot {
 
 fn rect_of(v: &Value) -> Rect {
     let n = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-    Rect { x: n("x"), y: n("y"), w: n("width"), h: n("height") }
+    Rect {
+        x: n("x"),
+        y: n("y"),
+        w: n("width"),
+        h: n("height"),
+    }
 }
 
 /// 解析 `snapshot --include-bounds` 的 data
@@ -219,10 +302,26 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot> {
     let tree = data.get("tree").ok_or_else(|| anyhow!("界面结构为空"))?;
     let window = tree.get("bounds").map(rect_of).unwrap_or_default();
     let mut snap = Snapshot {
-        id: data.get("snapshot_id").and_then(Value::as_str).unwrap_or_default().to_string(),
-        app: data.get("app").and_then(Value::as_str).unwrap_or_default().to_string(),
-        window_id: data.pointer("/window/id").and_then(Value::as_str).unwrap_or_default().to_string(),
-        window_title: data.pointer("/window/title").and_then(Value::as_str).unwrap_or_default().to_string(),
+        id: data
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        app: data
+            .get("app")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        window_id: data
+            .pointer("/window/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        window_title: data
+            .pointer("/window/title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         window,
         partial: data.get("complete").and_then(Value::as_bool) == Some(false),
         nodes: vec![],
@@ -232,8 +331,22 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot> {
 }
 
 fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut Vec<Node>) {
-    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let list = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut rect = v.get("bounds").map(rect_of).unwrap_or_default();
     rect.x -= win.x;
     rect.y -= win.y;
@@ -248,7 +361,11 @@ fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut
         }),
         description: s("description"),
         placeholder: s("placeholder"),
-        native_id: v.pointer("/native_id/value").and_then(Value::as_str).unwrap_or_default().to_string(),
+        native_id: v
+            .pointer("/native_id/value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         act_ref: ref_id.clone().or_else(|| parent_ref.map(String::from)),
         ref_id: ref_id.clone(),
         actions: list("available_actions"),
@@ -258,7 +375,12 @@ fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut
     };
     let own = node.act_ref.clone();
     out.push(node);
-    for c in v.get("children").and_then(Value::as_array).into_iter().flatten() {
+    for c in v
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         walk(c, depth + 1, own.as_deref(), win, out);
     }
 }
@@ -282,7 +404,8 @@ pub fn node_matches(n: &Node, loc: &Locator) -> bool {
     let m = |actual: &str, want: &str| super::ui::text_matches(actual, want, exact);
     let value = n.value.as_deref().unwrap_or_default();
     if let Some(id) = &loc.id {
-        if !(n.native_id == *id || (!n.native_id.is_empty() && n.native_id.ends_with(id.as_str()))) {
+        if !(n.native_id == *id || (!n.native_id.is_empty() && n.native_id.ends_with(id.as_str())))
+        {
             return false;
         }
     }
@@ -312,7 +435,10 @@ pub fn node_matches(n: &Node, loc: &Locator) -> bool {
             return false;
         }
         if let Some(name) = &loc.name {
-            if !(m(&n.name, name) || m(&n.description, name) || (n.role == "statictext" && m(value, name))) {
+            if !(m(&n.name, name)
+                || m(&n.description, name)
+                || (n.role == "statictext" && m(value, name)))
+            {
                 return false;
             }
         }
@@ -332,7 +458,11 @@ pub fn outline(snap: &Snapshot) -> String {
             line.push_str(&format!(" \"{}\"", n.name.replace('\n', " ")));
         }
         if let Some(v) = n.value.as_deref().filter(|v| !v.is_empty() && *v != n.name) {
-            let v = if n.secret() { "••••••".to_string() } else { v.replace('\n', " ").chars().take(120).collect() };
+            let v = if n.secret() {
+                "••••••".to_string()
+            } else {
+                v.replace('\n', " ").chars().take(120).collect()
+            };
             line.push_str(&format!(" = {v}"));
         }
         if !n.states.is_empty() {
@@ -354,7 +484,11 @@ pub fn combo(key: &str) -> Result<String> {
         bail!("press 要写按键（Enter / Tab / Escape / Meta+s …）");
     }
     let mut parts: Vec<String> = vec![];
-    let pieces: Vec<&str> = if k == "+" { vec!["+"] } else { k.split('+').collect() };
+    let pieces: Vec<&str> = if k == "+" {
+        vec!["+"]
+    } else {
+        k.split('+').collect()
+    };
     for p in pieces {
         let low = p.trim().to_ascii_lowercase();
         parts.push(match low.as_str() {
@@ -403,13 +537,35 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ad: AgentDesktop, app: String, window_filter: Option<String>, launch_timeout: Duration) -> Self {
-        Self { ad, name: app.clone(), app, window_filter, window_id: None, launch_timeout, snap: Snapshot::default(), scale: 2.0, notes: vec![], shot_aligned: false, shot_origin: (0.0, 0.0) }
+    pub fn new(
+        ad: AgentDesktop,
+        app: String,
+        window_filter: Option<String>,
+        launch_timeout: Duration,
+    ) -> Self {
+        Self {
+            ad,
+            name: app.clone(),
+            app,
+            window_filter,
+            window_id: None,
+            launch_timeout,
+            snap: Snapshot::default(),
+            scale: 2.0,
+            notes: vec![],
+            shot_aligned: false,
+            shot_origin: (0.0, 0.0),
+        }
     }
 
     /// 接管一个已在运行的应用（不启动、不退出它）：snapshot 之类只读场景用
     pub fn attach(&mut self) -> Result<()> {
-        let (name, _) = self.running().ok_or_else(|| anyhow!("应用「{}」没有在运行：先打开它（app 写应用名称或 bundle ID）", self.app))?;
+        let (name, _) = self.running().ok_or_else(|| {
+            anyhow!(
+                "应用「{}」没有在运行：先打开它（app 写应用名称或 bundle ID）",
+                self.app
+            )
+        })?;
         self.name = name;
         self.lock_window()
     }
@@ -451,27 +607,58 @@ impl App {
         let want = self.app.to_lowercase();
         data.get("apps")?.as_array()?.iter().find_map(|a| {
             let name = a.get("name")?.as_str()?.to_string();
-            let bundle = a.get("bundle_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let bundle = a
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             (name.to_lowercase() == want || bundle.to_lowercase() == want).then_some((name, bundle))
         })
     }
 
     /// window 写了标题时：找出标题包含它的窗口并锁定
     fn lock_window(&mut self) -> Result<()> {
-        let Some(filter) = self.window_filter.clone() else { return Ok(()) };
+        let Some(filter) = self.window_filter.clone() else {
+            return Ok(());
+        };
         let data = self.call(&["list-windows", "--app", &self.name])?;
         let wins = data.as_array().cloned().unwrap_or_default();
-        let hits: Vec<&Value> = wins.iter().filter(|w| w.get("title").and_then(Value::as_str).unwrap_or_default().to_lowercase().contains(&filter.to_lowercase())).collect();
+        let hits: Vec<&Value> = wins
+            .iter()
+            .filter(|w| {
+                w.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&filter.to_lowercase())
+            })
+            .collect();
         match hits.as_slice() {
             [one] => {
                 self.window_id = one.get("id").and_then(Value::as_str).map(String::from);
                 Ok(())
             }
             [] => {
-                let titles: Vec<String> = wins.iter().filter_map(|w| w.get("title").and_then(Value::as_str)).map(|t| format!("「{t}」")).collect();
-                bail!("{} 没有标题包含「{filter}」的窗口（现有：{}）", self.name, if titles.is_empty() { "无".to_string() } else { titles.join("、") })
+                let titles: Vec<String> = wins
+                    .iter()
+                    .filter_map(|w| w.get("title").and_then(Value::as_str))
+                    .map(|t| format!("「{t}」"))
+                    .collect();
+                bail!(
+                    "{} 没有标题包含「{filter}」的窗口（现有：{}）",
+                    self.name,
+                    if titles.is_empty() {
+                        "无".to_string()
+                    } else {
+                        titles.join("、")
+                    }
+                )
             }
-            many => bail!("{} 有 {} 个标题包含「{filter}」的窗口：把 window 写得更完整", self.name, many.len()),
+            many => bail!(
+                "{} 有 {} 个标题包含「{filter}」的窗口：把 window 写得更完整",
+                self.name,
+                many.len()
+            ),
         }
     }
 
@@ -479,25 +666,52 @@ impl App {
     fn front_window(&self) -> Result<String> {
         let data = self.call(&["list-windows", "--app", &self.name])?;
         let wins = data.as_array().cloned().unwrap_or_default();
-        let visible = |w: &&Value| w.get("visible").and_then(Value::as_bool) != Some(false) && w.get("minimized").and_then(Value::as_bool) != Some(true);
-        let pick = wins.iter().filter(visible).find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true)).or_else(|| wins.iter().find(visible));
-        pick.and_then(|w| w.get("id").and_then(Value::as_str)).map(String::from).ok_or_else(|| anyhow!("{} 没有可见的窗口", self.name))
+        let visible = |w: &&Value| {
+            w.get("visible").and_then(Value::as_bool) != Some(false)
+                && w.get("minimized").and_then(Value::as_bool) != Some(true)
+        };
+        let pick = wins
+            .iter()
+            .filter(visible)
+            .find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true))
+            .or_else(|| wins.iter().find(visible));
+        pick.and_then(|w| w.get("id").and_then(Value::as_str))
+            .map(String::from)
+            .ok_or_else(|| anyhow!("{} 没有可见的窗口", self.name))
     }
 
     fn snapshot_call(&self, window: Option<&str>) -> Result<Value> {
         let timeout = SNAPSHOT_MS.to_string();
-        let mut args = vec!["snapshot".to_string(), "--include-bounds".into(), "--max-depth".into(), "20".into(), "--timeout-ms".into(), timeout];
+        let mut args = vec![
+            "snapshot".to_string(),
+            "--include-bounds".into(),
+            "--max-depth".into(),
+            "20".into(),
+            "--timeout-ms".into(),
+            timeout,
+        ];
         match window {
-            Some(w) => args.extend(["--app".to_string(), self.name.clone(), "--window-id".into(), w.to_string()]),
+            Some(w) => args.extend([
+                "--app".to_string(),
+                self.name.clone(),
+                "--window-id".into(),
+                w.to_string(),
+            ]),
             None => args.extend(self.target()),
         }
-        self.ad.call(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), Duration::from_millis(SNAPSHOT_MS + 15_000))
+        self.ad.call(
+            &args.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            Duration::from_millis(SNAPSHOT_MS + 15_000),
+        )
     }
 
     fn refresh(&mut self) -> Result<()> {
         self.lock_window()?;
         let data = match self.snapshot_call(None) {
-            Err(e) if self.window_id.is_none() && matches!(e.downcast_ref::<AdError>(), Some(a) if a.code == "AMBIGUOUS_TARGET") => {
+            Err(e)
+                if self.window_id.is_none()
+                    && matches!(e.downcast_ref::<AdError>(), Some(a) if a.code == "AMBIGUOUS_TARGET") =>
+            {
                 let w = self.front_window()?;
                 self.snapshot_call(Some(&w))?
             }
@@ -516,16 +730,26 @@ impl App {
     fn element_of(&self, i: usize) -> Element {
         let n = &self.snap.nodes[i];
         let visible = !n.has_state("hidden") && !n.has_state("offscreen") && !n.rect.is_empty();
-        let valued = !matches!(n.role.as_str(), "checkbox" | "radiobutton" | "switch" | "scrollbar" | "statictext" | "menubutton");
+        let valued = !matches!(
+            n.role.as_str(),
+            "checkbox" | "radiobutton" | "switch" | "scrollbar" | "statictext" | "menubutton"
+        );
         let value = n.value.clone().filter(|_| valued);
         let text = if n.text_input() {
             n.value.clone().unwrap_or_default()
         } else if n.role == "statictext" {
-            n.value.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| n.name.clone())
+            n.value
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| n.name.clone())
         } else if !n.name.is_empty() {
             n.name.clone()
         } else {
-            n.value.clone().filter(|_| valued).filter(|v| !v.is_empty()).unwrap_or_else(|| n.description.clone())
+            n.value
+                .clone()
+                .filter(|_| valued)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| n.description.clone())
         };
         Element {
             handle: i,
@@ -533,29 +757,68 @@ impl App {
             visible,
             enabled: !n.has_state("disabled"),
             checked: n.checkable().then(|| n.has_state("checked")),
-            editable: n.text_input() && !n.has_state("readonly") && (n.can("SetValue") || n.can("TypeText")),
+            editable: n.text_input()
+                && !n.has_state("readonly")
+                && (n.can("SetValue") || n.can("TypeText")),
             readonly: n.has_state("readonly"),
             text,
             value: if n.secret() { None } else { value },
             secret: n.secret(),
-            tag: format!("{}{}", n.role, if n.name.is_empty() { String::new() } else { format!(" \"{}\"", n.name.chars().take(30).collect::<String>()) }),
+            tag: format!(
+                "{}{}",
+                n.role,
+                if n.name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" \"{}\"", n.name.chars().take(30).collect::<String>())
+                }
+            ),
             ..Default::default()
         }
     }
 
     /// 元素当前可用来操作的引用；快照过期（STALE_REF / AMBIGUOUS_TARGET）时重新读界面，按角色 + 名称 + 标识找回同一个元素再试一次
-    fn with_ref(&mut self, el: &Element, op: &dyn Fn(&AgentDesktop, &str) -> Result<Value>) -> Result<()> {
-        let node = self.snap.nodes.get(el.handle).cloned().ok_or_else(|| anyhow!("元素已失效，请重新查找"))?;
-        let r = node.act_ref.clone().ok_or_else(|| anyhow!("{} 没有可操作的无障碍引用（只有真实鼠标才能点它，暂不支持）", el.tag))?;
+    fn with_ref(
+        &mut self,
+        el: &Element,
+        op: &dyn Fn(&AgentDesktop, &str) -> Result<Value>,
+    ) -> Result<()> {
+        let node = self
+            .snap
+            .nodes
+            .get(el.handle)
+            .cloned()
+            .ok_or_else(|| anyhow!("元素已失效，请重新查找"))?;
+        let r = node.act_ref.clone().ok_or_else(|| {
+            anyhow!(
+                "{} 没有可操作的无障碍引用（只有真实鼠标才能点它，暂不支持）",
+                el.tag
+            )
+        })?;
         match op(&self.ad, &r) {
             Ok(_) => Ok(()),
-            Err(e) if matches!(e.downcast_ref::<AdError>(), Some(a) if matches!(a.code.as_str(), "STALE_REF" | "AMBIGUOUS_TARGET" | "SNAPSHOT_NOT_FOUND") && !a.maybe_delivered) => {
+            Err(e) if matches!(e.downcast_ref::<AdError>(), Some(a) if matches!(a.code.as_str(), "STALE_REF" | "AMBIGUOUS_TARGET" | "SNAPSHOT_NOT_FOUND") && !a.maybe_delivered) =>
+            {
                 self.refresh()?;
-                let same = self.snap.nodes.iter().filter(|n| n.role == node.role && n.name == node.name && n.native_id == node.native_id && n.act_ref.is_some()).min_by(|a, b| {
-                    let d = |n: &&Node| (n.rect.x - node.rect.x).abs() + (n.rect.y - node.rect.y).abs();
-                    d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let r2 = same.and_then(|n| n.act_ref.clone()).ok_or_else(|| anyhow!("{} 在操作前消失了（界面已变化）", el.tag))?;
+                let same = self
+                    .snap
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.role == node.role
+                            && n.name == node.name
+                            && n.native_id == node.native_id
+                            && n.act_ref.is_some()
+                    })
+                    .min_by(|a, b| {
+                        let d = |n: &&Node| {
+                            (n.rect.x - node.rect.x).abs() + (n.rect.y - node.rect.y).abs()
+                        };
+                        d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                let r2 = same
+                    .and_then(|n| n.act_ref.clone())
+                    .ok_or_else(|| anyhow!("{} 在操作前消失了（界面已变化）", el.tag))?;
                 op(&self.ad, &r2).map(|_| ())
             }
             Err(e) => Err(e),
@@ -576,7 +839,11 @@ impl App {
         self.snap
             .nodes
             .iter()
-            .find(|n| n.has_state("focused") && n.act_ref.is_some() && (n.can("TypeText") || n.can("SetValue")))
+            .find(|n| {
+                n.has_state("focused")
+                    && n.act_ref.is_some()
+                    && (n.can("TypeText") || n.can("SetValue"))
+            })
             .cloned()
             .ok_or_else(|| anyhow!("当前焦点不在输入框里：先 click 输入框，或改用 fill"))
     }
@@ -586,13 +853,26 @@ impl App {
         self.lock_window()?;
         let data = self.call(&["list-windows", "--app", &self.name])?;
         let wins = data.as_array().cloned().unwrap_or_default();
-        let visible = |w: &&Value| w.get("visible").and_then(Value::as_bool) != Some(false) && w.get("minimized").and_then(Value::as_bool) != Some(true);
+        let visible = |w: &&Value| {
+            w.get("visible").and_then(Value::as_bool) != Some(false)
+                && w.get("minimized").and_then(Value::as_bool) != Some(true)
+        };
         let pick = match &self.window_id {
-            Some(id) => wins.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id.as_str())),
-            None => wins.iter().filter(visible).find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true)).or_else(|| wins.iter().find(visible)),
+            Some(id) => wins
+                .iter()
+                .find(|w| w.get("id").and_then(Value::as_str) == Some(id.as_str())),
+            None => wins
+                .iter()
+                .filter(visible)
+                .find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true))
+                .or_else(|| wins.iter().find(visible)),
         };
         let w = pick.ok_or_else(|| anyhow!("{} 没有可见的窗口", self.name))?;
-        self.snap.window_id = w.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.snap.window_id = w
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if let Some(b) = w.get("bounds") {
             self.snap.window = rect_of(b);
         }
@@ -614,7 +894,13 @@ impl App {
             bail!("窗口在识别之后被移动了，位置已经对不上：请重试");
         }
         let id = self.snap.window_id.clone();
-        self.call(&["focus-window", "--app", &self.name.clone(), "--window-id", &id])?;
+        self.call(&[
+            "focus-window",
+            "--app",
+            &self.name.clone(),
+            "--window-id",
+            &id,
+        ])?;
         let (cx, cy) = el.rect.center();
         let xy = format!("--xy={:.1},{:.1}", origin.0 + cx, origin.1 + cy);
         self.call(&[command, &xy, "--headed"]).map(|_| ())
@@ -622,7 +908,10 @@ impl App {
 
     /// 经剪贴板往当前焦点粘贴文字（点进了没有无障碍引用的输入框时用），粘贴后恢复原来的剪贴板
     fn paste(&mut self, text: &str) -> Result<()> {
-        let old = self.call(&["clipboard-get"]).ok().and_then(|v| v.get("text").and_then(Value::as_str).map(String::from));
+        let old = self
+            .call(&["clipboard-get"])
+            .ok()
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(String::from));
         self.call(&["clipboard-set", text])?;
         let r = self.press("Meta+v");
         std::thread::sleep(Duration::from_millis(150));
@@ -638,16 +927,35 @@ impl App {
     }
 
     fn screenshot_png(&self) -> Result<(Vec<u8>, f64)> {
-        let tmp = std::env::temp_dir().join(format!("codebaby-desktop-{}-{}.png", std::process::id(), crate::history::now_ms()));
+        let tmp = std::env::temp_dir().join(format!(
+            "codebaby-desktop-{}-{}.png",
+            std::process::id(),
+            crate::history::now_ms()
+        ));
         let path = tmp.to_string_lossy().to_string();
         // 截的是最近一次读界面时操作的那个窗口（多窗口时目标应用名不足以确定窗口）
-        let target = if self.snap.window_id.is_empty() { self.target() } else { vec!["--app".into(), self.name.clone(), "--window-id".into(), self.snap.window_id.clone()] };
+        let target = if self.snap.window_id.is_empty() {
+            self.target()
+        } else {
+            vec![
+                "--app".into(),
+                self.name.clone(),
+                "--window-id".into(),
+                self.snap.window_id.clone(),
+            ]
+        };
         let r = self.call_with(&["screenshot"], &[target, vec![path.clone()]].concat());
         let bytes = std::fs::read(&tmp);
         let _ = std::fs::remove_file(&tmp);
         let data = r?;
-        let scale = data.get("scale_factor").and_then(Value::as_f64).unwrap_or(2.0);
-        Ok((bytes.context("读取截图失败（屏幕录制权限没开时会这样）")?, scale))
+        let scale = data
+            .get("scale_factor")
+            .and_then(Value::as_f64)
+            .unwrap_or(2.0);
+        Ok((
+            bytes.context("读取截图失败（屏幕录制权限没开时会这样）")?,
+            scale,
+        ))
     }
 }
 
@@ -669,12 +977,17 @@ pub fn crop_to_window(png: &[u8], window: &Rect, scale: f64) -> Option<Vec<u8>> 
     }
     let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
     // 范围和窗口尺寸对不上（没有阴影 / 不是整窗截图）：不裁
-    if window.is_empty() || ((cw as f64) - window.w * scale).abs() > 4.0 || ((ch as f64) - window.h * scale).abs() > 4.0 {
+    if window.is_empty()
+        || ((cw as f64) - window.w * scale).abs() > 4.0
+        || ((ch as f64) - window.h * scale).abs() > 4.0
+    {
         return None;
     }
     let cropped = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
     let mut out = vec![];
-    image::DynamicImage::ImageRgba8(cropped).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    image::DynamicImage::ImageRgba8(cropped)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
     Some(out)
 }
 
@@ -685,13 +998,19 @@ impl UiDriver for App {
 
     fn find(&mut self, loc: &Locator) -> Result<Vec<Element>> {
         if loc.css.is_some() || loc.test_id.is_some() {
-            bail!("Mac 桌面用 role + name / text / label / id / desc 定位（css / testId 只用于 Web）");
+            bail!(
+                "Mac 桌面用 role + name / text / label / id / desc 定位（css / testId 只用于 Web）"
+            );
         }
         match self.refresh() {
             Ok(()) => {}
             // 窗口正在打开 / 关闭的瞬间：当作暂时没找到，让步骤继续等到超时
-            Err(e) if matches!(e.downcast_ref::<AdError>(), Some(a) if a.code == "WINDOW_NOT_FOUND") => {
-                self.snap = Snapshot { app: self.name.clone(), ..Default::default() };
+            Err(e) if matches!(e.downcast_ref::<AdError>(), Some(a) if a.code == "WINDOW_NOT_FOUND") =>
+            {
+                self.snap = Snapshot {
+                    app: self.name.clone(),
+                    ..Default::default()
+                };
                 let note = format!("{} 当前没有可见窗口", self.name);
                 if !self.notes.contains(&note) {
                     self.notes.push(note);
@@ -700,7 +1019,10 @@ impl UiDriver for App {
             }
             Err(e) => return Err(e),
         }
-        Ok((0..self.snap.nodes.len()).filter(|i| node_matches(&self.snap.nodes[*i], loc)).map(|i| self.element_of(i)).collect())
+        Ok((0..self.snap.nodes.len())
+            .filter(|i| node_matches(&self.snap.nodes[*i], loc))
+            .map(|i| self.element_of(i))
+            .collect())
     }
 
     fn page(&mut self) -> Result<PageInfo> {
@@ -708,22 +1030,40 @@ impl UiDriver for App {
         let data = self.call(&["list-windows", "--app", &self.name])?;
         let wins = data.as_array().cloned().unwrap_or_default();
         let pick = match &self.window_id {
-            Some(id) => wins.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id.as_str())),
-            None => wins.iter().find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true)).or(wins.first()),
+            Some(id) => wins
+                .iter()
+                .find(|w| w.get("id").and_then(Value::as_str) == Some(id.as_str())),
+            None => wins
+                .iter()
+                .find(|w| w.get("is_focused").and_then(Value::as_bool) == Some(true))
+                .or(wins.first()),
         };
-        Ok(PageInfo { location: self.name.clone(), title: pick.and_then(|w| w.get("title").and_then(Value::as_str)).unwrap_or_default().to_string() })
+        Ok(PageInfo {
+            location: self.name.clone(),
+            title: pick
+                .and_then(|w| w.get("title").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string(),
+        })
     }
 
     fn actionable(&mut self, el: &Element) -> Result<Actionable> {
         if el.visual {
             return Ok(Actionable::Ok(el.clone()));
         }
-        let Some(n) = self.snap.nodes.get(el.handle) else { bail!("元素已失效，请重新查找") };
+        let Some(n) = self.snap.nodes.get(el.handle) else {
+            bail!("元素已失效，请重新查找")
+        };
         if n.act_ref.is_none() {
-            bail!("{} 没有可操作的无障碍引用（只有真实鼠标才能点它，暂不支持）", el.tag);
+            bail!(
+                "{} 没有可操作的无障碍引用（只有真实鼠标才能点它，暂不支持）",
+                el.tag
+            );
         }
         if n.has_state("offscreen") {
-            return Ok(Actionable::NotYet("不在窗口可见范围内（先 swipe 滚动到它）".into()));
+            return Ok(Actionable::NotYet(
+                "不在窗口可见范围内（先 swipe 滚动到它）".into(),
+            ));
         }
         Ok(Actionable::Ok(el.clone()))
     }
@@ -753,7 +1093,12 @@ impl UiDriver for App {
             self.press("Meta+a")?;
             return self.paste(value);
         }
-        let node = self.snap.nodes.get(el.handle).cloned().ok_or_else(|| anyhow!("元素已失效，请重新查找"))?;
+        let node = self
+            .snap
+            .nodes
+            .get(el.handle)
+            .cloned()
+            .ok_or_else(|| anyhow!("元素已失效，请重新查找"))?;
         if !el.editable {
             bail!("{} 不是可编辑的输入框，无法填写", el.tag);
         }
@@ -795,7 +1140,9 @@ impl UiDriver for App {
         let c = combo(key)?;
         let mut args = vec!["press".to_string(), c];
         args.extend(self.target());
-        self.ad.call(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), CALL).map(|_| ())
+        self.ad
+            .call(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), CALL)
+            .map(|_| ())
     }
 
     fn swipe(&mut self, direction: &str) -> Result<()> {
@@ -805,7 +1152,9 @@ impl UiDriver for App {
             "down" => "up",
             "left" => "right",
             "right" => "left",
-            other => bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}"),
+            other => {
+                bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}")
+            }
         };
         self.refresh()?;
         let area = self
@@ -813,10 +1162,19 @@ impl UiDriver for App {
             .nodes
             .iter()
             .filter(|n| n.role == "scrollarea" && n.ref_id.is_some() && !n.has_state("hidden"))
-            .max_by(|a, b| (a.rect.w * a.rect.h).partial_cmp(&(b.rect.w * b.rect.h)).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| {
+                (a.rect.w * a.rect.h)
+                    .partial_cmp(&(b.rect.w * b.rect.h))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .and_then(|n| n.ref_id.clone())
             .ok_or_else(|| anyhow!("窗口里没有可滚动的区域"))?;
-        self.ad.call(&["scroll", &area, "--direction", scroll, "--amount", "5"], CALL).map(|_| ())
+        self.ad
+            .call(
+                &["scroll", &area, "--direction", scroll, "--amount", "5"],
+                CALL,
+            )
+            .map(|_| ())
     }
 
     fn back(&mut self) -> Result<()> {
@@ -856,7 +1214,11 @@ impl UiDriver for App {
         loop {
             match self.page() {
                 Ok(p) if !p.title.is_empty() || self.window_id.is_some() => return Ok(()),
-                _ if Instant::now() >= deadline => bail!("{} {} 秒内没有出现窗口", self.name, self.launch_timeout.as_secs()),
+                _ if Instant::now() >= deadline => bail!(
+                    "{} {} 秒内没有出现窗口",
+                    self.name,
+                    self.launch_timeout.as_secs()
+                ),
                 _ => std::thread::sleep(Duration::from_millis(250)),
             }
         }
@@ -888,7 +1250,9 @@ impl UiDriver for App {
     }
 
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>> {
-        let Some(n) = self.snap.nodes.get(el.handle) else { return Ok(None) };
+        let Some(n) = self.snap.nodes.get(el.handle) else {
+            return Ok(None);
+        };
         Ok(match name {
             "role" => Some(n.role.clone()),
             "name" | "title" => Some(n.name.clone()),
@@ -906,40 +1270,112 @@ impl UiDriver for App {
             self.notes.push("失败时读取界面结构也失败了".into());
         }
         let text = outline(&self.snap);
-        if !self.snap.nodes.is_empty() && crate::fsx::write(dir.join("accessibility.txt"), text.as_bytes()).is_ok() {
-            out.push(Artifact { label: "界面结构（无障碍树）".into(), file: "accessibility.txt".into() });
+        if !self.snap.nodes.is_empty()
+            && crate::fsx::write(dir.join("accessibility.txt"), text.as_bytes()).is_ok()
+        {
+            out.push(Artifact {
+                label: "界面结构（无障碍树）".into(),
+                file: "accessibility.txt".into(),
+            });
         }
         if let Ok(w) = self.call(&["list-windows", "--app", &self.name]) {
             let lines: Vec<String> = w
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|w| format!("{}  「{}」{}", w.get("id").and_then(Value::as_str).unwrap_or_default(), w.get("title").and_then(Value::as_str).unwrap_or_default(), if w.get("is_focused").and_then(Value::as_bool) == Some(true) { "  （焦点）" } else { "" }))
+                .map(|w| {
+                    format!(
+                        "{}  「{}」{}",
+                        w.get("id").and_then(Value::as_str).unwrap_or_default(),
+                        w.get("title").and_then(Value::as_str).unwrap_or_default(),
+                        if w.get("is_focused").and_then(Value::as_bool) == Some(true) {
+                            "  （焦点）"
+                        } else {
+                            ""
+                        }
+                    )
+                })
                 .collect();
-            if !lines.is_empty() && crate::fsx::write(dir.join("windows.txt"), lines.join("\n").as_bytes()).is_ok() {
-                out.push(Artifact { label: "应用的窗口".into(), file: "windows.txt".into() });
+            if !lines.is_empty()
+                && crate::fsx::write(dir.join("windows.txt"), lines.join("\n").as_bytes()).is_ok()
+            {
+                out.push(Artifact {
+                    label: "应用的窗口".into(),
+                    file: "windows.txt".into(),
+                });
             }
         }
         out
     }
 
     fn environment(&mut self) -> Vec<(String, String)> {
-        let sh = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let mut env = vec![("系统".to_string(), format!("macOS {}", sh("sw_vers", &["-productVersion"])))];
-        let ver = Command::new(&self.ad.path).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let sh = |cmd: &str, args: &[&str]| {
+            Command::new(cmd)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        let mut env = vec![(
+            "系统".to_string(),
+            format!("macOS {}", sh("sw_vers", &["-productVersion"])),
+        )];
+        let ver = Command::new(&self.ad.path)
+            .arg("--version")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         if !ver.is_empty() {
-            env.push(("agent-desktop".into(), ver.trim_start_matches("agent-desktop ").to_string()));
+            env.push((
+                "agent-desktop".into(),
+                ver.trim_start_matches("agent-desktop ").to_string(),
+            ));
         }
         if let Some((name, bundle)) = self.running() {
-            let path = sh("mdfind", &[&format!("kMDItemCFBundleIdentifier == '{bundle}'")]).lines().next().unwrap_or_default().to_string();
-            let version = if path.is_empty() { String::new() } else { sh("defaults", &["read", &format!("{path}/Contents/Info"), "CFBundleShortVersionString"]) };
-            env.push(("应用".into(), if version.is_empty() { name } else { format!("{name} {version}") }));
+            let path = sh(
+                "mdfind",
+                &[&format!("kMDItemCFBundleIdentifier == '{bundle}'")],
+            )
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+            let version = if path.is_empty() {
+                String::new()
+            } else {
+                sh(
+                    "defaults",
+                    &[
+                        "read",
+                        &format!("{path}/Contents/Info"),
+                        "CFBundleShortVersionString",
+                    ],
+                )
+            };
+            env.push((
+                "应用".into(),
+                if version.is_empty() {
+                    name
+                } else {
+                    format!("{name} {version}")
+                },
+            ));
         }
         if self.snap.nodes.is_empty() && self.running().is_some() {
             let _ = self.refresh();
         }
         if !self.snap.window.is_empty() {
-            env.push(("窗口".into(), format!("{:.0}×{:.0}（{}）", self.snap.window.w, self.snap.window.h, self.snap.window_title)));
+            env.push((
+                "窗口".into(),
+                format!(
+                    "{:.0}×{:.0}（{}）",
+                    self.snap.window.w, self.snap.window.h, self.snap.window_title
+                ),
+            ));
         }
         env
     }
@@ -972,32 +1408,72 @@ mod tests {
     #[test]
     fn parses_snapshot_into_window_relative_nodes() {
         let s = parse_snapshot(&data()).unwrap();
-        assert_eq!((s.app.as_str(), s.window_id.as_str(), s.window_title.as_str(), s.partial), ("Notes", "w-9", "备忘录", false));
+        assert_eq!(
+            (
+                s.app.as_str(),
+                s.window_id.as_str(),
+                s.window_title.as_str(),
+                s.partial
+            ),
+            ("Notes", "w-9", "备忘录", false)
+        );
         assert_eq!(s.nodes.len(), 7);
-        assert_eq!(s.nodes[1].rect, Rect { x: 20.0, y: 50.0, w: 400.0, h: 300.0 });
+        assert_eq!(
+            s.nodes[1].rect,
+            Rect {
+                x: 20.0,
+                y: 50.0,
+                w: 400.0,
+                h: 300.0
+            }
+        );
         assert_eq!(s.nodes[0].rect.x, 0.0);
         assert_eq!(s.nodes[1].native_id, "note-body");
         // 静态文字没有引用：用所在单元格的
-        assert_eq!((s.nodes[5].ref_id.clone(), s.nodes[5].act_ref.clone()), (None, Some("@s1:e4".to_string())));
+        assert_eq!(
+            (s.nodes[5].ref_id.clone(), s.nodes[5].act_ref.clone()),
+            (None, Some("@s1:e4".to_string()))
+        );
     }
 
     #[test]
     fn locators_match_by_role_name_text_id_and_label() {
         let s = parse_snapshot(&data()).unwrap();
         let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
-        let hits = |l: &Locator| s.nodes.iter().enumerate().filter(|(_, n)| node_matches(n, l)).map(|(i, _)| i).collect::<Vec<_>>();
+        let hits = |l: &Locator| {
+            s.nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| node_matches(n, l))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(hits(&loc(r#"{"role": "button", "name": "新建"}"#)), vec![2]);
         assert_eq!(hits(&loc(r#"{"role": "textbox"}"#)), vec![1]);
         assert_eq!(hits(&loc(r#"{"id": "note-body"}"#)), vec![1]);
         assert_eq!(hits(&loc(r#"{"text": "清单"}"#)), vec![4, 5]);
-        assert_eq!(hits(&loc(r#"{"role": "checkbox", "name": "置顶"}"#)), vec![3]);
-        assert_eq!(hits(&loc(r#"{"role": "button", "name": "新建", "exact": true}"#)), vec![2]);
+        assert_eq!(
+            hits(&loc(r#"{"role": "checkbox", "name": "置顶"}"#)),
+            vec![3]
+        );
+        assert_eq!(
+            hits(&loc(r#"{"role": "button", "name": "新建", "exact": true}"#)),
+            vec![2]
+        );
         assert!(hits(&loc(r#"{"role": "button", "name": "不存在"}"#)).is_empty());
     }
 
     #[test]
     fn elements_carry_state_and_visibility() {
-        let mut app = App::new(AgentDesktop { path: "agent-desktop".into(), headed: false }, "Notes".into(), None, Duration::from_secs(5));
+        let mut app = App::new(
+            AgentDesktop {
+                path: "agent-desktop".into(),
+                headed: false,
+            },
+            "Notes".into(),
+            None,
+            Duration::from_secs(5),
+        );
         app.snap = parse_snapshot(&data()).unwrap();
         let body = app.element_of(1);
         assert!(body.editable && body.visible && body.enabled);
@@ -1021,7 +1497,10 @@ mod tests {
 
     #[test]
     fn envelopes_become_data_or_typed_errors() {
-        assert_eq!(parse_envelope(br#"{"ok": true, "data": {"a": 1}}"#).unwrap(), json!({"a": 1}));
+        assert_eq!(
+            parse_envelope(br#"{"ok": true, "data": {"a": 1}}"#).unwrap(),
+            json!({"a": 1})
+        );
         let e = parse_envelope(br#"{"ok": false, "error": {"code": "STALE_REF", "message": "gone", "suggestion": "re-snapshot", "disposition": {"delivery": "not_delivered"}}}"#).unwrap_err();
         let a = e.downcast_ref::<AdError>().unwrap();
         assert_eq!((a.code.as_str(), a.maybe_delivered), ("STALE_REF", false));
@@ -1033,9 +1512,18 @@ mod tests {
     #[test]
     fn outline_hides_secrets_and_lists_states() {
         let mut s = parse_snapshot(&data()).unwrap();
-        s.nodes.push(Node { role: "securetextfield".into(), name: "密码".into(), value: Some("hunter2".into()), ..Default::default() });
+        s.nodes.push(Node {
+            role: "securetextfield".into(),
+            name: "密码".into(),
+            value: Some("hunter2".into()),
+            ..Default::default()
+        });
         let text = outline(&s);
-        assert!(text.contains("button \"新建\"") && text.contains("[checked]") && text.contains("#note-body"));
+        assert!(
+            text.contains("button \"新建\"")
+                && text.contains("[checked]")
+                && text.contains("#note-body")
+        );
         assert!(!text.contains("hunter2") && text.contains("••••••"));
     }
 }

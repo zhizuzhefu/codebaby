@@ -45,7 +45,11 @@ pub fn check_url(url: &str) -> Result<()> {
 
 /// 逗号 / 空白分隔的直连主机列表
 pub fn parse_no_proxy(text: &str) -> Vec<String> {
-    text.split([',', '，', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+    text.split([',', '，', ' ', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// 按模式组装设置；Env = 不写 proxy
@@ -58,7 +62,11 @@ pub fn build(mode: Mode, url: &str, no_proxy: Vec<String>) -> Result<Option<Prox
             if !url.is_empty() {
                 check_url(&url)?;
             }
-            Ok(Some(ProxyConfig { enabled: mode == Mode::On, url, no_proxy }))
+            Ok(Some(ProxyConfig {
+                enabled: mode == Mode::On,
+                url,
+                no_proxy,
+            }))
         }
     }
 }
@@ -72,11 +80,15 @@ pub fn read(root: &Path) -> Result<Option<ProxyConfig>> {
 pub fn write(root: &Path, cfg: Option<&ProxyConfig>) -> Result<()> {
     let pf = discover::project_file(root).ok_or_else(|| anyhow!("没有 codebaby.json"))?;
     let text = std::fs::read_to_string(&pf)?;
-    let mut doc: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} 不是合法 JSON", pf.display()))?;
-    let o = doc.as_object_mut().ok_or_else(|| anyhow!("codebaby.json 不是对象"))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{} 不是合法 JSON", pf.display()))?;
+    let o = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("codebaby.json 不是对象"))?;
     match cfg {
         Some(c) => o.insert("proxy".into(), serde_json::to_value(c)?),
         None => o.remove("proxy"),
     };
-    crate::fsx::write(&pf, crate::fmt::canonical_project_text(&doc)).with_context(|| format!("写入失败: {}", pf.display()))
+    crate::fsx::write(&pf, crate::fmt::canonical_project_text(&doc))
+        .with_context(|| format!("写入失败: {}", pf.display()))
 }

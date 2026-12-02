@@ -248,14 +248,24 @@ pub fn annotate(shot: &Shot, marks: &[Mark]) -> Result<Vec<u8>> {
             // 空心圆环 + 中心小点：标出点击位置，又不挡住按钮上的字
             let r = (thick * 4) as f64;
             let t = thick as f64;
-            draw_ring(&mut rgb, px * s, py * s, r + t, r + t * 2.0, [255, 255, 255]);
+            draw_ring(
+                &mut rgb,
+                px * s,
+                py * s,
+                r + t,
+                r + t * 2.0,
+                [255, 255, 255],
+            );
             draw_ring(&mut rgb, px * s, py * s, r, r + t, color);
             draw_ring(&mut rgb, px * s, py * s, 0.0, t, color);
         }
     }
     let out = if w.max(h) > MAX_SIDE {
         let k = MAX_SIDE as f64 / w.max(h) as f64;
-        let (nw, nh) = (((w as f64) * k).round().max(1.0) as u32, ((h as f64) * k).round().max(1.0) as u32);
+        let (nw, nh) = (
+            ((w as f64) * k).round().max(1.0) as u32,
+            ((h as f64) * k).round().max(1.0) as u32,
+        );
         image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
     } else {
         rgb
@@ -272,9 +282,22 @@ fn put(img: &mut image::RgbImage, x: i64, y: i64, c: [u8; 3]) {
     }
 }
 
-fn draw_rect(img: &mut image::RgbImage, x0: i64, y0: i64, x1: i64, y1: i64, thick: i64, c: [u8; 3]) {
+fn draw_rect(
+    img: &mut image::RgbImage,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    thick: i64,
+    c: [u8; 3],
+) {
     let (w, h) = (img.width() as i64, img.height() as i64);
-    let (x0, y0, x1, y1) = (x0.clamp(0, w - 1), y0.clamp(0, h - 1), x1.clamp(0, w - 1), y1.clamp(0, h - 1));
+    let (x0, y0, x1, y1) = (
+        x0.clamp(0, w - 1),
+        y0.clamp(0, h - 1),
+        x1.clamp(0, w - 1),
+        y1.clamp(0, h - 1),
+    );
     for t in 0..thick {
         for x in x0..=x1 {
             put(img, x, y0 + t, c);
@@ -289,7 +312,12 @@ fn draw_rect(img: &mut image::RgbImage, x0: i64, y0: i64, x1: i64, y1: i64, thic
 
 /// 圆环（内径 r0 到外径 r1；r0 = 0 为实心圆）
 fn draw_ring(img: &mut image::RgbImage, cx: f64, cy: f64, r0: f64, r1: f64, c: [u8; 3]) {
-    let (x0, x1, y0, y1) = ((cx - r1).floor() as i64, (cx + r1).ceil() as i64, (cy - r1).floor() as i64, (cy + r1).ceil() as i64);
+    let (x0, x1, y0, y1) = (
+        (cx - r1).floor() as i64,
+        (cx + r1).ceil() as i64,
+        (cy - r1).floor() as i64,
+        (cy + r1).ceil() as i64,
+    );
     for y in y0..=y1 {
         for x in x0..=x1 {
             let (dx, dy) = (x as f64 - cx, y as f64 - cy);
@@ -314,11 +342,23 @@ pub fn text_matches(actual: &str, want: &str, exact: bool) -> bool {
 
 /// 证据目录名：用例文件 + 名称，去掉路径分隔符等不安全字符
 pub fn case_dir_name(rel: &str, name: &str) -> String {
-    let stem = rel.trim_end_matches(".json").trim_start_matches("collections/");
-    let base = if name.is_empty() || stem.ends_with(name) { stem.to_string() } else { format!("{stem}-{name}") };
+    let stem = rel
+        .trim_end_matches(".json")
+        .trim_start_matches("collections/");
+    let base = if name.is_empty() || stem.ends_with(name) {
+        stem.to_string()
+    } else {
+        format!("{stem}-{name}")
+    };
     let mut out: String = base
         .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     out = out.trim_matches(['_', '.']).to_string();
     if out.chars().count() > 80 {
@@ -341,8 +381,20 @@ mod tests {
         image::RgbImage::from_pixel(2000, 1000, image::Rgb([255, 255, 255]))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let shot = Shot { bytes: png, scale: 2.0 };
-        let mark = Mark { rect: Rect { x: 100.0, y: 100.0, w: 50.0, h: 20.0 }, kind: MarkKind::Action, point: Some((125.0, 110.0)) };
+        let shot = Shot {
+            bytes: png,
+            scale: 2.0,
+        };
+        let mark = Mark {
+            rect: Rect {
+                x: 100.0,
+                y: 100.0,
+                w: 50.0,
+                h: 20.0,
+            },
+            kind: MarkKind::Action,
+            point: Some((125.0, 110.0)),
+        };
         let jpg = annotate(&shot, &[mark]).unwrap();
         let img = image::load_from_memory(&jpg).unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (1600, 800));
@@ -356,10 +408,20 @@ mod tests {
 
     #[test]
     fn text_matching_and_dir_names() {
-        assert!(text_matches("  欢迎回来，\n 张三 ", "欢迎回来， 张三", false));
+        assert!(text_matches(
+            "  欢迎回来，\n 张三 ",
+            "欢迎回来， 张三",
+            false
+        ));
         assert!(text_matches("Sign In", "sign in", false));
         assert!(!text_matches("Sign In now", "Sign In", true));
-        assert_eq!(case_dir_name("collections/web/01-login.json", "登录"), "web_01-login-登录");
-        assert_eq!(case_dir_name("collections/web/登录.json", "登录"), "web_登录");
+        assert_eq!(
+            case_dir_name("collections/web/01-login.json", "登录"),
+            "web_01-login-登录"
+        );
+        assert_eq!(
+            case_dir_name("collections/web/登录.json", "登录"),
+            "web_登录"
+        );
     }
 }

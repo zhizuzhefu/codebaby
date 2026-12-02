@@ -3,22 +3,23 @@
 //! - 步骤：一行一步（动作 + 目标 + 值），目标可从读取到的元素里点选；每行下方用人话复述这一步
 //! - Android 另有「应用」页：Activity / APK / 启动前清除数据；Mac 桌面的「应用」页：窗口标题 / 启动前先退出
 use super::CaseEditor;
-use crate::case_form::{UiStepForm, ui_has_text, ui_kind, ui_targets_locator};
+use crate::case_form::{ui_has_text, ui_kind, ui_targets_locator, UiStepForm};
+use codebaby_core::config::{UiAction, UiKind};
+use codebaby_core::protocols::SnapElement;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
-use codebaby_core::config::{UiAction, UiKind};
-use codebaby_core::protocols::SnapElement;
 use serde_json::Value;
 
 /// 步骤里的一行
@@ -70,23 +71,61 @@ fn target_placeholder(a: UiAction, kind: UiKind) -> &'static str {
 impl CaseEditor {
     fn ui_row(&mut self, f: &UiStepForm, window: &mut Window, cx: &mut Context<Self>) -> UiRow {
         let kind = ui_kind(self.protocol);
-        let target = cx.new(|cx| InputState::new(window, cx).placeholder(target_placeholder(f.action, kind)).default_value(f.target.clone()));
-        let value_hint = if f.action == UiAction::Select { "选项文字或值" } else { "要填的内容；支持 {{变量}}" };
-        let value = cx.new(|cx| InputState::new(window, cx).placeholder(value_hint).default_value(f.value.clone()));
-        let capture = cx.new(|cx| InputState::new(window, cx).placeholder("捕获（可选）").default_value(f.capture.clone()));
-        let timeout = cx.new(|cx| InputState::new(window, cx).placeholder("超时 ms").default_value(f.timeout.clone()));
+        let target = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(target_placeholder(f.action, kind))
+                .default_value(f.target.clone())
+        });
+        let value_hint = if f.action == UiAction::Select {
+            "选项文字或值"
+        } else {
+            "要填的内容；支持 {{变量}}"
+        };
+        let value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(value_hint)
+                .default_value(f.value.clone())
+        });
+        let capture = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("捕获（可选）")
+                .default_value(f.capture.clone())
+        });
+        let timeout = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("超时 ms")
+                .default_value(f.timeout.clone())
+        });
         for input in [&target, &value, &capture, &timeout] {
-            self._ui_subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.refresh_dirty(cx);
-                    cx.notify();
-                }
-            }));
+            self._ui_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.refresh_dirty(cx);
+                        cx.notify();
+                    }
+                },
+            ));
         }
-        UiRow { action: f.action, target, value, capture, timeout, optional: f.optional, clear_data: f.clear_data, raw: f.raw.clone() }
+        UiRow {
+            action: f.action,
+            target,
+            value,
+            capture,
+            timeout,
+            optional: f.optional,
+            clear_data: f.clear_data,
+            raw: f.raw.clone(),
+        }
     }
 
-    pub(super) fn set_ui_steps(&mut self, steps: &[UiStepForm], window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_ui_steps(
+        &mut self,
+        steps: &[UiStepForm],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._ui_subs.clear();
         self.ui_steps = steps.iter().map(|f| self.ui_row(f, window, cx)).collect();
     }
@@ -108,7 +147,12 @@ impl CaseEditor {
             .collect()
     }
 
-    fn edit_ui_steps(&mut self, f: impl FnOnce(&mut Vec<UiStepForm>), window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_ui_steps(
+        &mut self,
+        f: impl FnOnce(&mut Vec<UiStepForm>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut steps = self.current_ui_steps(cx);
         f(&mut steps);
         self.set_ui_steps(&steps, window, cx);
@@ -116,7 +160,13 @@ impl CaseEditor {
         cx.notify();
     }
 
-    fn set_ui_action(&mut self, ix: usize, a: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_ui_action(
+        &mut self,
+        ix: usize,
+        a: UiAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_ui_steps(
             |s| {
                 if let Some(st) = s.get_mut(ix) {
@@ -141,7 +191,11 @@ impl CaseEditor {
     fn move_ui_step(&mut self, ix: usize, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_ui_steps(
             |s| {
-                let to = if up { ix.checked_sub(1) } else { Some(ix + 1).filter(|t| *t < s.len()) };
+                let to = if up {
+                    ix.checked_sub(1)
+                } else {
+                    Some(ix + 1).filter(|t| *t < s.len())
+                };
                 if let Some(to) = to {
                     s.swap(ix, to);
                 }
@@ -163,7 +217,13 @@ impl CaseEditor {
         );
     }
 
-    fn toggle_ui_flag(&mut self, ix: usize, clear_data: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_ui_flag(
+        &mut self,
+        ix: usize,
+        clear_data: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edit_ui_steps(
             |s| {
                 if let Some(st) = s.get_mut(ix) {
@@ -180,7 +240,13 @@ impl CaseEditor {
     }
 
     /// 选中读取到的元素：填进这一步的目标
-    fn pick_element(&mut self, ix: usize, locator: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_element(
+        &mut self,
+        ix: usize,
+        locator: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(r) = self.ui_steps.get(ix) {
             let text = serde_json::to_string(&locator).unwrap_or_default();
             r.target.update(cx, |st, cx| st.set_value(text, window, cx));
@@ -192,8 +258,15 @@ impl CaseEditor {
     /// 后台读取元素：Web 打开地址栏的页面（变量按当前环境替换），Android 读设备当前界面，Mac 桌面读应用窗口；与 `codebaby web / android / desktop snapshot` 同一实现。
     /// `ocr` = 同时识别屏幕上的文字（等价 `--ocr`），界面结构里没有文字的页面（微信小程序、自绘控件）靠它拿到可选用的文字定位
     pub(super) fn load_ui_snapshot(&mut self, ocr: bool, cx: &mut Context<Self>) {
-        let root = self.path.as_deref().and_then(codebaby_core::runner::discover::find_project_root);
-        let env = if self.env.is_empty() { "dev".to_string() } else { self.env.clone() };
+        let root = self
+            .path
+            .as_deref()
+            .and_then(codebaby_core::runner::discover::find_project_root);
+        let env = if self.env.is_empty() {
+            "dev".to_string()
+        } else {
+            self.env.clone()
+        };
         let url = self.ui_target.read(cx).value().to_string();
         let kind = ui_kind(self.protocol);
         let window_title = self.ui_window.read(cx).value().trim().to_string();
@@ -201,10 +274,19 @@ impl CaseEditor {
         let task = cx.background_spawn(async move {
             let snap = match kind {
                 UiKind::Android => codebaby_core::protocols::android_snapshot(root.as_deref(), ocr),
-                UiKind::Desktop => codebaby_core::protocols::desktop_snapshot(root.as_deref(), url.trim(), Some(window_title.as_str()).filter(|w| !w.is_empty()), ocr),
-                UiKind::Web => codebaby_core::protocols::web_snapshot(root.as_deref(), &env, &url, false, ocr),
+                UiKind::Desktop => codebaby_core::protocols::desktop_snapshot(
+                    root.as_deref(),
+                    url.trim(),
+                    Some(window_title.as_str()).filter(|w| !w.is_empty()),
+                    ocr,
+                ),
+                UiKind::Web => {
+                    codebaby_core::protocols::web_snapshot(root.as_deref(), &env, &url, false, ocr)
+                }
                 // 远程桌面没有界面结构：只能识别屏幕文字
-                UiKind::Vnc => codebaby_core::protocols::vnc_snapshot(root.as_deref(), &env, url.trim(), true),
+                UiKind::Vnc => {
+                    codebaby_core::protocols::vnc_snapshot(root.as_deref(), &env, url.trim(), true)
+                }
             };
             snap.map(|s| s.elements).map_err(|e| format!("{e:#}"))
         });
@@ -222,7 +304,11 @@ impl CaseEditor {
     /// 地址栏右侧：读取元素
     pub(super) fn render_snapshot_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let kind = ui_kind(self.protocol);
-        let n = self.ui_snapshot.as_ref().and_then(|r| r.as_ref().ok()).map(|e| e.len());
+        let n = self
+            .ui_snapshot
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|e| e.len());
         let label = if self.ui_snapshot_loading {
             "读取中…".to_string()
         } else {
@@ -278,7 +364,9 @@ impl CaseEditor {
             .underline()
             .small()
             .selected_index(if android || desktop { self.ui_tab } else { 0 })
-            .child(Tab::new().label("步骤").when(n > 0, |t| t.suffix(div().text_xs().text_color(success).child(format!("{n}")))))
+            .child(Tab::new().label("步骤").when(n > 0, |t| {
+                t.suffix(div().text_xs().text_color(success).child(format!("{n}")))
+            }))
             .when(android || desktop, |t| t.child(Tab::new().label("应用")))
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.ui_tab = *ix;
@@ -288,7 +376,20 @@ impl CaseEditor {
             let hint = |t: &'static str| div().text_xs().text_color(muted).child(t);
             v_flex()
                 .gap_3()
-                .child(v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::MEDIUM).child("窗口标题")).child(Input::new(&self.ui_window).small()).child(hint("应用有多个窗口时，写标题里的一段文字；缺省取唯一可见的窗口")))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("窗口标题"),
+                        )
+                        .child(Input::new(&self.ui_window).small())
+                        .child(hint(
+                            "应用有多个窗口时，写标题里的一段文字；缺省取唯一可见的窗口",
+                        )),
+                )
                 .child(
                     Switch::new("ui-restart")
                         .small()
@@ -334,23 +435,43 @@ impl CaseEditor {
             self.render_ui_steps(cx)
         };
         let snapshot_error = match &self.ui_snapshot {
-            Some(Err(e)) => Some(div().text_xs().text_color(warning).child(format!("读取元素失败：{e}"))),
+            Some(Err(e)) => Some(
+                div()
+                    .text_xs()
+                    .text_color(warning)
+                    .child(format!("读取元素失败：{e}")),
+            ),
             _ => None,
         };
-        v_flex().gap_2().child(tabs).children(snapshot_error).child(body).into_any_element()
+        v_flex()
+            .gap_2()
+            .child(tabs)
+            .children(snapshot_error)
+            .child(body)
+            .into_any_element()
     }
 
     fn render_ui_steps(&self, cx: &mut Context<Self>) -> AnyElement {
         let kind = ui_kind(self.protocol);
         let android = kind == UiKind::Android;
         let theme = cx.theme();
-        let (muted, border, radius, danger) = (theme.muted_foreground, theme.border, theme.radius, theme.danger);
+        let (muted, border, radius, danger) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.radius,
+            theme.danger,
+        );
         let row_border = theme.table_row_border;
         let mono = theme.mono_font_family.clone();
         let view = cx.entity().downgrade();
         let n = self.ui_steps.len();
         let actions: Vec<UiAction> = kind.actions().to_vec();
-        let elements: Vec<SnapElement> = self.ui_snapshot.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
+        let elements: Vec<SnapElement> = self
+            .ui_snapshot
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
         let forms = self.current_ui_steps(cx);
         let rows = self.ui_steps.iter().zip(forms).enumerate().map(|(ix, (r, form))| {
             let current = r.action;
@@ -438,16 +559,61 @@ impl CaseEditor {
             v_flex().id(("ui-step", ix)).gap_1().py_1().border_b_1().border_color(row_border).child(line1).child(line2)
         });
         let add = |a: UiAction, cx: &mut Context<Self>| {
-            let label = if android && a == UiAction::Click { "点按" } else { a.label() };
-            Button::new(("ui-add", a as usize)).xsmall().outline().icon(IconName::Plus).label(label).on_click(cx.listener(move |this, _, window, cx| {
-                this.edit_ui_steps(|s| s.push(UiStepForm::new(a)), window, cx);
-            }))
+            let label = if android && a == UiAction::Click {
+                "点按"
+            } else {
+                a.label()
+            };
+            Button::new(("ui-add", a as usize))
+                .xsmall()
+                .outline()
+                .icon(IconName::Plus)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_ui_steps(|s| s.push(UiStepForm::new(a)), window, cx);
+                }))
         };
         let quick: Vec<UiAction> = match kind {
-            UiKind::Android => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Swipe, UiAction::Back, UiAction::Press, UiAction::Screenshot],
-            UiKind::Desktop => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Select, UiAction::Type, UiAction::Press, UiAction::Screenshot],
-            UiKind::Web => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Select, UiAction::Press, UiAction::Goto, UiAction::Screenshot],
-            UiKind::Vnc => vec![UiAction::Click, UiAction::Fill, UiAction::Expect, UiAction::WaitFor, UiAction::Type, UiAction::Press, UiAction::Swipe, UiAction::Screenshot],
+            UiKind::Android => vec![
+                UiAction::Click,
+                UiAction::Fill,
+                UiAction::Expect,
+                UiAction::WaitFor,
+                UiAction::Swipe,
+                UiAction::Back,
+                UiAction::Press,
+                UiAction::Screenshot,
+            ],
+            UiKind::Desktop => vec![
+                UiAction::Click,
+                UiAction::Fill,
+                UiAction::Expect,
+                UiAction::WaitFor,
+                UiAction::Select,
+                UiAction::Type,
+                UiAction::Press,
+                UiAction::Screenshot,
+            ],
+            UiKind::Web => vec![
+                UiAction::Click,
+                UiAction::Fill,
+                UiAction::Expect,
+                UiAction::WaitFor,
+                UiAction::Select,
+                UiAction::Press,
+                UiAction::Goto,
+                UiAction::Screenshot,
+            ],
+            UiKind::Vnc => vec![
+                UiAction::Click,
+                UiAction::Fill,
+                UiAction::Expect,
+                UiAction::WaitFor,
+                UiAction::Type,
+                UiAction::Press,
+                UiAction::Swipe,
+                UiAction::Screenshot,
+            ],
         };
         v_flex()
             .gap_2()

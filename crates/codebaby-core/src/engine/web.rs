@@ -44,11 +44,26 @@ pub struct WebPage<'b> {
 
 impl<'b> WebPage<'b> {
     pub fn open(b: &'b mut Browser, viewport: (u32, u32), nav_timeout: Duration) -> Result<Self> {
-        let ctx = b.cdp.call(None, "Target.createBrowserContext", json!({ "disposeOnDetach": true }), CALL)?;
+        let ctx = b.cdp.call(
+            None,
+            "Target.createBrowserContext",
+            json!({ "disposeOnDetach": true }),
+            CALL,
+        )?;
         let context = str_of(&ctx, "browserContextId")?;
-        let t = b.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank", "browserContextId": context }), CALL)?;
+        let t = b.cdp.call(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank", "browserContextId": context }),
+            CALL,
+        )?;
         let target = str_of(&t, "targetId")?;
-        let a = b.cdp.call(None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true }), CALL)?;
+        let a = b.cdp.call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+            CALL,
+        )?;
         let session = str_of(&a, "sessionId")?;
         let mut page = WebPage {
             b,
@@ -69,11 +84,21 @@ impl<'b> WebPage<'b> {
             started: Instant::now(),
             storage_script: None,
         };
-        for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable", "DOM.enable", "Accessibility.enable"] {
+        for m in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "Log.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+        ] {
             page.call(m, json!({}))?;
         }
         let tree = page.call("Page.getFrameTree", json!({}))?;
-        page.frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_string();
+        page.frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         page.call(
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": viewport.0, "height": viewport.1, "deviceScaleFactor": 1, "mobile": false }),
@@ -105,16 +130,25 @@ impl<'b> WebPage<'b> {
                 self.loading = true;
                 self.nav_pending = false;
             }
-            "Page.frameRequestedNavigation" if s(&p["frameId"]) == self.frame => self.nav_pending = true,
+            "Page.frameRequestedNavigation" if s(&p["frameId"]) == self.frame => {
+                self.nav_pending = true
+            }
             "Page.frameStoppedLoading" if s(&p["frameId"]) == self.frame => self.loading = false,
             "Page.loadEventFired" => self.loading = false,
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
                 self.frame = s(&p["frame"]["id"]);
             }
             "Page.javascriptDialogOpening" => {
-                self.notes.push(format!("自动确认了{}「{}」", dialog_label(&s(&p["type"])), s(&p["message"])));
+                self.notes.push(format!(
+                    "自动确认了{}「{}」",
+                    dialog_label(&s(&p["type"])),
+                    s(&p["message"])
+                ));
             }
-            "Page.windowOpen" => self.notes.push(format!("页面打开了新窗口 {}（仍在原标签页继续）", s(&p["url"]))),
+            "Page.windowOpen" => self.notes.push(format!(
+                "页面打开了新窗口 {}（仍在原标签页继续）",
+                s(&p["url"])
+            )),
             "Network.requestWillBeSent" => {
                 let id = s(&p["requestId"]);
                 let line = format!("{} {}", s(&p["request"]["method"]), s(&p["request"]["url"]));
@@ -128,13 +162,23 @@ impl<'b> WebPage<'b> {
                     self.doc_status = status;
                     self.doc_headers = r["headers"]
                         .as_object()
-                        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+                        .map(|m| {
+                            m.iter()
+                                .map(|(k, v)| {
+                                    (k.clone(), v.as_str().unwrap_or_default().to_string())
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                 }
                 self.push_net(format!("{t:>6}ms ← {status} {}", s(&r["url"])));
             }
             "Network.loadingFailed" => {
-                let line = self.requests.get(&s(&p["requestId"])).cloned().unwrap_or_default();
+                let line = self
+                    .requests
+                    .get(&s(&p["requestId"]))
+                    .cloned()
+                    .unwrap_or_default();
                 if p["canceled"].as_bool() != Some(true) {
                     self.push_net(format!("{t:>6}ms ✘ {line} {}", s(&p["errorText"])));
                 }
@@ -142,18 +186,38 @@ impl<'b> WebPage<'b> {
             "Runtime.consoleAPICalled" => {
                 let args: Vec<String> = p["args"]
                     .as_array()
-                    .map(|a| a.iter().map(|x| x.get("value").map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_else(|| s(&x["description"]))).collect())
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| {
+                                x.get("value")
+                                    .map(|v| {
+                                        v.as_str()
+                                            .map(String::from)
+                                            .unwrap_or_else(|| v.to_string())
+                                    })
+                                    .unwrap_or_else(|| s(&x["description"]))
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 self.push_console(format!("{t:>6}ms [{}] {}", s(&p["type"]), args.join(" ")));
             }
             "Runtime.exceptionThrown" => {
                 let d = &p["exceptionDetails"];
-                let text = d["exception"]["description"].as_str().map(String::from).unwrap_or_else(|| s(&d["text"]));
+                let text = d["exception"]["description"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| s(&d["text"]));
                 self.push_console(format!("{t:>6}ms [未捕获异常] {text}"));
             }
             "Log.entryAdded" => {
                 let e = &p["entry"];
-                self.push_console(format!("{t:>6}ms [{}] {} {}", s(&e["level"]), s(&e["text"]), s(&e["url"])));
+                self.push_console(format!(
+                    "{t:>6}ms [{}] {} {}",
+                    s(&e["level"]),
+                    s(&e["text"]),
+                    s(&e["url"])
+                ));
             }
             "Inspector.targetCrashed" => self.notes.push("页面崩溃了".into()),
             _ => {}
@@ -174,7 +238,10 @@ impl<'b> WebPage<'b> {
 
     /// 页面里执行表达式，返回值（JSON）
     fn eval(&mut self, expr: &str) -> Result<Value> {
-        let r = self.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }))?;
+        let r = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
+        )?;
         if let Some(e) = r.get("exceptionDetails") {
             bail!("页面脚本出错：{}", exception_text(e));
         }
@@ -183,7 +250,10 @@ impl<'b> WebPage<'b> {
 
     /// 在最近一次找到的元素数组上调用函数（this = 数组，第一个参数 = 下标）
     fn on_found(&mut self, func: &str, args: Vec<Value>, await_promise: bool) -> Result<Value> {
-        let arr = self.found.clone().ok_or_else(|| anyhow!("元素已失效，需要重新查找"))?;
+        let arr = self
+            .found
+            .clone()
+            .ok_or_else(|| anyhow!("元素已失效，需要重新查找"))?;
         let args: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
         let r = self.call(
             "Runtime.callFunctionOn",
@@ -227,20 +297,33 @@ impl<'b> WebPage<'b> {
 
     fn point_of(&self, el: &Element) -> (f64, f64) {
         let (x, y) = el.rect.center();
-        (x.clamp(1.0, self.viewport.0 as f64 - 1.0), y.clamp(1.0, self.viewport.1 as f64 - 1.0))
+        (
+            x.clamp(1.0, self.viewport.0 as f64 - 1.0),
+            y.clamp(1.0, self.viewport.1 as f64 - 1.0),
+        )
     }
 
     /// 浏览器上下文里的 Cookie（运行结束后带回会话：后面的 HTTP 用例能用浏览器里登录得到的 Cookie）
     pub fn cookies(&mut self) -> Vec<crate::cookies::Cookie> {
         let ctx = self.context.clone();
-        let Ok(r) = self.b.cdp.call(None, "Storage.getCookies", json!({ "browserContextId": ctx }), CALL) else { return vec![] };
+        let Ok(r) = self.b.cdp.call(
+            None,
+            "Storage.getCookies",
+            json!({ "browserContextId": ctx }),
+            CALL,
+        ) else {
+            return vec![];
+        };
         r["cookies"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|c| {
                         let domain = c["domain"].as_str().unwrap_or_default();
-                        let expires = c["expires"].as_f64().filter(|e| *e > 0.0).map(|e| (e * 1000.0) as u64);
+                        let expires = c["expires"]
+                            .as_f64()
+                            .filter(|e| *e > 0.0)
+                            .map(|e| (e * 1000.0) as u64);
                         crate::cookies::Cookie {
                             name: c["name"].as_str().unwrap_or_default().into(),
                             value: c["value"].as_str().unwrap_or_default().into(),
@@ -264,9 +347,15 @@ impl<'b> WebPage<'b> {
         let list: Vec<Value> = cookies
             .iter()
             .map(|c| {
-                let mut v = json!({ "name": c.name, "value": c.value, "path": c.path, "secure": c.secure });
+                let mut v =
+                    json!({ "name": c.name, "value": c.value, "path": c.path, "secure": c.secure });
                 if c.host_only {
-                    v["url"] = json!(format!("{}://{}{}", if c.secure { "https" } else { "http" }, c.domain, c.path));
+                    v["url"] = json!(format!(
+                        "{}://{}{}",
+                        if c.secure { "https" } else { "http" },
+                        c.domain,
+                        c.path
+                    ));
                 } else {
                     v["domain"] = json!(format!(".{}", c.domain));
                 }
@@ -277,7 +366,12 @@ impl<'b> WebPage<'b> {
             })
             .collect();
         let ctx = self.context.clone();
-        self.b.cdp.call(None, "Storage.setCookies", json!({ "cookies": list, "browserContextId": ctx }), CALL)?;
+        self.b.cdp.call(
+            None,
+            "Storage.setCookies",
+            json!({ "cookies": list, "browserContextId": ctx }),
+            CALL,
+        )?;
         Ok(())
     }
 
@@ -289,7 +383,12 @@ impl<'b> WebPage<'b> {
         }
         let map: serde_json::Map<String, Value> = storage
             .iter()
-            .map(|(origin, s)| (origin.clone(), json!({ "local": s.local, "session": s.session })))
+            .map(|(origin, s)| {
+                (
+                    origin.clone(),
+                    json!({ "local": s.local, "session": s.session }),
+                )
+            })
             .collect();
         let source = format!(
             "(()=>{{try{{const all={};const e=all[location.origin];if(!e)return;\
@@ -297,7 +396,10 @@ impl<'b> WebPage<'b> {
              for(const [k,v] of Object.entries(e.session||{{}}))sessionStorage.setItem(k,v);}}catch(_){{}}}})();",
             Value::Object(map)
         );
-        let r = self.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }))?;
+        let r = self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source }),
+        )?;
         self.storage_script = r["identifier"].as_str().map(String::from);
         Ok(())
     }
@@ -309,9 +411,21 @@ impl<'b> WebPage<'b> {
         let text = self.eval(expr).ok()?;
         let v: Value = serde_json::from_str(text.as_str()?).ok()?;
         let pairs = |k: &str| -> std::collections::BTreeMap<String, String> {
-            v[k].as_object().map(|o| o.iter().filter_map(|(a, b)| Some((a.clone(), b.as_str()?.to_string()))).collect()).unwrap_or_default()
+            v[k].as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(a, b)| Some((a.clone(), b.as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        Some((v["o"].as_str()?.to_string(), crate::cookies::OriginStorage { local: pairs("l"), session: pairs("s") }))
+        Some((
+            v["o"].as_str()?.to_string(),
+            crate::cookies::OriginStorage {
+                local: pairs("l"),
+                session: pairs("s"),
+            },
+        ))
     }
 
     /// 页面上用户看得到、能操作的元素（无障碍树）：(角色, 名称, 状态)
@@ -326,8 +440,24 @@ impl<'b> WebPage<'b> {
             if !SNAPSHOT_ROLES.contains(&role) {
                 continue;
             }
-            let name = n["name"]["value"].as_str().unwrap_or_default().trim().to_string();
-            if name.is_empty() && matches!(role, "img" | "image" | "heading" | "dialog" | "alert" | "status" | "cell" | "gridcell") {
+            let name = n["name"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty()
+                && matches!(
+                    role,
+                    "img"
+                        | "image"
+                        | "heading"
+                        | "dialog"
+                        | "alert"
+                        | "status"
+                        | "cell"
+                        | "gridcell"
+                )
+            {
                 continue;
             }
             let mut states = vec![];
@@ -362,11 +492,17 @@ impl<'b> WebPage<'b> {
             if n["ignored"].as_bool().unwrap_or(false) {
                 continue;
             }
-            let Some(backend) = n["backendDOMNodeId"].as_i64() else { continue };
+            let Some(backend) = n["backendDOMNodeId"].as_i64() else {
+                continue;
+            };
             let role = n["role"]["value"].as_str().unwrap_or_default();
             let name = n["name"]["value"].as_str().unwrap_or_default();
             let ok = if let Some(want) = &loc.role {
-                role_matches(role, want) && loc.name.as_ref().is_none_or(|w| super::ui::text_matches(name, w, exact))
+                role_matches(role, want)
+                    && loc
+                        .name
+                        .as_ref()
+                        .is_none_or(|w| super::ui::text_matches(name, w, exact))
             } else if let Some(label) = &loc.label {
                 FORM_ROLES.contains(&role) && super::ui::text_matches(name, label, exact)
             } else {
@@ -381,7 +517,10 @@ impl<'b> WebPage<'b> {
         }
         let mut objs = vec![];
         for id in ids {
-            if let Ok(r) = self.call("DOM.resolveNode", json!({ "backendNodeId": id, "objectGroup": GROUP })) {
+            if let Ok(r) = self.call(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": id, "objectGroup": GROUP }),
+            ) {
                 if let Some(o) = r["object"]["objectId"].as_str() {
                     objs.push(o.to_string());
                 }
@@ -394,24 +533,70 @@ impl<'b> WebPage<'b> {
 impl Drop for WebPage<'_> {
     fn drop(&mut self) {
         let ctx = self.context.clone();
-        let _ = self.b.cdp.call(None, "Target.disposeBrowserContext", json!({ "browserContextId": ctx }), Duration::from_secs(5));
+        let _ = self.b.cdp.call(
+            None,
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": ctx }),
+            Duration::from_secs(5),
+        );
     }
 }
 
 /// 快照列出的角色：能操作的控件 + 标题 / 图片 / 提示等定位锚点
 const SNAPSHOT_ROLES: [&str; 24] = [
-    "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option", "menuitem", "menuitemcheckbox", "menuitemradio", "tab",
-    "switch", "slider", "spinbutton", "heading", "img", "image", "dialog", "alertdialog", "alert", "status", "PopUpButton",
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "checkbox",
+    "radio",
+    "combobox",
+    "listbox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "switch",
+    "slider",
+    "spinbutton",
+    "heading",
+    "img",
+    "image",
+    "dialog",
+    "alertdialog",
+    "alert",
+    "status",
+    "PopUpButton",
 ];
 
 /// 表单控件的角色（label 定位只在这些里找）
-const FORM_ROLES: [&str; 11] = ["textbox", "searchbox", "combobox", "checkbox", "radio", "spinbutton", "slider", "switch", "listbox", "textarea", "PopUpButton"];
+const FORM_ROLES: [&str; 11] = [
+    "textbox",
+    "searchbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "spinbutton",
+    "slider",
+    "switch",
+    "listbox",
+    "textarea",
+    "PopUpButton",
+];
 
 fn role_matches(actual: &str, want: &str) -> bool {
     let want = want.to_ascii_lowercase();
     let actual = actual.to_ascii_lowercase();
     actual == want
-        || matches!((want.as_str(), actual.as_str()), ("img", "image") | ("image", "img") | ("textbox", "searchbox") | ("combobox", "popupbutton") | ("cell", "gridcell"))
+        || matches!(
+            (want.as_str(), actual.as_str()),
+            ("img", "image")
+                | ("image", "img")
+                | ("textbox", "searchbox")
+                | ("combobox", "popupbutton")
+                | ("cell", "gridcell")
+        )
 }
 
 fn dialog_label(kind: &str) -> &'static str {
@@ -424,11 +609,17 @@ fn dialog_label(kind: &str) -> &'static str {
 }
 
 fn str_of(v: &Value, key: &str) -> Result<String> {
-    v.get(key).and_then(Value::as_str).map(String::from).ok_or_else(|| anyhow!("浏览器没有返回 {key}"))
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| anyhow!("浏览器没有返回 {key}"))
 }
 
 fn exception_text(e: &Value) -> String {
-    e["exception"]["description"].as_str().map(|d| d.lines().next().unwrap_or(d).to_string()).unwrap_or_else(|| e["text"].as_str().unwrap_or("未知错误").to_string())
+    e["exception"]["description"]
+        .as_str()
+        .map(|d| d.lines().next().unwrap_or(d).to_string())
+        .unwrap_or_else(|| e["text"].as_str().unwrap_or("未知错误").to_string())
 }
 
 /// 页面内的查找：文字 / 占位文字 / testId / CSS（含 Shadow DOM）
@@ -510,7 +701,8 @@ const FOCUS_SELECT_JS: &str = r#"function(i){ EL
   return document.activeElement === el || el.contains(document.activeElement);
 }"#;
 
-const VALUE_JS: &str = r#"function(i){ EL const el = E(i); return el.isContentEditable ? el.innerText : el.value; }"#;
+const VALUE_JS: &str =
+    r#"function(i){ EL const el = E(i); return el.isContentEditable ? el.innerText : el.value; }"#;
 
 const SET_VALUE_JS: &str = r#"function(i, v){ EL
   const el = E(i);
@@ -576,18 +768,48 @@ pub(crate) fn key_event(spec: &str) -> Result<(u32, String, String, u32, Option<
         _ => None,
     };
     if let Some((k, code, text)) = named {
-        let c = if k == " " { "Space".to_string() } else { k.to_string() };
-        return Ok((modifiers, k.to_string(), c, code, text.filter(|_| modifiers & 0b0111 == 0).map(String::from)));
+        let c = if k == " " {
+            "Space".to_string()
+        } else {
+            k.to_string()
+        };
+        return Ok((
+            modifiers,
+            k.to_string(),
+            c,
+            code,
+            text.filter(|_| modifiers & 0b0111 == 0).map(String::from),
+        ));
     }
-    if let Some(n) = key.strip_prefix(['F', 'f']).and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=12).contains(n)) {
+    if let Some(n) = key
+        .strip_prefix(['F', 'f'])
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=12).contains(n))
+    {
         return Ok((modifiers, format!("F{n}"), format!("F{n}"), 111 + n, None));
     }
     let mut chars = key.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         let upper = c.to_ascii_uppercase();
-        let code = if c.is_ascii_alphabetic() { format!("Key{upper}") } else if c.is_ascii_digit() { format!("Digit{c}") } else { String::new() };
-        let key_code = if c.is_ascii_alphanumeric() { upper as u32 } else { 0 };
-        let text = (modifiers & 0b0111 == 0).then(|| if modifiers & 8 != 0 { upper.to_string() } else { c.to_string() });
+        let code = if c.is_ascii_alphabetic() {
+            format!("Key{upper}")
+        } else if c.is_ascii_digit() {
+            format!("Digit{c}")
+        } else {
+            String::new()
+        };
+        let key_code = if c.is_ascii_alphanumeric() {
+            upper as u32
+        } else {
+            0
+        };
+        let text = (modifiers & 0b0111 == 0).then(|| {
+            if modifiers & 8 != 0 {
+                upper.to_string()
+            } else {
+                c.to_string()
+            }
+        });
         return Ok((modifiers, c.to_string(), code, key_code, text));
     }
     bail!("不认识的按键 {key}（Enter / Tab / Escape / Backspace / ArrowDown / Control+a …）")
@@ -600,7 +822,10 @@ impl UiDriver for WebPage<'_> {
 
     fn find(&mut self, loc: &Locator) -> Result<Vec<Element>> {
         self.process();
-        let _ = self.call("Runtime.releaseObjectGroup", json!({ "objectGroup": GROUP }));
+        let _ = self.call(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": GROUP }),
+        );
         self.found = None;
         let arr = if loc.role.is_some() || loc.label.is_some() {
             let objs = self.find_ax(loc)?;
@@ -619,7 +844,10 @@ impl UiDriver for WebPage<'_> {
             if let Some(e) = r.get("exceptionDetails") {
                 let text = exception_text(e);
                 if loc.css.is_some() {
-                    bail!("CSS 选择器 `{}` 写法有误：{text}", loc.css.as_deref().unwrap_or_default());
+                    bail!(
+                        "CSS 选择器 `{}` 写法有误：{text}",
+                        loc.css.as_deref().unwrap_or_default()
+                    );
                 }
                 bail!("查找元素出错：{text}");
             }
@@ -629,14 +857,25 @@ impl UiDriver for WebPage<'_> {
         self.found = Some(arr);
         let infos = self.on_found(INFO_JS, vec![], false)?;
         let mut out = vec![];
-        for (i, v) in infos.as_array().cloned().unwrap_or_default().into_iter().enumerate() {
+        for (i, v) in infos
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
             if v.is_null() {
                 continue;
             }
             let f = |k: &str| v[k].as_f64().unwrap_or(0.0);
             out.push(Element {
                 handle: i,
-                rect: Rect { x: f("x"), y: f("y"), w: f("w"), h: f("h") },
+                rect: Rect {
+                    x: f("x"),
+                    y: f("y"),
+                    w: f("w"),
+                    h: f("h"),
+                },
                 visible: v["visible"].as_bool().unwrap_or(false),
                 enabled: v["enabled"].as_bool().unwrap_or(true),
                 checked: v["checked"].as_bool(),
@@ -655,7 +894,10 @@ impl UiDriver for WebPage<'_> {
     fn page(&mut self) -> Result<PageInfo> {
         self.process();
         let v = self.eval("({ url: location.href, title: document.title })")?;
-        Ok(PageInfo { location: v["url"].as_str().unwrap_or_default().into(), title: v["title"].as_str().unwrap_or_default().into() })
+        Ok(PageInfo {
+            location: v["url"].as_str().unwrap_or_default().into(),
+            title: v["title"].as_str().unwrap_or_default().into(),
+        })
     }
 
     fn actionable(&mut self, el: &Element) -> Result<Actionable> {
@@ -668,12 +910,20 @@ impl UiDriver for WebPage<'_> {
             return Ok(Actionable::NotYet("元素已从页面移除".into()));
         }
         let mut el = el.clone();
-        el.rect = Rect { x: v["x"].as_f64().unwrap_or(0.0), y: v["y"].as_f64().unwrap_or(0.0), w: v["w"].as_f64().unwrap_or(0.0), h: v["h"].as_f64().unwrap_or(0.0) };
+        el.rect = Rect {
+            x: v["x"].as_f64().unwrap_or(0.0),
+            y: v["y"].as_f64().unwrap_or(0.0),
+            w: v["w"].as_f64().unwrap_or(0.0),
+            h: v["h"].as_f64().unwrap_or(0.0),
+        };
         if v["stable"].as_bool() != Some(true) {
             return Ok(Actionable::NotYet("位置还在变化（动画中）".into()));
         }
         if v["ok"].as_bool() != Some(true) {
-            return Ok(Actionable::NotYet(format!("被 {} 遮挡", v["hit"].as_str().unwrap_or("其他元素"))));
+            return Ok(Actionable::NotYet(format!(
+                "被 {} 遮挡",
+                v["hit"].as_str().unwrap_or("其他元素")
+            )));
         }
         Ok(Actionable::Ok(el))
     }
@@ -737,7 +987,11 @@ impl UiDriver for WebPage<'_> {
         // 日期 / 数字等特殊输入框不接受文本输入：直接设值并触发 input / change
         let now = self.on_found(&with_el(VALUE_JS), vec![json!(el.handle)], false)?;
         if now.as_str().map(|s| s.trim_end_matches('\n')) != Some(value) {
-            self.on_found(&with_el(SET_VALUE_JS), vec![json!(el.handle), json!(value)], false)?;
+            self.on_found(
+                &with_el(SET_VALUE_JS),
+                vec![json!(el.handle), json!(value)],
+                false,
+            )?;
         }
         Ok(())
     }
@@ -747,7 +1001,11 @@ impl UiDriver for WebPage<'_> {
             bail!("按屏幕文字（ocr）定位的元素不能 select：点开下拉框后，对选项文字再写一步 click");
         }
         self.begin_action();
-        let r = self.on_found(&with_el(SELECT_JS), vec![json!(el.handle), json!(value)], false)?;
+        let r = self.on_found(
+            &with_el(SELECT_JS),
+            vec![json!(el.handle), json!(value)],
+            false,
+        )?;
         if let Some(e) = r["err"].as_str() {
             bail!("{e}");
         }
@@ -791,23 +1049,35 @@ impl UiDriver for WebPage<'_> {
     }
 
     fn goto(&mut self, url: &str) -> Result<()> {
-        let target = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
+        let target = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:")
+        {
             url.to_string()
         } else {
             let base = self.page().map(|p| p.location).unwrap_or_default();
             if base.is_empty() || base.starts_with("about:") {
                 bail!("{url} 是相对地址，但当前还没有打开任何页面：写完整地址");
             }
-            self.eval(&format!("new URL({}, location.href).href", json!(url)))?.as_str().unwrap_or(url).to_string()
+            self.eval(&format!("new URL({}, location.href).href", json!(url)))?
+                .as_str()
+                .unwrap_or(url)
+                .to_string()
         };
         self.begin_action();
         self.doc_status = 0;
         self.doc_headers.clear();
         self.loading = true;
         let r = self.call("Page.navigate", json!({ "url": target }))?;
-        if let Some(e) = r.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+        if let Some(e) = r
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty())
+        {
             self.loading = false;
-            let remote = if self.b.remote.is_some() { remote_hint(&target) } else { "" };
+            let remote = if self.b.remote.is_some() {
+                remote_hint(&target)
+            } else {
+                ""
+            };
             bail!("打开 {target} 失败：{e}{}{remote}", explain_net_error(e));
         }
         if r.get("loaderId").is_none() {
@@ -815,9 +1085,14 @@ impl UiDriver for WebPage<'_> {
             self.loading = false;
         }
         let t = self.nav_timeout;
-        let loaded = self.wait_loaded(t).with_context(|| format!("打开 {target}"));
+        let loaded = self
+            .wait_loaded(t)
+            .with_context(|| format!("打开 {target}"));
         if let Some(id) = self.storage_script.take() {
-            let _ = self.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": id }));
+            let _ = self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+            );
         }
         loaded
     }
@@ -856,7 +1131,9 @@ impl UiDriver for WebPage<'_> {
     fn screenshot(&mut self) -> Result<Shot> {
         let r = self.call("Page.captureScreenshot", json!({ "format": "png" }))?;
         use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or_default()).context("截图数据无效")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(r["data"].as_str().unwrap_or_default())
+            .context("截图数据无效")?;
         Ok(Shot { bytes, scale: 1.0 })
     }
 
@@ -864,7 +1141,11 @@ impl UiDriver for WebPage<'_> {
         if el.visual {
             return Ok(None);
         }
-        let v = self.on_found(&with_el(ATTR_JS), vec![json!(el.handle), json!(name)], false)?;
+        let v = self.on_found(
+            &with_el(ATTR_JS),
+            vec![json!(el.handle), json!(name)],
+            false,
+        )?;
         Ok(v.as_str().map(String::from))
     }
 
@@ -872,13 +1153,28 @@ impl UiDriver for WebPage<'_> {
         self.process();
         let mut out = vec![];
         let mut save = |label: &str, file: &str, content: String| {
-            if !content.is_empty() && crate::fsx::write(dir.join(file), content.as_bytes()).is_ok() {
-                out.push(Artifact { label: label.into(), file: file.into() });
+            if !content.is_empty() && crate::fsx::write(dir.join(file), content.as_bytes()).is_ok()
+            {
+                out.push(Artifact {
+                    label: label.into(),
+                    file: file.into(),
+                });
             }
         };
-        let html = self.eval("document.documentElement ? document.documentElement.outerHTML : ''").ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-        save("页面 HTML", "page.html", html.chars().take(2_000_000).collect());
-        let outline = self.call("Accessibility.getFullAXTree", json!({})).map(|t| ax_outline(&t)).unwrap_or_default();
+        let html = self
+            .eval("document.documentElement ? document.documentElement.outerHTML : ''")
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        save(
+            "页面 HTML",
+            "page.html",
+            html.chars().take(2_000_000).collect(),
+        );
+        let outline = self
+            .call("Accessibility.getFullAXTree", json!({}))
+            .map(|t| ax_outline(&t))
+            .unwrap_or_default();
         save("无障碍树", "accessibility.txt", outline);
         save("控制台", "console.txt", self.console.join("\n"));
         save("网络请求", "network.txt", self.network.join("\n"));
@@ -889,9 +1185,15 @@ impl UiDriver for WebPage<'_> {
         let mut env = vec![
             ("浏览器".into(), self.b.product.replace('/', " ")),
             ("模式".into(), self.b.mode()),
-            ("视口".into(), format!("{}×{}", self.viewport.0, self.viewport.1)),
+            (
+                "视口".into(),
+                format!("{}×{}", self.viewport.0, self.viewport.1),
+            ),
             ("User-Agent".into(), self.b.user_agent.clone()),
-            ("系统".into(), format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+            (
+                "系统".into(),
+                format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            ),
         ];
         if let Some(p) = self.b.proxy_note() {
             env.insert(2, ("代理".into(), p));
@@ -909,7 +1211,9 @@ fn explain_net_error(e: &str) -> &'static str {
     match e {
         "net::ERR_CONNECTION_REFUSED" => "（服务没有启动，或端口不对）",
         "net::ERR_NAME_NOT_RESOLVED" => "（域名解析失败）",
-        "net::ERR_CERT_AUTHORITY_INVALID" | "net::ERR_CERT_COMMON_NAME_INVALID" | "net::ERR_CERT_DATE_INVALID" => "（证书不受信任）",
+        "net::ERR_CERT_AUTHORITY_INVALID"
+        | "net::ERR_CERT_COMMON_NAME_INVALID"
+        | "net::ERR_CERT_DATE_INVALID" => "（证书不受信任）",
         "net::ERR_CONNECTION_TIMED_OUT" | "net::ERR_TIMED_OUT" => "（连接超时）",
         _ => "",
     }
@@ -917,12 +1221,26 @@ fn explain_net_error(e: &str) -> &'static str {
 
 /// 远程浏览器访问不到本机地址：给出改法
 fn remote_hint(target: &str) -> &'static str {
-    let host = target.split_once("://").map(|(_, r)| r).unwrap_or(target).split(['/', '?', '#']).next().unwrap_or_default();
+    let host = target
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(target)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
     let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-    let host = if host.starts_with('[') { host.split(']').next().unwrap_or(host).trim_start_matches('[') } else { host.split(':').next().unwrap_or(host) };
+    let host = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or(host)
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
     if target.starts_with("file:") {
         "。远程浏览器打不开本机文件：把页面放到它能访问的地址上"
-    } else if host == "localhost" || host == "::1" || host.starts_with("127.") || host == "0.0.0.0" {
+    } else if host == "localhost" || host == "::1" || host.starts_with("127.") || host == "0.0.0.0"
+    {
         "。远程浏览器里的 localhost 是远程那台机器：改用本机的局域网地址（浏览器在本机 Docker 里时用 host.docker.internal）"
     } else {
         ""
@@ -932,22 +1250,51 @@ fn remote_hint(target: &str) -> &'static str {
 /// 无障碍树的缩进文本：`button "登录"`，只列有意义的节点
 pub fn ax_outline(tree: &Value) -> String {
     let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-    let by_id: std::collections::HashMap<&str, &Value> = nodes.iter().filter_map(|n| n["nodeId"].as_str().map(|id| (id, n))).collect();
+    let by_id: std::collections::HashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| n["nodeId"].as_str().map(|id| (id, n)))
+        .collect();
     let mut out = String::new();
-    fn walk(id: &str, depth: usize, by_id: &std::collections::HashMap<&str, &Value>, out: &mut String) {
+    fn walk(
+        id: &str,
+        depth: usize,
+        by_id: &std::collections::HashMap<&str, &Value>,
+        out: &mut String,
+    ) {
         let Some(n) = by_id.get(id) else { return };
         let role = n["role"]["value"].as_str().unwrap_or_default();
         let name = n["name"]["value"].as_str().unwrap_or_default();
         let ignored = n["ignored"].as_bool().unwrap_or(false);
-        let shown = !ignored && !matches!(role, "generic" | "none" | "InlineTextBox" | "LineBreak" | "") && !(role == "StaticText" && name.trim().is_empty());
+        let shown = !ignored
+            && !matches!(
+                role,
+                "generic" | "none" | "InlineTextBox" | "LineBreak" | ""
+            )
+            && !(role == "StaticText" && name.trim().is_empty());
         let next = if shown {
             let mut line = format!("{}{role}", "  ".repeat(depth));
             if !name.is_empty() {
-                line.push_str(&format!(" \"{}\"", name.chars().take(120).collect::<String>().replace('\n', " ")));
+                line.push_str(&format!(
+                    " \"{}\"",
+                    name.chars()
+                        .take(120)
+                        .collect::<String>()
+                        .replace('\n', " ")
+                ));
             }
             for p in n["properties"].as_array().into_iter().flatten() {
                 let k = p["name"].as_str().unwrap_or_default();
-                if matches!(k, "disabled" | "checked" | "expanded" | "selected" | "focused" | "required" | "invalid") && p["value"]["value"] != json!(false) {
+                if matches!(
+                    k,
+                    "disabled"
+                        | "checked"
+                        | "expanded"
+                        | "selected"
+                        | "focused"
+                        | "required"
+                        | "invalid"
+                ) && p["value"]["value"] != json!(false)
+                {
                     line.push_str(&format!(" [{k}]"));
                 }
             }
@@ -976,9 +1323,15 @@ mod tests {
     #[test]
     fn keys_parse() {
         let (m, k, c, code, text) = key_event("Enter").unwrap();
-        assert_eq!((m, k.as_str(), c.as_str(), code, text.as_deref()), (0, "Enter", "Enter", 13, Some("\r")));
+        assert_eq!(
+            (m, k.as_str(), c.as_str(), code, text.as_deref()),
+            (0, "Enter", "Enter", 13, Some("\r"))
+        );
         let (m, k, c, code, text) = key_event("Control+a").unwrap();
-        assert_eq!((m, k.as_str(), c.as_str(), code, text), (2, "a", "KeyA", 65, None));
+        assert_eq!(
+            (m, k.as_str(), c.as_str(), code, text),
+            (2, "a", "KeyA", 65, None)
+        );
         assert_eq!(key_event("Shift+Tab").unwrap().0, 8);
         assert!(key_event("Hyper+x").is_err());
         assert!(key_event("Foo").is_err());
@@ -992,6 +1345,9 @@ mod tests {
             { "nodeId": "3", "role": { "value": "button" }, "name": { "value": "登录" }, "properties": [{ "name": "disabled", "value": { "value": true } }] },
             { "nodeId": "4", "role": { "value": "textbox" }, "name": { "value": "手机号" } }
         ]});
-        assert_eq!(ax_outline(&tree), "RootWebArea \"登录\"\n  button \"登录\" [disabled]\n  textbox \"手机号\"\n");
+        assert_eq!(
+            ax_outline(&tree),
+            "RootWebArea \"登录\"\n  button \"登录\" [disabled]\n  textbox \"手机号\"\n"
+        );
     }
 }

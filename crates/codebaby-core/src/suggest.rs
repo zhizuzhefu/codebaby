@@ -4,7 +4,7 @@
 //! Desktop 响应面板「字段」页与 `codebaby send --suggest` 共用。
 use crate::config::TestCase;
 use anyhow::{Context, Result};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 /// 响应 JSON 中的一个字段
@@ -26,7 +26,9 @@ impl Addition {
     /// 给人看的一行：「断言 data.code = 0」「捕获 token ← data.token」
     pub fn label(&self) -> String {
         match self {
-            Addition::Expect { path, matcher } => format!("断言 {path} {}", crate::expect::describe(matcher)),
+            Addition::Expect { path, matcher } => {
+                format!("断言 {path} {}", crate::expect::describe(matcher))
+            }
             Addition::Capture { name, from } => format!("捕获 {name} ← {from}"),
         }
     }
@@ -34,8 +36,16 @@ impl Addition {
     /// 可直接粘贴进 "body": {…} / "capture": {…} 的一行 JSON
     pub fn snippet(&self) -> String {
         match self {
-            Addition::Expect { path, matcher } => format!("{}: {}", Value::String(path.clone()), crate::expect::inline_json(matcher)),
-            Addition::Capture { name, from } => format!("{}: {}", Value::String(name.clone()), Value::String(from.clone())),
+            Addition::Expect { path, matcher } => format!(
+                "{}: {}",
+                Value::String(path.clone()),
+                crate::expect::inline_json(matcher)
+            ),
+            Addition::Capture { name, from } => format!(
+                "{}: {}",
+                Value::String(name.clone()),
+                Value::String(from.clone())
+            ),
         }
     }
 
@@ -99,12 +109,18 @@ impl JsonField {
             Value::Object(_) => json!({ "type": "object" }),
             v => v.clone(),
         };
-        Addition::Expect { path: self.path.clone(), matcher }
+        Addition::Expect {
+            path: self.path.clone(),
+            matcher,
+        }
     }
 
     /// 断言类型（值每次都会变的字段：id / 时间戳 / token）
     pub fn type_expect(&self) -> Addition {
-        Addition::Expect { path: self.path.clone(), matcher: json!({ "type": self.kind() }) }
+        Addition::Expect {
+            path: self.path.clone(),
+            matcher: json!({ "type": self.kind() }),
+        }
     }
 
     /// 建议的变量名：路径最后一个字段名
@@ -115,7 +131,10 @@ impl JsonField {
             .map(|s| s.trim_end_matches(']'))
             .find(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
             .unwrap_or("value");
-        let name: String = last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let name: String = last
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
         if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) || name == "data" {
             "value".into()
         } else {
@@ -125,19 +144,28 @@ impl JsonField {
 
     /// 捕获为变量
     pub fn capture(&self, var: &str) -> Addition {
-        Addition::Capture { name: var.to_string(), from: self.path.clone() }
+        Addition::Capture {
+            name: var.to_string(),
+            from: self.path.clone(),
+        }
     }
 }
 
 /// 字段名能否写进点号路径（含 . [ ] 的键、* 与空键无法表达，跳过这个字段及其子字段）
 fn plain_key(k: &str) -> bool {
-    !k.is_empty() && k != "*" && k.trim() == k && !k.contains(['.', '[', ']']) && !k.starts_with('$')
+    !k.is_empty()
+        && k != "*"
+        && k.trim() == k
+        && !k.contains(['.', '[', ']'])
+        && !k.starts_with('$')
 }
 
 /// 展开 JSON 响应为字段（前序遍历；数组只展开前 `max_items` 个元素；总数上限 `limit`）。
 /// 响应体不是 JSON 时返回空
 pub fn fields(body: &str, max_items: usize, limit: usize) -> Vec<JsonField> {
-    let Ok(root) = serde_json::from_str::<Value>(body) else { return vec![] };
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return vec![];
+    };
     let mut out = vec![];
     walk("", &root, max_items, limit, &mut out);
     out
@@ -148,12 +176,19 @@ fn walk(path: &str, v: &Value, max_items: usize, limit: usize, out: &mut Vec<Jso
         return;
     }
     if !path.is_empty() {
-        out.push(JsonField { path: path.to_string(), value: v.clone() });
+        out.push(JsonField {
+            path: path.to_string(),
+            value: v.clone(),
+        });
     }
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter().filter(|(k, _)| plain_key(k)) {
-                let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
                 walk(&p, x, max_items, limit, out);
             }
         }
@@ -168,15 +203,18 @@ fn walk(path: &str, v: &Value, max_items: usize, limit: usize, out: &mut Vec<Jso
 
 /// 给用例追加断言 / 捕获（同一路径 / 变量名覆盖），按规范格式写回
 pub fn append_to_case(case_path: &Path, additions: &[Addition]) -> Result<()> {
-    let text = std::fs::read_to_string(case_path).with_context(|| format!("读取失败: {}", case_path.display()))?;
-    let mut doc: Value = serde_json::from_str(&text).with_context(|| format!("JSON 解析失败: {}", case_path.display()))?;
+    let text = std::fs::read_to_string(case_path)
+        .with_context(|| format!("读取失败: {}", case_path.display()))?;
+    let mut doc: Value = serde_json::from_str(&text)
+        .with_context(|| format!("JSON 解析失败: {}", case_path.display()))?;
     let obj = doc.as_object_mut().context("用例不是 JSON 对象")?;
     for a in additions {
         a.apply(obj);
     }
     // 写回前确认仍是合法用例
     serde_json::from_value::<TestCase>(doc.clone()).context("追加后用例不合法")?;
-    crate::fsx::write(case_path, crate::fmt::canonical_case_text(&doc)).with_context(|| format!("写入失败: {}", case_path.display()))
+    crate::fsx::write(case_path, crate::fmt::canonical_case_text(&doc))
+        .with_context(|| format!("写入失败: {}", case_path.display()))
 }
 
 #[cfg(test)]
@@ -185,23 +223,58 @@ mod tests {
 
     #[test]
     fn fields_paths_and_suggestions() {
-        let f = fields(r#"{"code":0,"msg":"ok","data":{"items":[{"id":7,"tag-name":"x","a.b":1}],"token":null,"rate":0.5}}"#, 3, 100);
+        let f = fields(
+            r#"{"code":0,"msg":"ok","data":{"items":[{"id":7,"tag-name":"x","a.b":1}],"token":null,"rate":0.5}}"#,
+            3,
+            100,
+        );
         let paths: Vec<&str> = f.iter().map(|x| x.path.as_str()).collect();
-        assert_eq!(paths, ["code", "msg", "data", "data.items", "data.items[0]", "data.items[0].id", "data.items[0].tag-name", "data.token", "data.rate"]);
+        assert_eq!(
+            paths,
+            [
+                "code",
+                "msg",
+                "data",
+                "data.items",
+                "data.items[0]",
+                "data.items[0].id",
+                "data.items[0].tag-name",
+                "data.token",
+                "data.rate"
+            ]
+        );
         assert_eq!(f[0].value_expect().snippet(), r#""code": 0"#);
         assert_eq!(f[1].value_expect().snippet(), r#""msg": "ok""#);
         assert_eq!(f[3].value_expect().snippet(), r#""data.items": {"len": 1}"#);
-        assert_eq!(f[2].value_expect().snippet(), r#""data": {"type": "object"}"#);
-        assert_eq!(f[5].type_expect().snippet(), r#""data.items[0].id": {"type": "integer"}"#);
-        assert_eq!(f[8].type_expect().snippet(), r#""data.rate": {"type": "number"}"#);
+        assert_eq!(
+            f[2].value_expect().snippet(),
+            r#""data": {"type": "object"}"#
+        );
+        assert_eq!(
+            f[5].type_expect().snippet(),
+            r#""data.items[0].id": {"type": "integer"}"#
+        );
+        assert_eq!(
+            f[8].type_expect().snippet(),
+            r#""data.rate": {"type": "number"}"#
+        );
         assert_eq!(f[5].var_name(), "id");
         assert_eq!(f[6].var_name(), "tagname");
-        assert_eq!(f[5].capture("orderId").snippet(), r#""orderId": "data.items[0].id""#);
-        assert_eq!(f[5].capture("orderId").label(), "捕获 orderId ← data.items[0].id");
+        assert_eq!(
+            f[5].capture("orderId").snippet(),
+            r#""orderId": "data.items[0].id""#
+        );
+        assert_eq!(
+            f[5].capture("orderId").label(),
+            "捕获 orderId ← data.items[0].id"
+        );
         assert_eq!(f[0].value_expect().label(), "断言 code = 0");
         assert!(fields("not json", 3, 100).is_empty());
         let top = fields("[{\"id\":1}]", 3, 100);
-        assert_eq!(top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["[0]", "[0].id"]);
+        assert_eq!(
+            top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
+            ["[0]", "[0].id"]
+        );
     }
 
     /// 生成的断言 / 捕获对同一响应必定成立（用真实的 expect 求值器验证）
@@ -217,10 +290,18 @@ mod tests {
         for x in &f {
             x.type_expect().apply(&mut types);
         }
-        for x in f.iter().filter(|x| !x.value.is_object() && !x.value.is_array()) {
+        for x in f
+            .iter()
+            .filter(|x| !x.value.is_object() && !x.value.is_array())
+        {
             x.capture(&x.var_name()).apply(&mut doc);
         }
-        let actual = crate::expect::Actual { status: 200, headers: &[], body, protocol: crate::config::Protocol::Http };
+        let actual = crate::expect::Actual {
+            status: 200,
+            headers: &[],
+            body,
+            protocol: crate::config::Protocol::Http,
+        };
         for d in [&doc, &types] {
             let e: crate::expect::Expect = serde_json::from_value(d["expect"].clone()).unwrap();
             let out = crate::expect::evaluate(&e, &actual, &Default::default());
@@ -231,7 +312,10 @@ mod tests {
         }
         let captured = crate::expect::capture(doc["capture"].as_object().unwrap(), &actual);
         assert!(captured.failures.is_empty(), "{:?}", captured.failures);
-        assert!(captured.vars.iter().any(|(k, v)| k == "name" && v.to_render() == "O'Brien"));
+        assert!(captured
+            .vars
+            .iter()
+            .any(|(k, v)| k == "name" && v.to_render() == "O'Brien"));
     }
 
     #[test]
@@ -243,7 +327,10 @@ mod tests {
         append_to_case(&p, &[f[0].value_expect(), f[2].capture("id")]).unwrap();
         append_to_case(&p, &[f[0].type_expect()]).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(v["expect"], json!({"status": 200, "body": {"msg": "ok", "code": {"type": "integer"}}}));
+        assert_eq!(
+            v["expect"],
+            json!({"status": 200, "body": {"msg": "ok", "code": {"type": "integer"}}})
+        );
         assert_eq!(v["capture"], json!({"id": "data.id"}));
         assert_eq!(v["post"], "vars.a = 1", "已有脚本原样保留");
     }

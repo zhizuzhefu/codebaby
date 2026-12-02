@@ -46,7 +46,11 @@ pub struct FormPart {
 pub enum PartValue {
     Text(String),
     /// 上传文件（绝对路径）；filename / content_type 缺省由 libcurl 推断
-    File { path: std::path::PathBuf, filename: Option<String>, content_type: Option<String> },
+    File {
+        path: std::path::PathBuf,
+        filename: Option<String>,
+        content_type: Option<String>,
+    },
 }
 
 /// 响应（传输错误时 status=0 且 transport_error 有值）
@@ -97,13 +101,19 @@ pub struct CurlInvocation {
 impl CurlInvocation {
     /// 可直接粘贴到终端执行的命令（按 POSIX shell 规则加引号）
     pub fn shell(&self) -> String {
-        self.argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+        self.argv
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
 /// POSIX shell 引号：安全字符原样输出，其余用单引号包裹（内部 ' 转为 '\''）
 pub fn shell_quote(s: &str) -> String {
-    let safe = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    let safe = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
     if safe {
         s.to_string()
     } else {

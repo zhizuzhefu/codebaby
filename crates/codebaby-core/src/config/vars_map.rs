@@ -28,12 +28,19 @@ impl Deref for StringVars {
 impl StringVars {
     /// 解析后纯值视图（旧调用方兼容：只要 value）
     pub fn plain(&self) -> BTreeMap<String, String> {
-        self.0.iter().map(|(k, v)| (k.clone(), v.value.clone())).collect()
+        self.0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect()
     }
 
     /// secret 值清单（输出脱敏用）
     pub fn secret_values(&self) -> Vec<String> {
-        self.0.values().filter(|v| v.secret).map(|v| v.value.clone()).collect()
+        self.0
+            .values()
+            .filter(|v| v.secret)
+            .map(|v| v.value.clone())
+            .collect()
     }
 }
 
@@ -58,19 +65,32 @@ impl VarDef {
                 value: value_to_string(v),
                 secret: false,
             }),
-            VarDef::Advanced { value, secret, from, name } => {
+            VarDef::Advanced {
+                value,
+                secret,
+                from,
+                name,
+            } => {
                 if let Some(from) = from {
                     if from != "env" {
-                        return Err(format!("变量 {key}: 不支持的 from 来源 {from:?}（当前仅 env）"));
+                        return Err(format!(
+                            "变量 {key}: 不支持的 from 来源 {from:?}（当前仅 env）"
+                        ));
                     }
                     let env_name = name.clone().unwrap_or_else(|| key.to_string());
                     let v = std::env::var(&env_name).map_err(|_| {
                         format!("变量 {key}: 进程环境变量 {env_name} 不存在（from:env）")
                     })?;
-                    return Ok(VarValue { value: v, secret: secret.unwrap_or(true) });
+                    return Ok(VarValue {
+                        value: v,
+                        secret: secret.unwrap_or(true),
+                    });
                 }
                 match value {
-                    Some(v) => Ok(VarValue { value: v.clone(), secret: secret.unwrap_or(false) }),
+                    Some(v) => Ok(VarValue {
+                        value: v.clone(),
+                        secret: secret.unwrap_or(false),
+                    }),
                     None => Err(format!("变量 {key}: 对象形态需提供 value 或 from")),
                 }
             }

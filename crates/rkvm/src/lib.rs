@@ -38,7 +38,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { credentials: Credentials::default(), security: None, timeout: Duration::from_secs(10), shared: true }
+        Options {
+            credentials: Credentials::default(),
+            security: None,
+            timeout: Duration::from_secs(10),
+            shared: true,
+        }
     }
 }
 
@@ -164,7 +169,9 @@ fn read_i32<R: Read>(r: &mut R) -> Result<i32> {
 /// 失败原因字符串（u32 长度 + 文字）
 fn read_reason<R: Read>(r: &mut R) -> String {
     match read_u32(r) {
-        Ok(n) if n <= 4096 => read_n(r, n as usize).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default(),
+        Ok(n) if n <= 4096 => read_n(r, n as usize)
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -182,7 +189,9 @@ pub fn parse_addr(addr: &str) -> Result<(String, u16)> {
     }
     // IPv6 字面量 [::1]:5900
     if let Some(rest) = a.strip_prefix('[') {
-        let (h, tail) = rest.split_once(']').ok_or_else(|| anyhow!("地址不对：{a}"))?;
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("地址不对：{a}"))?;
         let port = match tail.strip_prefix(':') {
             Some(p) => p.parse().map_err(|_| anyhow!("端口不对：{p}"))?,
             None => DEFAULT_PORT,
@@ -190,7 +199,10 @@ pub fn parse_addr(addr: &str) -> Result<(String, u16)> {
         return Ok((h.to_string(), port));
     }
     if let Some((h, p)) = a.split_once("::") {
-        return Ok((h.to_string(), p.parse().map_err(|_| anyhow!("端口不对：{p}"))?));
+        return Ok((
+            h.to_string(),
+            p.parse().map_err(|_| anyhow!("端口不对：{p}"))?,
+        ));
     }
     match a.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => {
@@ -212,8 +224,12 @@ fn negotiate_version(s: &mut TcpStream) -> Result<(String, (u8, u8))> {
     if !text.starts_with("RFB ") || b[7] != b'.' || b[11] != b'\n' {
         bail!("端口上不是 VNC 服务：收到 {:?}", text);
     }
-    let major: u32 = text[4..7].parse().map_err(|_| anyhow!("服务端版本不对：{text:?}"))?;
-    let minor: u32 = text[8..11].parse().map_err(|_| anyhow!("服务端版本不对：{text:?}"))?;
+    let major: u32 = text[4..7]
+        .parse()
+        .map_err(|_| anyhow!("服务端版本不对：{text:?}"))?;
+    let minor: u32 = text[8..11]
+        .parse()
+        .map_err(|_| anyhow!("服务端版本不对：{text:?}"))?;
     if major != 3 {
         bail!("不支持 RFB {major}.{minor}（只支持 3.x）");
     }
@@ -227,13 +243,20 @@ fn negotiate_version(s: &mut TcpStream) -> Result<(String, (u8, u8))> {
 }
 
 /// 认证：返回服务端提供的类型与实际使用的类型
-fn authenticate(s: &mut TcpStream, proto: (u8, u8), opts: &Options) -> Result<(Vec<SecurityType>, SecurityType)> {
+fn authenticate(
+    s: &mut TcpStream,
+    proto: (u8, u8),
+    opts: &Options,
+) -> Result<(Vec<SecurityType>, SecurityType)> {
     let offered: Vec<SecurityType> = if proto.1 >= 7 {
         let n = read_u8(s)?;
         if n == 0 {
             bail!("服务端拒绝连接：{}", read_reason(s));
         }
-        read_n(s, n as usize)?.into_iter().map(SecurityType::from_u8).collect()
+        read_n(s, n as usize)?
+            .into_iter()
+            .map(SecurityType::from_u8)
+            .collect()
     } else {
         match read_u32(s)? {
             0 => bail!("服务端拒绝连接：{}", read_reason(s)),
@@ -277,15 +300,28 @@ fn authenticate(s: &mut TcpStream, proto: (u8, u8), opts: &Options) -> Result<(V
     }
     // SecurityResult：3.8 一律有；3.3 / 3.7 只在非 None 时有
     if proto.1 >= 8 || chosen != SecurityType::None {
-        let r = read_u32(s).context("读取认证结果失败（服务端断开了连接：账号密码不对，或者这个账号没有屏幕共享权限）")?;
+        let r = read_u32(s).context(
+            "读取认证结果失败（服务端断开了连接：账号密码不对，或者这个账号没有屏幕共享权限）",
+        )?;
         if r != 0 {
-            let reason = if proto.1 >= 8 { read_reason(s) } else { String::new() };
+            let reason = if proto.1 >= 8 {
+                read_reason(s)
+            } else {
+                String::new()
+            };
             let hint = match chosen {
                 SecurityType::Ard => "：检查 mac 上的登录账号和密码，以及「系统设置 → 通用 → 共享 → 屏幕共享」里是否允许这个用户",
                 SecurityType::Vnc => "：检查 VNC 密码",
                 _ => "",
             };
-            bail!("认证失败{}{hint}", if reason.is_empty() { String::new() } else { format!("（{reason}）") });
+            bail!(
+                "认证失败{}{hint}",
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{reason}）")
+                }
+            );
         }
     }
     Ok((offered, chosen))
@@ -303,8 +339,13 @@ impl Client {
     pub fn connect(addr: &str, opts: &Options) -> Result<Client> {
         let (host, port) = parse_addr(addr)?;
         let target = format!("{host}:{port}");
-        let sock = (host.as_str(), port).to_socket_addrs().with_context(|| format!("解析地址 {target} 失败"))?.next().ok_or_else(|| anyhow!("解析地址 {target} 失败"))?;
-        let s = TcpStream::connect_timeout(&sock, opts.timeout).with_context(|| format!("连接 {target} 失败（远端没开屏幕共享 / VNC，或网络不通）"))?;
+        let sock = (host.as_str(), port)
+            .to_socket_addrs()
+            .with_context(|| format!("解析地址 {target} 失败"))?
+            .next()
+            .ok_or_else(|| anyhow!("解析地址 {target} 失败"))?;
+        let s = TcpStream::connect_timeout(&sock, opts.timeout)
+            .with_context(|| format!("连接 {target} 失败（远端没开屏幕共享 / VNC，或网络不通）"))?;
         Self::connect_stream(s, &target, opts)
     }
 
@@ -341,7 +382,18 @@ impl Client {
         msg.extend(update_request(false, 0, 0, width, height));
         s.write_all(&msg)?;
 
-        let info = ServerInfo { addr: target, server_version, protocol: proto, offered, security, name, width, height, native_bpp: pf[0], native_depth: pf[1] };
+        let info = ServerInfo {
+            addr: target,
+            server_version,
+            protocol: proto,
+            offered,
+            security,
+            name,
+            width,
+            height,
+            native_bpp: pf[0],
+            native_depth: pf[1],
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 width,
@@ -363,14 +415,27 @@ impl Client {
         let reader = {
             let shared = shared.clone();
             let writer = writer.clone();
-            std::thread::Builder::new().name("rkvm-reader".into()).spawn(move || {
-                let err = read_loop(reader_stream, &shared, &writer).err().map(|e| format!("{e:#}")).unwrap_or_else(|| "连接已关闭".into());
-                shared.lock().closed = Some(err);
-                shared.cv.notify_all();
-            })?
+            std::thread::Builder::new()
+                .name("rkvm-reader".into())
+                .spawn(move || {
+                    let err = read_loop(reader_stream, &shared, &writer)
+                        .err()
+                        .map(|e| format!("{e:#}"))
+                        .unwrap_or_else(|| "连接已关闭".into());
+                    shared.lock().closed = Some(err);
+                    shared.cv.notify_all();
+                })?
         };
-        let client = Client { info, shared, writer, reader: Some(reader), pointer: Mutex::new((0, 0, 0)) };
-        client.wait_update(0, opts.timeout).context("等待第一帧画面超时")?;
+        let client = Client {
+            info,
+            shared,
+            writer,
+            reader: Some(reader),
+            pointer: Mutex::new((0, 0, 0)),
+        };
+        client
+            .wait_update(0, opts.timeout)
+            .context("等待第一帧画面超时")?;
         Ok(client)
     }
 
@@ -405,7 +470,12 @@ impl Client {
         for px in st.pixels.as_chunks::<4>().0 {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
         }
-        Ok(Frame { width: st.width as u32, height: st.height as u32, rgb, seq: st.seq })
+        Ok(Frame {
+            width: st.width as u32,
+            height: st.height as u32,
+            rgb,
+            seq: st.seq,
+        })
     }
 
     /// 当前更新序号（画面每更新一次 +1）
@@ -428,7 +498,12 @@ impl Client {
             if now >= deadline {
                 bail!("{} ms 内画面没有更新", timeout.as_millis());
             }
-            st = self.shared.cv.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            st = self
+                .shared
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -441,7 +516,10 @@ impl Client {
         loop {
             let (since, closed) = {
                 let st = self.shared.lock();
-                (st.last_change.elapsed().min(start.elapsed()), st.closed.clone())
+                (
+                    st.last_change.elapsed().min(start.elapsed()),
+                    st.closed.clone(),
+                )
             };
             if let Some(e) = closed {
                 bail!("与 {} 的连接已断开：{e}", self.info.addr);
@@ -453,14 +531,24 @@ impl Client {
             if now >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep((quiet - since).min(deadline - now).max(Duration::from_millis(10)));
+            std::thread::sleep(
+                (quiet - since)
+                    .min(deadline - now)
+                    .max(Duration::from_millis(10)),
+            );
         }
     }
 
     /// 动作之后等界面稳定：先等动作引起的第一次画面变化（序号超过 `after_seq`，最多等 `react`），
     /// 有变化就再等连续 `quiet` 没有变化；`react` 内一直没变化 = 这个动作不改画面，直接返回。
     /// 返回 true = 稳定了（或没有变化），false = `max` 内一直在变
-    pub fn wait_settled(&self, after_seq: u64, react: Duration, quiet: Duration, max: Duration) -> Result<bool> {
+    pub fn wait_settled(
+        &self,
+        after_seq: u64,
+        react: Duration,
+        quiet: Duration,
+        max: Duration,
+    ) -> Result<bool> {
         let start = Instant::now();
         match self.wait_update(after_seq, react.min(max)) {
             Ok(_) => {}
@@ -483,7 +571,8 @@ impl Client {
     fn send(&self, bytes: &[u8]) -> Result<()> {
         self.check_open()?;
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        w.write_all(bytes).with_context(|| format!("发送到 {} 失败", self.info.addr))
+        w.write_all(bytes)
+            .with_context(|| format!("发送到 {} 失败", self.info.addr))
     }
 
     /// 请求一次全量刷新（画面疑似不同步时用）
@@ -662,14 +751,24 @@ impl<R: Read> Read for Counting<R> {
 
 /// 读线程：处理服务端消息，每处理完一次画面更新就再要一次增量更新
 fn read_loop(stream: TcpStream, shared: &Shared, writer: &Mutex<TcpStream>) -> Result<()> {
-    let mut r = Counting { inner: std::io::BufReader::with_capacity(1 << 20, stream), n: 0 };
+    let mut r = Counting {
+        inner: std::io::BufReader::with_capacity(1 << 20, stream),
+        n: 0,
+    };
     let mut last_request = Instant::now();
     loop {
         let t = match read_u8(&mut r) {
             Ok(t) => t,
             Err(e) => {
                 let io = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
-                if matches!(io, Some(std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted)) {
+                if matches!(
+                    io,
+                    Some(
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    )
+                ) {
                     bail!("远端关闭了连接");
                 }
                 return Err(e);
@@ -703,7 +802,10 @@ fn read_loop(stream: TcpStream, shared: &Shared, writer: &Mutex<TcpStream>) -> R
                 last_request = Instant::now();
                 // 分辨率变了：要一次全量画面
                 let incremental = (w, h) == before;
-                writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&update_request(incremental, 0, 0, w, h))?;
+                writer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_all(&update_request(incremental, 0, 0, w, h))?;
             }
             1 => {
                 // SetColourMapEntries：我们要求了真彩色，不该收到；读掉忽略
@@ -760,7 +862,8 @@ fn read_update<R: Read>(r: &mut R, shared: &Shared) -> Result<bool> {
                 let mut st = shared.lock();
                 for row in 0..h {
                     let dst = ((y + row) * fw + x) * 4;
-                    st.pixels[dst..dst + w * 4].copy_from_slice(&data[row * w * 4..(row + 1) * w * 4]);
+                    st.pixels[dst..dst + w * 4]
+                        .copy_from_slice(&data[row * w * 4..(row + 1) * w * 4]);
                 }
                 changed = true;
             }
@@ -776,11 +879,13 @@ fn read_update<R: Read>(r: &mut R, shared: &Shared) -> Result<bool> {
                 let mut tmp = vec![0u8; w * h * 4];
                 for row in 0..h {
                     let src = ((sy + row) * fw + sx) * 4;
-                    tmp[row * w * 4..(row + 1) * w * 4].copy_from_slice(&st.pixels[src..src + w * 4]);
+                    tmp[row * w * 4..(row + 1) * w * 4]
+                        .copy_from_slice(&st.pixels[src..src + w * 4]);
                 }
                 for row in 0..h {
                     let dst = ((y + row) * fw + x) * 4;
-                    st.pixels[dst..dst + w * 4].copy_from_slice(&tmp[row * w * 4..(row + 1) * w * 4]);
+                    st.pixels[dst..dst + w * 4]
+                        .copy_from_slice(&tmp[row * w * 4..(row + 1) * w * 4]);
                 }
                 changed = true;
             }

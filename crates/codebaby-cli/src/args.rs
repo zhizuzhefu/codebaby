@@ -143,9 +143,7 @@ pub(crate) enum Cmd {
         report: Option<String>,
     },
     /// 列出可执行的用例
-    List {
-        paths: Vec<String>,
-    },
+    List { paths: Vec<String> },
     /// 变量：全项目总览（缺省）/ 用例解析预览 / 设置 / 删除（与 Desktop 变量面板同一实现）
     #[command(args_conflicts_with_subcommands = true)]
     Vars {
@@ -517,8 +515,13 @@ pub(crate) enum VncCmd {
 
 /// `x,y` → 坐标
 fn parse_point(s: &str) -> Result<(u16, u16), String> {
-    let (x, y) = s.split_once(',').ok_or_else(|| "坐标写 x,y（帧缓冲像素）".to_string())?;
-    Ok((x.trim().parse().map_err(|_| format!("x 不是数字：{x}"))?, y.trim().parse().map_err(|_| format!("y 不是数字：{y}"))?))
+    let (x, y) = s
+        .split_once(',')
+        .ok_or_else(|| "坐标写 x,y（帧缓冲像素）".to_string())?;
+    Ok((
+        x.trim().parse().map_err(|_| format!("x 不是数字：{x}"))?,
+        y.trim().parse().map_err(|_| format!("y 不是数字：{y}"))?,
+    ))
 }
 
 #[derive(Subcommand)]
@@ -835,7 +838,10 @@ impl ScopeArgs {
             _ if self.local.is_some() => VarScope::Local(self.local.clone().unwrap_or_default()),
             (_, Some(dir)) => {
                 let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-                let rel = abs.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.clone());
+                let rel = abs
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| dir.clone());
                 VarScope::Collection(rel)
             }
             _ => VarScope::Project,

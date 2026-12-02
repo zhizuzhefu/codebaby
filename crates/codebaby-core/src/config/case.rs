@@ -75,12 +75,22 @@ impl TestCase {
             .or(self.vnc.as_ref().map(|v| v.steps.as_slice()))
             .unwrap_or_default();
         let ui_captures = ui_steps.iter().flat_map(|s| s.capture.keys().cloned());
-        for n in self.ws.as_ref().map(|w| w.captures()).unwrap_or_default().into_iter().chain(ui_captures) {
+        for n in self
+            .ws
+            .as_ref()
+            .map(|w| w.captures())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(ui_captures)
+        {
             if !out.contains(&n) {
                 out.push(n);
             }
         }
-        for n in crate::validate::scan_var_writes(&self.pre).into_iter().chain(crate::validate::scan_var_writes(&self.post)) {
+        for n in crate::validate::scan_var_writes(&self.pre)
+            .into_iter()
+            .chain(crate::validate::scan_var_writes(&self.post))
+        {
             if !out.contains(&n) {
                 out.push(n);
             }
@@ -111,7 +121,10 @@ impl TestCase {
     /// 列表 / 报告里的一行摘要：(方法, 地址)。HTTP = (GET, url)；gRPC = (GRPC, 地址/包.服务/方法)；WebSocket = (WS, url)
     pub fn summary(&self) -> (String, String) {
         if let Some(g) = &self.grpc {
-            ("GRPC".into(), format!("{}/{}", g.target.trim_end_matches('/'), g.method))
+            (
+                "GRPC".into(),
+                format!("{}/{}", g.target.trim_end_matches('/'), g.method),
+            )
         } else if let Some(w) = &self.ws {
             ("WS".into(), w.url.clone())
         } else if let Some(w) = &self.web {
@@ -131,7 +144,18 @@ impl TestCase {
 
     /// request / grpc / ws / web / android / desktop / vnc 必须恰好写一个
     pub fn spec_error(&self) -> Option<String> {
-        let n = [self.request.is_some(), self.grpc.is_some(), self.ws.is_some(), self.web.is_some(), self.android.is_some(), self.desktop.is_some(), self.vnc.is_some()].iter().filter(|x| **x).count();
+        let n = [
+            self.request.is_some(),
+            self.grpc.is_some(),
+            self.ws.is_some(),
+            self.web.is_some(),
+            self.android.is_some(),
+            self.desktop.is_some(),
+            self.vnc.is_some(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count();
         match n {
             1 => None,
             0 => Some("缺少请求：写 request（HTTP）、grpc、ws、web、android、desktop 或 vnc 其中一个".into()),
@@ -145,7 +169,11 @@ impl TestCase {
         if let Some(r) = &self.request {
             texts.push(r.url.clone());
             texts.extend(r.headers.values().map(|v| v.value().to_string()));
-            texts.extend(r.query.iter().flat_map(|(k, v)| [k.clone(), v.value().to_string()]));
+            texts.extend(
+                r.query
+                    .iter()
+                    .flat_map(|(k, v)| [k.clone(), v.value().to_string()]),
+            );
             if let Some(b) = &r.body {
                 texts.extend(b.texts());
             }
@@ -161,7 +189,12 @@ impl TestCase {
             texts.extend(w.steps.iter().flat_map(|s| s.texts()));
         }
         if let Some(a) = &self.android {
-            texts.extend([a.app.clone()].into_iter().chain(a.activity.clone()).chain(a.apk.clone()));
+            texts.extend(
+                [a.app.clone()]
+                    .into_iter()
+                    .chain(a.activity.clone())
+                    .chain(a.apk.clone()),
+            );
             texts.extend(a.steps.iter().flat_map(|s| s.texts()));
         }
         if let Some(d) = &self.desktop {
@@ -188,7 +221,10 @@ impl TestCase {
 
     /// 期望状态码：expect.status 优先，其次旧写法 expectStatus
     pub fn expected_status(&self) -> Option<&ExpectStatus> {
-        self.expect.as_ref().and_then(|e| e.status.as_ref()).or(self.expect_status.as_ref())
+        self.expect
+            .as_ref()
+            .and_then(|e| e.status.as_ref())
+            .or(self.expect_status.as_ref())
     }
 }
 
@@ -220,11 +256,15 @@ impl CasesSpec {
                 }
                 let v: serde_json::Value = serde_json::from_str(&content)
                     .map_err(|e| std::io::Error::other(format!("JSON 数据文件解析失败: {e}")))?;
-                let arr = v.as_array().ok_or_else(|| std::io::Error::other("JSON 数据文件必须是对象数组"))?;
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| std::io::Error::other("JSON 数据文件必须是对象数组"))?;
                 arr.iter()
                     .map(|row| {
                         row.as_object()
-                            .map(|o| json_row(&o.iter().map(|(k, x)| (k.clone(), x.clone())).collect()))
+                            .map(|o| {
+                                json_row(&o.iter().map(|(k, x)| (k.clone(), x.clone())).collect())
+                            })
                             .ok_or_else(|| std::io::Error::other("JSON 数据文件的每一项必须是对象"))
                     })
                     .collect()
@@ -234,7 +274,9 @@ impl CasesSpec {
 }
 
 fn json_row(row: &BTreeMap<String, serde_json::Value>) -> DataRow {
-    row.iter().map(|(k, v)| (k.clone(), json_scalar(v))).collect()
+    row.iter()
+        .map(|(k, v)| (k.clone(), json_scalar(v)))
+        .collect()
 }
 
 /// JSON 标量 → 变量值。超出 f64 精确范围的整数（雪花 ID 等）保留原文字符串，避免精度丢失
@@ -256,7 +298,9 @@ fn json_scalar(v: &serde_json::Value) -> VarVal {
 /// 简易 CSV：首行表头，支持字段双引号转义
 fn parse_csv(content: &str) -> Vec<BTreeMap<String, String>> {
     let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-    let Some(header) = lines.next() else { return vec![] };
+    let Some(header) = lines.next() else {
+        return vec![];
+    };
     let header: Vec<String> = header.split(',').map(|s| s.trim().to_string()).collect();
     let mut rows = vec![];
     for line in lines {
@@ -314,21 +358,34 @@ impl ExpectStatus {
     }
 
     /// 按协议解析：HTTP / WebSocket 是 HTTP 状态码（100–599），gRPC 是状态码 0–16 或状态名
-    pub fn resolve_for(&self, protocol: super::protocols::Protocol, vars: &crate::vars::Vars) -> Result<Vec<u16>, String> {
+    pub fn resolve_for(
+        &self,
+        protocol: super::protocols::Protocol,
+        vars: &crate::vars::Vars,
+    ) -> Result<Vec<u16>, String> {
         use super::protocols::{parse_grpc_code, Protocol};
         let grpc = protocol == Protocol::Grpc;
         let one = |text: &str| -> Option<u16> {
             if grpc {
                 parse_grpc_code(text)
             } else {
-                text.trim().parse::<u16>().ok().filter(|c| (100..600).contains(c))
+                text.trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|c| (100..600).contains(c))
             }
         };
-        let kind = if grpc { "gRPC 状态（OK、NOT_FOUND… 或 0–16）" } else { "状态码" };
+        let kind = if grpc {
+            "gRPC 状态（OK、NOT_FOUND… 或 0–16）"
+        } else {
+            "状态码"
+        };
         match self {
             ExpectStatus::One(c) if grpc && *c > 16 => Err(format!("{c} 不是{kind}")),
             ExpectStatus::One(c) => Ok(vec![*c]),
-            ExpectStatus::Many(v) if grpc && v.iter().any(|c| *c > 16) => Err(format!("{v:?} 里有不是{kind}的值")),
+            ExpectStatus::Many(v) if grpc && v.iter().any(|c| *c > 16) => {
+                Err(format!("{v:?} 里有不是{kind}的值"))
+            }
             ExpectStatus::Many(v) => Ok(v.clone()),
             ExpectStatus::Names(names) => {
                 let codes: Option<Vec<u16>> = names.iter().map(|n| one(n)).collect();
@@ -407,7 +464,10 @@ impl KvValue {
         if enabled {
             KvValue::Plain(value)
         } else {
-            KvValue::Full { value, disabled: true }
+            KvValue::Full {
+                value,
+                disabled: true,
+            }
         }
     }
 }
@@ -420,7 +480,9 @@ impl From<&str> for KvValue {
 
 /// 只保留启用的键值
 pub fn enabled_kv(map: &BTreeMap<String, KvValue>) -> impl Iterator<Item = (&String, &str)> {
-    map.iter().filter(|(_, v)| v.enabled()).map(|(k, v)| (k, v.value()))
+    map.iter()
+        .filter(|(_, v)| v.enabled())
+        .map(|(k, v)| (k, v.value()))
 }
 
 /// 请求体形态：
@@ -483,13 +545,20 @@ impl BodySpec {
     /// 全部可能含 {{var}} 的文本（变量引用检查用）
     pub fn texts(&self) -> Vec<String> {
         match self {
-            BodySpec::Form { form } => form.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect(),
+            BodySpec::Form { form } => form
+                .iter()
+                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                .collect(),
             BodySpec::Multipart { multipart } => multipart
                 .iter()
                 .flat_map(|(k, v)| match v {
                     MultipartValue::Text(t) => vec![k.clone(), t.clone()],
                     MultipartValue::File { file, filename, .. } => {
-                        vec![k.clone(), file.clone(), filename.clone().unwrap_or_default()]
+                        vec![
+                            k.clone(),
+                            file.clone(),
+                            filename.clone().unwrap_or_default(),
+                        ]
                     }
                 })
                 .collect(),
@@ -547,7 +616,11 @@ pub fn append_query(url: &str, pairs: &[(String, String)]) -> String {
         Some(i) => (&url[..i], &url[i..]),
         None => (url, ""),
     };
-    let q = pairs.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect::<Vec<_>>().join("&");
+    let q = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
     let sep = if !base.contains('?') {
         "?"
     } else if base.ends_with('?') || base.ends_with('&') {
@@ -574,20 +647,39 @@ mod tests {
         let back = serde_json::to_value(&r).unwrap();
         assert_eq!(back["headers"]["A"], "1");
         assert_eq!(back["headers"]["B"]["disabled"], true);
-        let pairs: Vec<(String, String)> = enabled_kv(&r.query).map(|(k, v)| (k.clone(), v.to_string())).collect();
-        assert_eq!(append_query(&r.url, &pairs), "{{base}}/s?x=1&page={{p}}&q=%E7%BA%A2%20%E8%8C%B6%26#top");
-        assert_eq!(append_query("http://h/a", &pairs[..1]), "http://h/a?page={{p}}");
+        let pairs: Vec<(String, String)> = enabled_kv(&r.query)
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect();
+        assert_eq!(
+            append_query(&r.url, &pairs),
+            "{{base}}/s?x=1&page={{p}}&q=%E7%BA%A2%20%E8%8C%B6%26#top"
+        );
+        assert_eq!(
+            append_query("http://h/a", &pairs[..1]),
+            "http://h/a?page={{p}}"
+        );
     }
 
     #[test]
     fn form_and_multipart_bodies() {
-        let b: BodySpec = serde_json::from_str(r#"{"form":{"user":"{{u}}","note":"a b&c"}}"#).unwrap();
-        assert_eq!(b.render_with(|s| s.replace("{{u}}", "张三")).unwrap(), "note=a%20b%26c&user=%E5%BC%A0%E4%B8%89");
-        assert_eq!(b.default_content_type(), Some("application/x-www-form-urlencoded"));
+        let b: BodySpec =
+            serde_json::from_str(r#"{"form":{"user":"{{u}}","note":"a b&c"}}"#).unwrap();
+        assert_eq!(
+            b.render_with(|s| s.replace("{{u}}", "张三")).unwrap(),
+            "note=a%20b%26c&user=%E5%BC%A0%E4%B8%89"
+        );
+        assert_eq!(
+            b.default_content_type(),
+            Some("application/x-www-form-urlencoded")
+        );
         let m: BodySpec =
             serde_json::from_str(r#"{"multipart":{"title":"t","doc":{"file":"fixtures/a.pdf","type":"application/pdf"}}}"#).unwrap();
-        let BodySpec::Multipart { multipart } = &m else { panic!("{m:?}") };
-        assert!(matches!(&multipart["doc"], MultipartValue::File { file, content_type: Some(t), .. } if file == "fixtures/a.pdf" && t == "application/pdf"));
+        let BodySpec::Multipart { multipart } = &m else {
+            panic!("{m:?}")
+        };
+        assert!(
+            matches!(&multipart["doc"], MultipartValue::File { file, content_type: Some(t), .. } if file == "fixtures/a.pdf" && t == "application/pdf")
+        );
         assert!(m.render_with(str::to_string).is_none());
         assert!(m.texts().contains(&"fixtures/a.pdf".to_string()));
     }
@@ -614,10 +706,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("d.json"), r#"[{"n":2,"ok":false}]"#).unwrap();
         std::fs::write(dir.path().join("d.csv"), "n,ok\n2,false\n").unwrap();
-        let json = CasesSpec::File { file: "d.json".into() }.resolve(dir.path()).unwrap();
+        let json = CasesSpec::File {
+            file: "d.json".into(),
+        }
+        .resolve(dir.path())
+        .unwrap();
         assert_eq!(json[0]["n"], VarVal::Num(2.0));
         assert_eq!(json[0]["ok"], VarVal::Bool(false));
-        let csv = CasesSpec::File { file: "d.csv".into() }.resolve(dir.path()).unwrap();
+        let csv = CasesSpec::File {
+            file: "d.csv".into(),
+        }
+        .resolve(dir.path())
+        .unwrap();
         assert_eq!(csv[0]["n"], VarVal::Str("2".into()));
     }
 }

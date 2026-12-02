@@ -89,7 +89,11 @@ pub fn combo(key: &str, kb: Keyboard) -> Result<Vec<u32>> {
     for (i, p) in parts.iter().enumerate() {
         let mut sym = of_name(p, kb)?;
         // 组合键里的主键是大写字母时按小写发（Shift 要显式写出来），避免远端理解成 Shift+字母
-        if i + 1 == parts.len() && parts.len() > 1 && p.len() == 1 && p.chars().next().unwrap().is_ascii_uppercase() {
+        if i + 1 == parts.len()
+            && parts.len() > 1
+            && p.len() == 1
+            && p.chars().next().unwrap().is_ascii_uppercase()
+        {
             sym = p.to_ascii_lowercase().chars().next().unwrap() as u32;
         }
         out.push(sym);
@@ -104,10 +108,19 @@ mod tests {
     #[test]
     fn names_and_combos() {
         assert_eq!(combo("Enter", Keyboard::Mac).unwrap(), vec![RETURN]);
-        assert_eq!(combo("Meta+s", Keyboard::Mac).unwrap(), vec![SUPER_L, 's' as u32]);
-        assert_eq!(combo("Control+Shift+Z", Keyboard::Pc).unwrap(), vec![CONTROL_L, SHIFT_L, 'z' as u32]);
+        assert_eq!(
+            combo("Meta+s", Keyboard::Mac).unwrap(),
+            vec![SUPER_L, 's' as u32]
+        );
+        assert_eq!(
+            combo("Control+Shift+Z", Keyboard::Pc).unwrap(),
+            vec![CONTROL_L, SHIFT_L, 'z' as u32]
+        );
         assert_eq!(combo("+", Keyboard::Mac).unwrap(), vec!['+' as u32]);
-        assert_eq!(combo("Meta++", Keyboard::Mac).unwrap(), vec![SUPER_L, '+' as u32]);
+        assert_eq!(
+            combo("Meta++", Keyboard::Mac).unwrap(),
+            vec![SUPER_L, '+' as u32]
+        );
         assert_eq!(combo("F5", Keyboard::Mac).unwrap(), vec![0xffc2]);
         assert!(combo("Hyper", Keyboard::Mac).is_err());
     }

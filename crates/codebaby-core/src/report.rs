@@ -62,17 +62,35 @@ impl CaseReport {
             url: r.url.clone(),
             protocol: r.protocol,
             status: r.status,
-            status_text: if matches!(r.protocol, crate::config::Protocol::Grpc | crate::config::Protocol::Web | crate::config::Protocol::Android | crate::config::Protocol::Desktop) { r.status_text() } else { String::new() },
+            status_text: if matches!(
+                r.protocol,
+                crate::config::Protocol::Grpc
+                    | crate::config::Protocol::Web
+                    | crate::config::Protocol::Android
+                    | crate::config::Protocol::Desktop
+            ) {
+                r.status_text()
+            } else {
+                String::new()
+            },
             duration_ms: r.duration_ms,
             skipped: r.skipped,
             passed: r.passed(),
             error: r.error.clone(),
-            curl: if include_curl { r.curl_cmd.clone() } else { None },
+            curl: if include_curl {
+                r.curl_cmd.clone()
+            } else {
+                None
+            },
             response: r.response_snapshot.clone(),
             tests: r
                 .tests
                 .iter()
-                .map(|t| TestReport { expr: t.expr.clone(), pass: t.pass, detail: t.detail.clone() })
+                .map(|t| TestReport {
+                    expr: t.expr.clone(),
+                    pass: t.pass,
+                    detail: t.detail.clone(),
+                })
                 .collect(),
             logs: r.logs.clone(),
             finished_at_ms: r.finished_at_ms,
@@ -84,8 +102,15 @@ impl CaseReport {
         let mut text = if self.url.is_empty() || self.url == "-" {
             format!("{} 失败（{}）", self.name, self.file)
         } else {
-            let status = if self.status_text.is_empty() { self.status.to_string() } else { self.status_text.clone() };
-            format!("用例 {} 失败（{}）\n{} {} → {status}", self.name, self.file, self.method, self.url)
+            let status = if self.status_text.is_empty() {
+                self.status.to_string()
+            } else {
+                self.status_text.clone()
+            };
+            format!(
+                "用例 {} 失败（{}）\n{} {} → {status}",
+                self.name, self.file, self.method, self.url
+            )
         };
         if let Some(e) = &self.error {
             text.push_str(&format!("\n错误: {e}"));
@@ -102,7 +127,14 @@ impl CaseReport {
                 text.push_str(&format!("\n失败截图: {}/{shot}", ev.dir));
             }
             if !ev.artifacts.is_empty() {
-                text.push_str(&format!("\n失败现场: {}", ev.artifacts.iter().map(|a| format!("{}/{}", ev.dir, a.file)).collect::<Vec<_>>().join("  ")));
+                text.push_str(&format!(
+                    "\n失败现场: {}",
+                    ev.artifacts
+                        .iter()
+                        .map(|a| format!("{}/{}", ev.dir, a.file))
+                        .collect::<Vec<_>>()
+                        .join("  ")
+                ));
             }
         }
         text
@@ -151,7 +183,11 @@ impl GitInfo {
     /// `main@3f2a1c9`（有未提交改动加 `+改动`）
     pub fn short(&self) -> String {
         let c: String = self.commit.chars().take(7).collect();
-        let mut s = if self.branch.is_empty() { c } else { format!("{}@{c}", self.branch) };
+        let mut s = if self.branch.is_empty() {
+            c
+        } else {
+            format!("{}@{c}", self.branch)
+        };
         if self.dirty {
             s.push_str("+改动");
         }
@@ -225,7 +261,12 @@ pub struct VerificationCoverage {
 
 impl VerificationCoverage {
     pub fn summary(&self) -> String {
-        format!("必验用例 {}/{} 已检查，还有 {} 个未验", self.checked, self.required, self.unverified.len())
+        format!(
+            "必验用例 {}/{} 已检查，还有 {} 个未验",
+            self.checked,
+            self.required,
+            self.unverified.len()
+        )
     }
 }
 
@@ -241,8 +282,18 @@ pub struct UnverifiedCase {
 
 impl UnverifiedCase {
     pub fn summary(&self) -> String {
-        let user = self.user.as_deref().map(|u| format!(" [{u}]")).unwrap_or_default();
-        format!("{}{} · {} · {}", self.name, user, self.file, self.reason.label())
+        let user = self
+            .user
+            .as_deref()
+            .map(|u| format!(" [{u}]"))
+            .unwrap_or_default();
+        format!(
+            "{}{} · {} · {}",
+            self.name,
+            user,
+            self.file,
+            self.reason.label()
+        )
     }
 }
 
@@ -292,7 +343,10 @@ pub struct Comparison {
 
 impl Comparison {
     pub fn is_empty(&self) -> bool {
-        self.new_failures.is_empty() && self.fixed.is_empty() && self.still_failing.is_empty() && self.flaky.is_empty()
+        self.new_failures.is_empty()
+            && self.fixed.is_empty()
+            && self.still_failing.is_empty()
+            && self.flaky.is_empty()
     }
 
     pub fn is_flaky(&self, file: &str, name: &str) -> bool {
@@ -342,13 +396,24 @@ pub struct IssueReport {
 
 impl From<&crate::validate::ValidationIssue> for IssueReport {
     fn from(i: &crate::validate::ValidationIssue) -> Self {
-        Self { file: i.file.clone(), level: i.level.into(), rule: i.rule.into(), message: i.message.clone() }
+        Self {
+            file: i.file.clone(),
+            level: i.level.into(),
+            rule: i.rule.into(),
+            message: i.message.clone(),
+        }
     }
 }
 
 impl RunReport {
     pub fn new(results: &[CaseResult], include_curl: bool, meta: Option<RunMeta>) -> Self {
-        Self::from_cases(results.iter().map(|r| CaseReport::from_result(r, include_curl)).collect(), meta)
+        Self::from_cases(
+            results
+                .iter()
+                .map(|r| CaseReport::from_result(r, include_curl))
+                .collect(),
+            meta,
+        )
     }
 
     pub fn from_cases(results: Vec<CaseReport>, meta: Option<RunMeta>) -> Self {
@@ -382,12 +447,21 @@ impl RunReport {
             lines.extend(coverage.unverified.iter().map(UnverifiedCase::summary));
             parts.push(lines.join("\n"));
         }
-        let issues: Vec<String> =
-            self.issues.iter().filter(|i| i.level == "error").map(|i| format!("✘ {} [{}] {}", i.file, i.rule, i.message)).collect();
+        let issues: Vec<String> = self
+            .issues
+            .iter()
+            .filter(|i| i.level == "error")
+            .map(|i| format!("✘ {} [{}] {}", i.file, i.rule, i.message))
+            .collect();
         if !issues.is_empty() {
             parts.push(format!("校验错误\n{}", issues.join("\n")));
         }
-        let failed: Vec<String> = self.results.iter().filter(|r| !r.passed && !r.skipped).map(CaseReport::failure_text).collect();
+        let failed: Vec<String> = self
+            .results
+            .iter()
+            .filter(|r| !r.passed && !r.skipped)
+            .map(CaseReport::failure_text)
+            .collect();
         if self.blocked.is_none() && issues.is_empty() && failed.is_empty() {
             return String::new();
         }
@@ -409,22 +483,40 @@ pub fn render_html(report: &RunReport, root: Option<&std::path::Path>) -> String
     // 数据 = 协议 JSON + 时间线（多端混合时按真实先后排好）+ 失败现场文件的内容（logcat / 控制台 / 网络请求…，单独发给别人也能看）
     let mut data = serde_json::to_value(report).unwrap_or_default();
     if let Some(obj) = data.as_object_mut() {
-        obj.insert("timeline".into(), serde_json::to_value(crate::timeline::timeline(&report.results)).unwrap_or_default());
-        obj.insert("sides".into(), serde_json::to_value(crate::timeline::sides(&report.results)).unwrap_or_default());
-        obj.insert("artifactText".into(), serde_json::Value::Object(artifact_texts(report, root)));
+        obj.insert(
+            "timeline".into(),
+            serde_json::to_value(crate::timeline::timeline(&report.results)).unwrap_or_default(),
+        );
+        obj.insert(
+            "sides".into(),
+            serde_json::to_value(crate::timeline::sides(&report.results)).unwrap_or_default(),
+        );
+        obj.insert(
+            "artifactText".into(),
+            serde_json::Value::Object(artifact_texts(report, root)),
+        );
         if let Some(coverage) = &report.coverage {
             let mut lines = vec![coverage.summary()];
             lines.extend(coverage.unverified.iter().map(UnverifiedCase::summary));
             obj.insert("coverageText".into(), lines.join("\n").into());
         }
     }
-    let data = serde_json::to_string_pretty(&data).unwrap_or_default().replace("</", "<\\/");
+    let data = serde_json::to_string_pretty(&data)
+        .unwrap_or_default()
+        .replace("</", "<\\/");
     let mut images = serde_json::Map::new();
-    for ev in report.results.iter().filter_map(|r| r.response.as_ref()?.evidence.as_ref()) {
+    for ev in report
+        .results
+        .iter()
+        .filter_map(|r| r.response.as_ref()?.evidence.as_ref())
+    {
         for shot in ev.steps.iter().filter_map(|s| s.screenshot.as_ref()) {
             if let Ok(bytes) = std::fs::read(ev.file(root, shot)) {
                 use base64::Engine;
-                let uri = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+                let uri = format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                );
                 images.insert(format!("{}/{shot}", ev.dir), serde_json::Value::String(uri));
             }
         }
@@ -432,11 +524,23 @@ pub fn render_html(report: &RunReport, root: Option<&std::path::Path>) -> String
     let images = serde_json::Value::Object(images).to_string();
     let project = root
         .and_then(|r| r.file_name())
-        .map(|n| n.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"))
+        .map(|n| {
+            n.to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        })
         .unwrap_or_default();
     // 先替换模板里的项目名，再依次嵌入数据（用户数据里即使出现占位符字样也不会被再次替换）
-    let (head, rest) = HTML_TEMPLATE.replacen("__PROJECT__", &project, 1).split_once("__DATA__").map(|(a, b)| (a.to_string(), b.to_string())).expect("report.html 缺 __DATA__");
-    let (mid, tail) = rest.split_once("__IMAGES__").expect("report.html 缺 __IMAGES__");
+    let (head, rest) = HTML_TEMPLATE
+        .replacen("__PROJECT__", &project, 1)
+        .split_once("__DATA__")
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .expect("report.html 缺 __DATA__");
+    let (mid, tail) = rest
+        .split_once("__IMAGES__")
+        .expect("report.html 缺 __IMAGES__");
     format!("{head}{data}{mid}{images}{tail}")
 }
 
@@ -447,25 +551,43 @@ const ARTIFACT_CHARS: usize = 200_000;
 const ARTIFACT_TOTAL_CHARS: usize = 3_000_000;
 
 /// 失败现场里的文本文件（页面结构、控制台、网络请求、logcat、崩溃日志…）：键为「证据目录/文件名」
-fn artifact_texts(report: &RunReport, root: Option<&std::path::Path>) -> serde_json::Map<String, serde_json::Value> {
+fn artifact_texts(
+    report: &RunReport,
+    root: Option<&std::path::Path>,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     let mut total = 0usize;
-    for ev in report.results.iter().filter_map(|r| r.response.as_ref()?.evidence.as_ref()) {
+    for ev in report
+        .results
+        .iter()
+        .filter_map(|r| r.response.as_ref()?.evidence.as_ref())
+    {
         for a in &ev.artifacts {
-            let Ok(bytes) = std::fs::read(ev.file(root, &a.file)) else { continue };
+            let Ok(bytes) = std::fs::read(ev.file(root, &a.file)) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&bytes);
             let n = text.chars().count();
             let keep_head = matches!(a.file.rsplit('.').next(), Some("html" | "xml"));
             let shown: String = match (n > ARTIFACT_CHARS, keep_head) {
                 (false, _) => text.into_owned(),
-                (true, true) => format!("{}\n…（内容太长，只保留开头 {ARTIFACT_CHARS} 个字符）", text.chars().take(ARTIFACT_CHARS).collect::<String>()),
-                (true, false) => format!("…（内容太长，只保留结尾 {ARTIFACT_CHARS} 个字符）\n{}", text.chars().skip(n - ARTIFACT_CHARS).collect::<String>()),
+                (true, true) => format!(
+                    "{}\n…（内容太长，只保留开头 {ARTIFACT_CHARS} 个字符）",
+                    text.chars().take(ARTIFACT_CHARS).collect::<String>()
+                ),
+                (true, false) => format!(
+                    "…（内容太长，只保留结尾 {ARTIFACT_CHARS} 个字符）\n{}",
+                    text.chars().skip(n - ARTIFACT_CHARS).collect::<String>()
+                ),
             };
             if total + shown.chars().count() > ARTIFACT_TOTAL_CHARS {
                 continue;
             }
             total += shown.chars().count();
-            out.insert(format!("{}/{}", ev.dir, a.file), serde_json::Value::String(shown));
+            out.insert(
+                format!("{}/{}", ev.dir, a.file),
+                serde_json::Value::String(shown),
+            );
         }
     }
     out
@@ -476,7 +598,10 @@ fn artifact_texts(report: &RunReport, root: Option<&std::path::Path>) -> serde_j
 pub fn render_junit(report: &RunReport) -> String {
     fn esc(s: &str) -> String {
         s.chars()
-            .filter(|c| matches!(*c, '\t' | '\n' | '\r') || (*c >= ' ' && *c != '\u{FFFE}' && *c != '\u{FFFF}'))
+            .filter(|c| {
+                matches!(*c, '\t' | '\n' | '\r')
+                    || (*c >= ' ' && *c != '\u{FFFE}' && *c != '\u{FFFF}')
+            })
             .map(|c| match c {
                 '&' => "&amp;".to_string(),
                 '<' => "&lt;".to_string(),
@@ -490,7 +615,11 @@ pub fn render_junit(report: &RunReport) -> String {
     let secs = |ms: u64| format!("{:.3}", ms as f64 / 1000.0);
     let mut suites: Vec<(String, Vec<&CaseReport>)> = vec![];
     for r in &report.results {
-        let dir = r.file.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_else(|| ".".into());
+        let dir = r
+            .file
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_else(|| ".".into());
         match suites.iter_mut().find(|(d, _)| *d == dir) {
             Some((_, v)) => v.push(r),
             None => suites.push((dir, vec![r])),
@@ -498,7 +627,11 @@ pub fn render_junit(report: &RunReport) -> String {
     }
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let total_ms: u64 = report.results.iter().map(|r| r.duration_ms).sum();
-    let errors = report.results.iter().filter(|r| !r.skipped && !r.passed && r.tests.iter().all(|t| t.pass)).count();
+    let errors = report
+        .results
+        .iter()
+        .filter(|r| !r.skipped && !r.passed && r.tests.iter().all(|t| t.pass))
+        .count();
     out.push_str(&format!(
         "<testsuites name=\"codebaby\" tests=\"{}\" failures=\"{}\" errors=\"{errors}\" skipped=\"{}\" time=\"{}\">\n",
         report.total,
@@ -519,7 +652,13 @@ pub fn render_junit(report: &RunReport) -> String {
             secs(ms)
         ));
         for c in cases {
-            out.push_str(&format!("    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" time=\"{}\"", esc(dir), esc(&c.name), esc(&c.file), secs(c.duration_ms)));
+            out.push_str(&format!(
+                "    <testcase classname=\"{}\" name=\"{}\" file=\"{}\" time=\"{}\"",
+                esc(dir),
+                esc(&c.name),
+                esc(&c.file),
+                secs(c.duration_ms)
+            ));
             if c.skipped {
                 out.push_str(">\n      <skipped/>\n    </testcase>\n");
             } else if c.passed {
@@ -527,19 +666,47 @@ pub fn render_junit(report: &RunReport) -> String {
             } else {
                 let failed: Vec<&TestReport> = c.tests.iter().filter(|t| !t.pass).collect();
                 let (tag, kind, message) = match (failed.first(), &c.error) {
-                    (Some(t), _) => ("failure", "AssertionFailed", format!("{}{}", t.expr, t.detail.as_ref().map(|d| format!("：{d}")).unwrap_or_default())),
+                    (Some(t), _) => (
+                        "failure",
+                        "AssertionFailed",
+                        format!(
+                            "{}{}",
+                            t.expr,
+                            t.detail
+                                .as_ref()
+                                .map(|d| format!("：{d}"))
+                                .unwrap_or_default()
+                        ),
+                    ),
                     (None, Some(e)) => ("error", "ExecutionError", e.clone()),
                     (None, None) => ("error", "ExecutionError", "用例没有通过".to_string()),
                 };
-                let first_line = message.lines().next().unwrap_or("").chars().take(300).collect::<String>();
+                let first_line = message
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect::<String>();
                 let mut body = String::new();
                 for t in &failed {
-                    body.push_str(&format!("{}{}\n", t.expr, t.detail.as_ref().map(|d| format!("：{d}")).unwrap_or_default()));
+                    body.push_str(&format!(
+                        "{}{}\n",
+                        t.expr,
+                        t.detail
+                            .as_ref()
+                            .map(|d| format!("：{d}"))
+                            .unwrap_or_default()
+                    ));
                 }
                 if let Some(e) = &c.error {
                     body.push_str(&format!("{e}\n"));
                 }
-                out.push_str(&format!(">\n      <{tag} message=\"{}\" type=\"{kind}\">{}</{tag}>\n    </testcase>\n", esc(&first_line), esc(body.trim_end())));
+                out.push_str(&format!(
+                    ">\n      <{tag} message=\"{}\" type=\"{kind}\">{}</{tag}>\n    </testcase>\n",
+                    esc(&first_line),
+                    esc(body.trim_end())
+                ));
             }
         }
         out.push_str("  </testsuite>\n");
@@ -563,7 +730,11 @@ mod tests {
         ok.file = "collections/api/01-a.json".into();
         let mut bad = case("b<&>", "http://x/b", false);
         bad.file = "collections/api/02-b.json".into();
-        bad.tests = vec![TestReport { expr: "body.code".into(), pass: false, detail: Some("期望 0，实际 \"4030001\"".into()) }];
+        bad.tests = vec![TestReport {
+            expr: "body.code".into(),
+            pass: false,
+            detail: Some("期望 0，实际 \"4030001\"".into()),
+        }];
         let mut err = case("c", "http://x/c", false);
         err.file = "collections/web/01-c.json".into();
         err.tests = vec![];
@@ -588,8 +759,16 @@ mod tests {
         let x = render_junit(&r);
         assert!(x.starts_with("<?xml") && x.contains("<testsuites name=\"codebaby\" tests=\"4\" failures=\"1\" errors=\"1\" skipped=\"1\""), "{x}");
         assert!(x.contains("<testsuite name=\"collections/api\" tests=\"2\" failures=\"1\" errors=\"0\"") && x.contains("<testsuite name=\"collections/web\" tests=\"2\" failures=\"0\" errors=\"1\" skipped=\"1\""), "{x}");
-        assert!(x.contains("name=\"b&lt;&amp;&gt;\"") && x.contains("<failure message=\"body.code：期望 0，实际 &quot;4030001&quot;\""), "{x}");
-        assert!(x.contains("<error message=\"连不上 localhost:8080：服务没有启动\"") && x.contains("<skipped/>"), "{x}");
+        assert!(
+            x.contains("name=\"b&lt;&amp;&gt;\"")
+                && x.contains("<failure message=\"body.code：期望 0，实际 &quot;4030001&quot;\""),
+            "{x}"
+        );
+        assert!(
+            x.contains("<error message=\"连不上 localhost:8080：服务没有启动\"")
+                && x.contains("<skipped/>"),
+            "{x}"
+        );
         // 合法 XML：成对、没有未转义的尖括号混进属性
         assert_eq!(x.matches("<testcase").count(), 4);
     }
@@ -622,15 +801,30 @@ mod tests {
         setup.error = Some("setup 脚本失败: Error: 只能使用 local".into());
         let mut api = case("查询", "http://h/x", false);
         api.tests = vec![
-            TestReport { expr: "res.status === 200".into(), pass: false, detail: Some("实际 500".into()) },
-            TestReport { expr: "true".into(), pass: true, detail: None },
+            TestReport {
+                expr: "res.status === 200".into(),
+                pass: false,
+                detail: Some("实际 500".into()),
+            },
+            TestReport {
+                expr: "true".into(),
+                pass: true,
+                detail: None,
+            },
         ];
-        let mut report = RunReport::from_cases(vec![setup, api, case("ok", "http://h/ok", true)], None);
+        let mut report =
+            RunReport::from_cases(vec![setup, api, case("ok", "http://h/ok", true)], None);
         let text = report.failure_text();
         assert!(text.starts_with("2/3 个用例失败"), "{text}");
         assert!(text.contains("集合 setup：01-readonly 失败（collections/集合 setup：01-readonly.json）\n错误: setup 脚本失败"), "{text}");
-        assert!(!text.contains("- - → 0") && !text.contains(" → 0"), "{text}");
-        assert!(text.contains("GET http://h/x → 500\n✘ res.status === 200\n    ↳ 实际 500"), "{text}");
+        assert!(
+            !text.contains("- - → 0") && !text.contains(" → 0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("GET http://h/x → 500\n✘ res.status === 200\n    ↳ 实际 500"),
+            "{text}"
+        );
         assert!(!text.contains("✘ true"));
 
         report.blocked = Some("校验未通过".into());
@@ -644,10 +838,15 @@ mod tests {
         let tricky = case("含 </script> 与 __IMAGES__ 字样", "http://h/x", false);
         let report = RunReport::from_cases(vec![tricky, case("ok", "http://h/ok", true)], None);
         let html = render_html(&report, Some(std::path::Path::new("/p/我的<项目>")));
-        assert!(html.contains("const R = {") && html.contains("openLB"), "查看器与数据都在");
+        assert!(
+            html.contains("const R = {") && html.contains("openLB"),
+            "查看器与数据都在"
+        );
         assert!(html.contains("data-project=\"我的&lt;项目&gt;\""));
         // 用户数据里的 </script> 不会提前结束脚本；占位符字样只是数据，不被二次替换
-        assert!(!html.contains("含 </script>") && html.contains("含 <\\/script> 与 __IMAGES__ 字样"));
+        assert!(
+            !html.contains("含 </script>") && html.contains("含 <\\/script> 与 __IMAGES__ 字样")
+        );
         assert!(!html.contains("__DATA__") && !html.contains("__PROJECT__"));
     }
 }

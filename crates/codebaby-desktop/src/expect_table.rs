@@ -4,18 +4,19 @@
 //! - 值按 JSON 理解（0 / true / null / [1,2] / "带引号的文本"），其余按文本；`{{变量}}` 原样保留
 //! - 末尾常驻一行空白行，输入即新增；未改动的行原样写回（保留表格无法表达的写法）
 //! - 表单 ↔ 文件的转换在 core（expect::split_matcher / join_matcher），这里只负责界面
+use codebaby_core::expect::{join_matcher, split_matcher, FORM_OPS};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, IndexPath, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, InputEvent, InputState},
     select::{Select, SelectEvent, SelectState},
-    v_flex,
+    v_flex, ActiveTheme as _, IconName, IndexPath, Sizable as _,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window,
 };
-use codebaby_core::expect::{FORM_OPS, join_matcher, split_matcher};
 use serde_json::{Map, Value};
 
 type OpSelect = SelectState<Vec<SharedString>>;
@@ -44,7 +45,10 @@ pub struct ExpectTable {
 impl EventEmitter<ExpectTableEvent> for ExpectTable {}
 
 fn op_labels() -> Vec<SharedString> {
-    FORM_OPS.iter().map(|(_, label)| SharedString::from(*label)).collect()
+    FORM_OPS
+        .iter()
+        .map(|(_, label)| SharedString::from(*label))
+        .collect()
 }
 
 fn op_index(op: &str) -> usize {
@@ -67,43 +71,87 @@ fn value_hint(op: &str) -> &'static str {
 
 impl ExpectTable {
     pub fn new(key_label: &'static str, key_placeholder: &'static str) -> Self {
-        Self { key_label, key_placeholder, rows: vec![], next_id: 0, _subscriptions: vec![] }
+        Self {
+            key_label,
+            key_placeholder,
+            rows: vec![],
+            next_id: 0,
+            _subscriptions: vec![],
+        }
     }
 
     fn op_of(&self, r: &Row, cx: &gpui_kit::App) -> &'static str {
         let label = r.op.read(cx).selected_value().cloned().unwrap_or_default();
-        FORM_OPS.iter().find(|(_, l)| *l == label.as_ref()).map(|(o, _)| *o).unwrap_or("=")
+        FORM_OPS
+            .iter()
+            .find(|(_, l)| *l == label.as_ref())
+            .map(|(o, _)| *o)
+            .unwrap_or("=")
     }
 
     fn is_blank(r: &Row, cx: &gpui_kit::App) -> bool {
         r.key.read(cx).value().trim().is_empty() && r.value.read(cx).value().trim().is_empty()
     }
 
-    fn push_row(&mut self, key: String, want: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+    fn push_row(
+        &mut self,
+        key: String,
+        want: Option<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
-        let (op, text) = want.as_ref().map(split_matcher).unwrap_or(("=", String::new()));
-        let key_state = cx.new(|cx| InputState::new(window, cx).placeholder(self.key_placeholder).default_value(key.clone()));
-        let value_state = cx.new(|cx| InputState::new(window, cx).placeholder(value_hint(op)).default_value(text.clone()));
-        let op_state = cx.new(|cx| SelectState::new(op_labels(), Some(IndexPath::new(op_index(op))), window, cx));
+        let (op, text) = want
+            .as_ref()
+            .map(split_matcher)
+            .unwrap_or(("=", String::new()));
+        let key_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(self.key_placeholder)
+                .default_value(key.clone())
+        });
+        let value_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(value_hint(op))
+                .default_value(text.clone())
+        });
+        let op_state = cx.new(|cx| {
+            SelectState::new(op_labels(), Some(IndexPath::new(op_index(op))), window, cx)
+        });
         for input in [&key_state, &value_state] {
-            self._subscriptions.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.ensure_blank_row(window, cx);
-                    cx.emit(ExpectTableEvent::Changed);
-                    cx.notify();
-                }
-            }));
+            self._subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.ensure_blank_row(window, cx);
+                        cx.emit(ExpectTableEvent::Changed);
+                        cx.notify();
+                    }
+                },
+            ));
         }
-        self._subscriptions.push(cx.subscribe_in(&op_state, window, move |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| {
-            if let Some(r) = this.rows.iter().find(|r| r.id == id) {
-                let hint = value_hint(this.op_of(r, cx));
-                r.value.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
-            }
-            cx.emit(ExpectTableEvent::Changed);
-            cx.notify();
-        }));
-        self.rows.push(Row { id, key: key_state, op: op_state, value: value_state, original: want.map(|w| (key, op, text, w)) });
+        self._subscriptions.push(cx.subscribe_in(
+            &op_state,
+            window,
+            move |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| {
+                if let Some(r) = this.rows.iter().find(|r| r.id == id) {
+                    let hint = value_hint(this.op_of(r, cx));
+                    r.value
+                        .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+                }
+                cx.emit(ExpectTableEvent::Changed);
+                cx.notify();
+            },
+        ));
+        self.rows.push(Row {
+            id,
+            key: key_state,
+            op: op_state,
+            value: value_state,
+            original: want.map(|w| (key, op, text, w)),
+        });
     }
 
     fn ensure_blank_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,7 +160,12 @@ impl ExpectTable {
         }
     }
 
-    pub fn load(&mut self, map: Option<&Map<String, Value>>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn load(
+        &mut self,
+        map: Option<&Map<String, Value>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rows.clear();
         self._subscriptions.clear();
         for (k, v) in map.into_iter().flatten() {
@@ -146,7 +199,8 @@ impl ExpectTable {
                     continue;
                 }
             }
-            let want = join_matcher(op, &text).map_err(|e| format!("{} {key}：{e}", self.key_label))?;
+            let want =
+                join_matcher(op, &text).map_err(|e| format!("{} {key}：{e}", self.key_label))?;
             out.insert(key, want);
         }
         Ok(out)
@@ -185,10 +239,20 @@ const ACTION_W: f32 = 40.;
 impl Render for ExpectTable {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, head_bg, radius) = (theme.border, theme.muted_foreground, theme.table_head, theme.radius);
+        let (border, muted, head_bg, radius) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.table_head,
+            theme.radius,
+        );
         let last = self.rows.len().saturating_sub(1);
         let cell = move |w: Option<f32>| {
-            let d = div().h_full().flex().items_center().border_r_1().border_color(border);
+            let d = div()
+                .h_full()
+                .flex()
+                .items_center()
+                .border_r_1()
+                .border_color(border);
             match w {
                 Some(w) => d.w(px(w)).flex_shrink_0(),
                 None => d.flex_1().min_w_0(),
@@ -215,22 +279,63 @@ impl Render for ExpectTable {
                 .h(px(32.))
                 .border_b_1()
                 .border_color(border)
-                .child(cell(Some(KEY_W)).child(div().flex_1().min_w_0().child(Input::new(&r.key).small().appearance(false))))
-                .child(cell(Some(OP_W)).child(div().flex_1().min_w_0().child(Select::new(&r.op).small().appearance(false).menu_width(px(180.)))))
-                .child(cell(None).child(div().flex_1().min_w_0().child(Input::new(&r.value).small().appearance(false))))
-                .child(div().w(px(ACTION_W)).flex_shrink_0().flex().justify_center().when(!blank_last, |this| {
-                    this.child(
-                        div().invisible().group_hover("expect-row", |d| d.visible()).child(
-                            Button::new(("expect-remove", id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Delete)
-                                .tooltip("删除")
-                                .on_click(cx.listener(move |this, _, window, cx| this.remove(id, window, cx))),
+                .child(
+                    cell(Some(KEY_W)).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&r.key).small().appearance(false)),
+                    ),
+                )
+                .child(
+                    cell(Some(OP_W)).child(
+                        div().flex_1().min_w_0().child(
+                            Select::new(&r.op)
+                                .small()
+                                .appearance(false)
+                                .menu_width(px(180.)),
                         ),
-                    )
-                }))
+                    ),
+                )
+                .child(
+                    cell(None).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&r.value).small().appearance(false)),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(ACTION_W))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .when(!blank_last, |this| {
+                            this.child(
+                                div()
+                                    .invisible()
+                                    .group_hover("expect-row", |d| d.visible())
+                                    .child(
+                                        Button::new(("expect-remove", id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Delete)
+                                            .tooltip("删除")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.remove(id, window, cx)
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
         });
-        v_flex().rounded(radius).border_1().border_color(border).overflow_hidden().child(header).children(rows)
+        v_flex()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .child(header)
+            .children(rows)
     }
 }

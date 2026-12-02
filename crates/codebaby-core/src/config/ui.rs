@@ -27,7 +27,12 @@ pub struct WebSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Viewport>,
     /// 每一步等待的默认超时毫秒（缺省 10000）；打开页面用项目 timeoutMs
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "timeout",
+        deserialize_with = "de_ms_opt"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -56,7 +61,12 @@ pub struct AndroidSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_fail: Vec<UiStep>,
     /// 每一步等待的默认超时毫秒（缺省 10000）
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "timeout",
+        deserialize_with = "de_ms_opt"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -78,7 +88,12 @@ pub struct DesktopSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_fail: Vec<UiStep>,
     /// 每一步等待的默认超时毫秒（缺省 10000）
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "timeout",
+        deserialize_with = "de_ms_opt"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -95,7 +110,12 @@ pub struct VncSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_fail: Vec<UiStep>,
     /// 每一步等待的默认超时毫秒（缺省 10000）
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "timeout",
+        deserialize_with = "de_ms_opt"
+    )]
     pub timeout_ms: Option<u64>,
 }
 
@@ -154,7 +174,10 @@ pub struct Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Viewport { width: 1280, height: 800 }
+        Viewport {
+            width: 1280,
+            height: 800,
+        }
     }
 }
 
@@ -262,7 +285,9 @@ impl RegionRef {
     pub fn rect(&self) -> Result<Region, String> {
         match self {
             RegionRef::Rect(r) => Ok(*r),
-            RegionRef::Name(n) => Err(format!("区域「{n}」没有定义：在用例顶层 regions 里写 \"{n}\": {{ x, y, w, h }}")),
+            RegionRef::Name(n) => Err(format!(
+                "区域「{n}」没有定义：在用例顶层 regions 里写 \"{n}\": {{ x, y, w, h }}"
+            )),
         }
     }
 }
@@ -287,7 +312,10 @@ impl Region {
     /// 写法是否合法：都在 0~1 之内、宽高大于 0；不合法返回原因
     pub fn check(&self) -> Result<(), String> {
         let vals = [self.x, self.y, self.w, self.h];
-        if vals.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+        if vals
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
             return Err("x / y / w / h 要在 0~1 之间（占整张截图的比例）".into());
         }
         if self.w <= 0.0 || self.h <= 0.0 {
@@ -338,7 +366,12 @@ impl Count {
     pub fn matches(&self, n: usize) -> bool {
         match self {
             Count::Exact(k) => n == *k,
-            Count::Cmp(c) => c.gt.is_none_or(|k| n > k) && c.gte.is_none_or(|k| n >= k) && c.lt.is_none_or(|k| n < k) && c.lte.is_none_or(|k| n <= k),
+            Count::Cmp(c) => {
+                c.gt.is_none_or(|k| n > k)
+                    && c.gte.is_none_or(|k| n >= k)
+                    && c.lt.is_none_or(|k| n < k)
+                    && c.lte.is_none_or(|k| n <= k)
+            }
         }
     }
 
@@ -418,7 +451,9 @@ pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
     let bad = || format!("看不懂时长「{text}」：写法如 500ms / 2.5s / 1m / 8h / 1h30m");
     let (mut total, mut rest) = (0f64, t.as_str());
     while !rest.is_empty() {
-        let num_end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).ok_or_else(bad)?;
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .ok_or_else(bad)?;
         let n: f64 = rest[..num_end].parse().map_err(|_| bad())?;
         rest = &rest[num_end..];
         let (unit_ms, len) = if rest.starts_with("ms") {
@@ -460,15 +495,34 @@ pub const FOREVER_MS: u64 = u64::MAX;
 
 /// 随机区间文字：`3s-8s` / `3-8s`（前面没写单位就沿用后面的）/ `500ms~2s`
 fn parse_wait_range(text: &str) -> Option<Result<WaitRange, String>> {
-    let sep = text.find(['~', '～', '–', '—']).or_else(|| text.find('-'))?;
-    let (a, b) = (text[..sep].trim(), text[sep..].trim_start_matches(['~', '～', '–', '—', '-']).trim());
+    let sep = text
+        .find(['~', '～', '–', '—'])
+        .or_else(|| text.find('-'))?;
+    let (a, b) = (
+        text[..sep].trim(),
+        text[sep..]
+            .trim_start_matches(['~', '～', '–', '—', '-'])
+            .trim(),
+    );
     if a.is_empty() || b.is_empty() {
         return None;
     }
     // 前一个只有数字时借用后一个的单位
-    let unit: String = b.chars().skip_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let a_text = if a.chars().all(|c| c.is_ascii_digit() || c == '.') && !a.is_empty() { format!("{a}{unit}") } else { a.to_string() };
-    Some((|| Ok(WaitRange { min: parse_duration_ms(&a_text)?, max: parse_duration_ms(b)? }))())
+    let unit: String = b
+        .chars()
+        .skip_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let a_text = if a.chars().all(|c| c.is_ascii_digit() || c == '.') && !a.is_empty() {
+        format!("{a}{unit}")
+    } else {
+        a.to_string()
+    };
+    Some((|| {
+        Ok(WaitRange {
+            min: parse_duration_ms(&a_text)?,
+            max: parse_duration_ms(b)?,
+        })
+    })())
 }
 
 /// `timeout` / `for` 这类字段：数字 = 毫秒，字符串 = 时长文字
@@ -482,7 +536,9 @@ fn de_ms_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
     match Option::<Raw>::deserialize(d)? {
         None => Ok(None),
         Some(Raw::Ms(n)) => Ok(Some(n)),
-        Some(Raw::Text(t)) => parse_duration_ms(&t).map(Some).map_err(serde::de::Error::custom),
+        Some(Raw::Text(t)) => parse_duration_ms(&t)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
 }
 
@@ -547,7 +603,9 @@ impl Wait {
     /// 写法问题：区间 min 不能大于 max
     pub fn check(&self) -> Result<(), String> {
         match self {
-            Wait::Range(r) if r.min > r.max => Err(format!("wait 的 min（{}）不能大于 max（{}）", r.min, r.max)),
+            Wait::Range(r) if r.min > r.max => {
+                Err(format!("wait 的 min（{}）不能大于 max（{}）", r.min, r.max))
+            }
             _ => Ok(()),
         }
     }
@@ -557,8 +615,13 @@ impl Wait {
 fn random_u64() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let mut z = t ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ (std::process::id() as u64).rotate_left(32);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = t
+        ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ (std::process::id() as u64).rotate_left(32);
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -573,7 +636,12 @@ pub struct Repeat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub times: Option<u32>,
     /// 最长重复多久（毫秒；写 `for` 可以用 `"8h"` / `"30m"` / `"forever"`）：一轮结束时已超过就不再开始下一轮
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "for", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "for",
+        deserialize_with = "de_ms_opt"
+    )]
     pub for_ms: Option<u64>,
     /// 轮换取值：每一轮取下一个值，到头了从头再来。`{"date": ["11-28", "11-29"]}` → 步骤里写 `{{date}}`；
     /// 只写 `cycle`（不写 times / for）就是每个值各来一轮
@@ -594,18 +662,35 @@ impl Repeat {
     pub const MAX_DEPTH: usize = 4;
 
     pub fn var_name(&self) -> &str {
-        self.var.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or("i")
+        self.var
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("i")
     }
 
     /// 最多几轮：写了 times 用它；只写了 cycle（没有 for）= 最长的那一组各来一轮
     pub fn effective_times(&self) -> Option<u32> {
-        self.times.or_else(|| if self.for_ms.is_none() { self.cycle.values().map(|v| v.len() as u32).max().filter(|n| *n > 0) } else { None })
+        self.times.or_else(|| {
+            if self.for_ms.is_none() {
+                self.cycle
+                    .values()
+                    .map(|v| v.len() as u32)
+                    .max()
+                    .filter(|n| *n > 0)
+            } else {
+                None
+            }
+        })
     }
 
     /// 第 `round` 轮（从 1 开始）各 cycle 变量取什么值
     pub fn cycle_values(&self, round: u32) -> Vec<(String, String)> {
         let idx = round.saturating_sub(1) as usize;
-        self.cycle.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), v[idx % v.len()].clone())).collect()
+        self.cycle
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.clone(), v[idx % v.len()].clone()))
+            .collect()
     }
 }
 
@@ -734,7 +819,12 @@ pub struct UiStep {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capture: BTreeMap<String, CaptureSource>,
     /// 本步等待超时毫秒
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeout", deserialize_with = "de_ms_opt")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "timeout",
+        deserialize_with = "de_ms_opt"
+    )]
     pub timeout_ms: Option<u64>,
     /// 找不到目标时跳过本步而不失败（如可能出现的弹窗）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -894,7 +984,14 @@ impl UiAction {
 
     /// 目标是一个元素（需要定位）
     pub fn targets_element(&self) -> bool {
-        matches!(self, UiAction::Click | UiAction::LongPress | UiAction::Hover | UiAction::Fill | UiAction::Select)
+        matches!(
+            self,
+            UiAction::Click
+                | UiAction::LongPress
+                | UiAction::Hover
+                | UiAction::Fill
+                | UiAction::Select
+        )
     }
 
     pub fn supported(&self, kind: UiKind) -> bool {
@@ -961,7 +1058,17 @@ impl UiStep {
 
     /// 文字内容（变量引用扫描用）
     pub fn texts(&self) -> Vec<String> {
-        let mut t: Vec<String> = [&self.goto, &self.type_text, &self.press, &self.value, &self.screenshot].into_iter().flatten().cloned().collect();
+        let mut t: Vec<String> = [
+            &self.goto,
+            &self.type_text,
+            &self.press,
+            &self.value,
+            &self.screenshot,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
         if let Some(l) = self.locator() {
             t.extend(l.texts());
         }
@@ -999,7 +1106,19 @@ impl UiStep {
                 }
             }
         };
-        for l in [&mut self.click, &mut self.tap, &mut self.long_press, &mut self.hover, &mut self.fill, &mut self.select, &mut self.wait_for, &mut self.expect].into_iter().flatten() {
+        for l in [
+            &mut self.click,
+            &mut self.tap,
+            &mut self.long_press,
+            &mut self.hover,
+            &mut self.fill,
+            &mut self.select,
+            &mut self.wait_for,
+            &mut self.expect,
+        ]
+        .into_iter()
+        .flatten()
+        {
             fix(l);
         }
         for c in self.capture.values_mut() {
@@ -1015,7 +1134,10 @@ impl UiStep {
         }
         if let Some(b) = &mut self.if_ {
             fix(&mut b.when);
-            b.then.iter_mut().chain(b.else_.iter_mut()).for_each(|st| st.resolve_regions(names));
+            b.then
+                .iter_mut()
+                .chain(b.else_.iter_mut())
+                .for_each(|st| st.resolve_regions(names));
         }
     }
 
@@ -1082,7 +1204,19 @@ impl Locator {
 
     /// 写了定位元素的字段（否则是纯页面条件：url / title / activity）
     pub fn has_target(&self) -> bool {
-        [&self.role, &self.label, &self.text, &self.placeholder, &self.test_id, &self.css, &self.id, &self.desc, &self.ocr].iter().any(|f| f.is_some())
+        [
+            &self.role,
+            &self.label,
+            &self.text,
+            &self.placeholder,
+            &self.test_id,
+            &self.css,
+            &self.id,
+            &self.desc,
+            &self.ocr,
+        ]
+        .iter()
+        .any(|f| f.is_some())
     }
 
     /// 按屏幕文字识别（OCR）定位，而不是读界面结构
@@ -1102,7 +1236,11 @@ impl Locator {
         } else if let Some(l) = &self.label {
             format!("输入框{}", q(l))
         } else if let Some(t) = &self.ocr {
-            let what = if t == "*" { "屏幕上的全部文字".to_string() } else { format!("屏幕文字{}", q(t)) };
+            let what = if t == "*" {
+                "屏幕上的全部文字".to_string()
+            } else {
+                format!("屏幕文字{}", q(t))
+            };
             match &self.row {
                 Some(r) => format!("和{}同一行的{what}", q(r)),
                 None => what,
@@ -1143,16 +1281,28 @@ impl Locator {
         if self.has_target() {
             let target = self.describe();
             let mut what = match (self.count, self.state) {
-                (Some(n), _) => format!("{target}有{}", if matches!(n, Count::Exact(_)) { format!(" {}", n.describe()) } else { n.describe() }),
+                (Some(n), _) => format!(
+                    "{target}有{}",
+                    if matches!(n, Count::Exact(_)) {
+                        format!(" {}", n.describe())
+                    } else {
+                        n.describe()
+                    }
+                ),
                 (None, Some(s)) => format!("{target}{}", s.label()),
-                (None, None) if self.value.is_none() && self.has_text.is_none() => format!("{target}可见"),
+                (None, None) if self.value.is_none() && self.has_text.is_none() => {
+                    format!("{target}可见")
+                }
                 _ => target,
             };
             if let Some(v) = &self.value {
                 what.push_str(&format!("的值为「{v}」"));
             }
             if let Some(t) = &self.has_text {
-                what.push_str(&format!("{}文字包含「{t}」", if self.value.is_some() { "，" } else { "的" }));
+                what.push_str(&format!(
+                    "{}文字包含「{t}」",
+                    if self.value.is_some() { "，" } else { "的" }
+                ));
             }
             parts.push(what);
         }
@@ -1317,19 +1467,31 @@ mod tests {
 
     #[test]
     fn steps_have_exactly_one_action_and_describe_targets() {
-        let s: UiStep = serde_json::from_str(r#"{"click": {"role": "button", "name": "登录"}}"#).unwrap();
+        let s: UiStep =
+            serde_json::from_str(r#"{"click": {"role": "button", "name": "登录"}}"#).unwrap();
         assert_eq!(s.action(), Some(UiAction::Click));
         assert_eq!(s.locator().unwrap().describe(), "按钮「登录」");
         let s: UiStep = serde_json::from_str(r#"{"tap": {"id": "phone"}}"#).unwrap();
         assert_eq!(s.action(), Some(UiAction::Click));
-        let s: UiStep = serde_json::from_str(r#"{"fill": {"label": "手机号"}, "value": "{{phone}}"}"#).unwrap();
-        assert_eq!((s.action(), s.texts().contains(&"{{phone}}".to_string())), (Some(UiAction::Fill), true));
-        let s: UiStep = serde_json::from_str(r#"{"click": {"text": "a"}, "tap": {"text": "b"}}"#).unwrap();
+        let s: UiStep =
+            serde_json::from_str(r#"{"fill": {"label": "手机号"}, "value": "{{phone}}"}"#).unwrap();
+        assert_eq!(
+            (s.action(), s.texts().contains(&"{{phone}}".to_string())),
+            (Some(UiAction::Fill), true)
+        );
+        let s: UiStep =
+            serde_json::from_str(r#"{"click": {"text": "a"}, "tap": {"text": "b"}}"#).unwrap();
         assert_eq!(s.action(), None);
         let s: UiStep = serde_json::from_str(r#"{"type": "hello"}"#).unwrap();
         assert_eq!(s.action(), Some(UiAction::Type));
-        let s: UiStep = serde_json::from_str(r#"{"expect": {"url": "/orders", "text": "订单", "state": "hidden"}}"#).unwrap();
-        assert_eq!(s.expect.unwrap().describe_condition(), "地址包含「/orders」，文字「订单」不可见");
+        let s: UiStep = serde_json::from_str(
+            r#"{"expect": {"url": "/orders", "text": "订单", "state": "hidden"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.expect.unwrap().describe_condition(),
+            "地址包含「/orders」，文字「订单」不可见"
+        );
         assert!(serde_json::from_str::<UiStep>(r#"{"click": {"rol": "button"}}"#).is_err());
         let s: UiStep = serde_json::from_str(r#"{"wait": 300, "capture": {"u": "url", "no": {"text": "订单号", "regex": "ORD-\\d+"}}}"#).unwrap();
         assert!(matches!(&s.capture["u"], CaptureSource::Builtin(b) if b == "url"));
@@ -1340,31 +1502,110 @@ mod tests {
     fn ocr_locator_describes_and_parses() {
         let l: Locator = serde_json::from_str(r#"{"ocr": "已约满", "region": {"x": 0, "y": 0.1, "w": 1, "h": 0.09}, "row": "张三", "fuzzy": 1, "minConfidence": 0.5, "nth": 1}"#).unwrap();
         assert!(l.is_ocr() && l.has_target());
-        assert_eq!(l.describe(), "和「张三」同一行的屏幕文字「已约满」（第 2 个）");
-        assert_eq!(Locator { ocr: Some("*".into()), ..Default::default() }.describe(), "屏幕上的全部文字");
+        assert_eq!(
+            l.describe(),
+            "和「张三」同一行的屏幕文字「已约满」（第 2 个）"
+        );
+        assert_eq!(
+            Locator {
+                ocr: Some("*".into()),
+                ..Default::default()
+            }
+            .describe(),
+            "屏幕上的全部文字"
+        );
         // 变量引用扫描要覆盖 ocr / row
-        let t = Locator { ocr: Some("{{a}}".into()), row: Some("{{b}}".into()), ..Default::default() }.texts();
+        let t = Locator {
+            ocr: Some("{{a}}".into()),
+            row: Some("{{b}}".into()),
+            ..Default::default()
+        }
+        .texts();
         assert!(t.contains(&"{{a}}".to_string()) && t.contains(&"{{b}}".to_string()));
         // 区域里写了不认识的字段、或比例不在 0~1：解析 / 检查都挡住
-        assert!(serde_json::from_str::<Locator>(r#"{"ocr": "a", "region": {"x": 0, "y": 0, "w": 1, "h": 1, "z": 2}}"#).is_err());
-        assert!(Region { x: 0.5, y: 0.0, w: 0.6, h: 1.0 }.check().is_err());
-        assert!(Region { x: 0.0, y: 0.0, w: 0.0, h: 1.0 }.check().is_err());
-        assert!(Region { x: -0.1, y: 0.0, w: 0.5, h: 0.5 }.check().is_err());
-        assert!(Region { x: 0.0, y: 0.1, w: 1.0, h: 0.9 }.check().is_ok());
+        assert!(serde_json::from_str::<Locator>(
+            r#"{"ocr": "a", "region": {"x": 0, "y": 0, "w": 1, "h": 1, "z": 2}}"#
+        )
+        .is_err());
+        assert!(Region {
+            x: 0.5,
+            y: 0.0,
+            w: 0.6,
+            h: 1.0
+        }
+        .check()
+        .is_err());
+        assert!(Region {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 1.0
+        }
+        .check()
+        .is_err());
+        assert!(Region {
+            x: -0.1,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5
+        }
+        .check()
+        .is_err());
+        assert!(Region {
+            x: 0.0,
+            y: 0.1,
+            w: 1.0,
+            h: 0.9
+        }
+        .check()
+        .is_ok());
     }
 
     #[test]
     fn region_converts_to_pixels() {
-        let r = Region { x: 0.0, y: 0.1, w: 1.0, h: 0.09 };
+        let r = Region {
+            x: 0.0,
+            y: 0.1,
+            w: 1.0,
+            h: 0.09,
+        };
         assert_eq!(r.to_pixels(1080, 2400), Some((0, 240, 1080, 216)));
         // 超出图外的部分被截掉
-        assert_eq!(Region { x: 0.9, y: 0.9, w: 0.5, h: 0.5 }.to_pixels(1000, 1000), Some((900, 900, 100, 100)));
-        assert_eq!(Region { x: 1.0, y: 0.0, w: 0.5, h: 0.5 }.to_pixels(100, 100), None);
+        assert_eq!(
+            Region {
+                x: 0.9,
+                y: 0.9,
+                w: 0.5,
+                h: 0.5
+            }
+            .to_pixels(1000, 1000),
+            Some((900, 900, 100, 100))
+        );
+        assert_eq!(
+            Region {
+                x: 1.0,
+                y: 0.0,
+                w: 0.5,
+                h: 0.5
+            }
+            .to_pixels(100, 100),
+            None
+        );
     }
 
     #[test]
     fn durations_read_like_people_write_them() {
-        for (text, ms) in [("500ms", 500), ("2.5s", 2500), ("3s", 3000), ("1m", 60_000), ("8h", 28_800_000), ("1h30m", 5_400_000), ("1m30s", 90_000), ("2500", 2500), (" 1S ", 1000)] {
+        for (text, ms) in [
+            ("500ms", 500),
+            ("2.5s", 2500),
+            ("3s", 3000),
+            ("1m", 60_000),
+            ("8h", 28_800_000),
+            ("1h30m", 5_400_000),
+            ("1m30s", 90_000),
+            ("2500", 2500),
+            (" 1S ", 1000),
+        ] {
             assert_eq!(parse_duration_ms(text), Ok(ms), "{text}");
         }
         assert_eq!(parse_duration_ms("forever"), Ok(FOREVER_MS));
@@ -1376,10 +1617,32 @@ mod tests {
         let w = |j: &str| serde_json::from_str::<Wait>(j).map_err(|e| e.to_string());
         assert_eq!(w("1500"), Ok(Wait::Ms(1500)));
         assert_eq!(w("\"2.5s\""), Ok(Wait::Ms(2500)));
-        assert_eq!(w("\"3s-8s\""), Ok(Wait::Range(WaitRange { min: 3000, max: 8000 })));
-        assert_eq!(w("\"3-8s\""), Ok(Wait::Range(WaitRange { min: 3000, max: 8000 })), "前面没写单位沿用后面的");
-        assert_eq!(w("\"500ms~2s\""), Ok(Wait::Range(WaitRange { min: 500, max: 2000 })));
-        assert_eq!(w("{\"min\":1,\"max\":2}"), Ok(Wait::Range(WaitRange { min: 1, max: 2 })));
+        assert_eq!(
+            w("\"3s-8s\""),
+            Ok(Wait::Range(WaitRange {
+                min: 3000,
+                max: 8000
+            }))
+        );
+        assert_eq!(
+            w("\"3-8s\""),
+            Ok(Wait::Range(WaitRange {
+                min: 3000,
+                max: 8000
+            })),
+            "前面没写单位沿用后面的"
+        );
+        assert_eq!(
+            w("\"500ms~2s\""),
+            Ok(Wait::Range(WaitRange {
+                min: 500,
+                max: 2000
+            }))
+        );
+        assert_eq!(
+            w("{\"min\":1,\"max\":2}"),
+            Ok(Wait::Range(WaitRange { min: 1, max: 2 }))
+        );
         assert!(w("\"三秒\"").unwrap_err().contains("看不懂时长"));
         // repeat.for / timeout 别名
         let r: Repeat = serde_json::from_str(r#"{"for":"8h","steps":[]}"#).unwrap();
@@ -1394,22 +1657,52 @@ mod tests {
 
     #[test]
     fn cycle_takes_the_next_value_each_round_and_defaults_to_one_pass() {
-        let r: Repeat = serde_json::from_str(r#"{"cycle":{"date":["a","b","c"],"who":["x","y"]},"steps":[]}"#).unwrap();
-        assert_eq!(r.effective_times(), Some(3), "只写 cycle = 最长的一组各来一轮");
-        assert_eq!(r.cycle_values(1), vec![("date".to_string(), "a".to_string()), ("who".to_string(), "x".to_string())]);
-        assert_eq!(r.cycle_values(3), vec![("date".to_string(), "c".to_string()), ("who".to_string(), "x".to_string())], "短的一组从头再来");
+        let r: Repeat =
+            serde_json::from_str(r#"{"cycle":{"date":["a","b","c"],"who":["x","y"]},"steps":[]}"#)
+                .unwrap();
+        assert_eq!(
+            r.effective_times(),
+            Some(3),
+            "只写 cycle = 最长的一组各来一轮"
+        );
+        assert_eq!(
+            r.cycle_values(1),
+            vec![
+                ("date".to_string(), "a".to_string()),
+                ("who".to_string(), "x".to_string())
+            ]
+        );
+        assert_eq!(
+            r.cycle_values(3),
+            vec![
+                ("date".to_string(), "c".to_string()),
+                ("who".to_string(), "x".to_string())
+            ],
+            "短的一组从头再来"
+        );
         assert_eq!(r.cycle_values(4)[0].1, "a");
         // 写了 for 就由时长决定什么时候停，不再默认只走一遍
-        let r: Repeat = serde_json::from_str(r#"{"cycle":{"d":["a"]},"for":"1h","steps":[]}"#).unwrap();
+        let r: Repeat =
+            serde_json::from_str(r#"{"cycle":{"d":["a"]},"for":"1h","steps":[]}"#).unwrap();
         assert_eq!(r.effective_times(), None);
         // 写了 times 以 times 为准
-        let r: Repeat = serde_json::from_str(r#"{"cycle":{"d":["a","b"]},"times":5,"steps":[]}"#).unwrap();
+        let r: Repeat =
+            serde_json::from_str(r#"{"cycle":{"d":["a","b"]},"times":5,"steps":[]}"#).unwrap();
         assert_eq!(r.effective_times(), Some(5));
     }
 
     #[test]
     fn region_names_resolve_from_the_case_regions_everywhere_in_the_steps() {
-        let names: BTreeMap<String, Region> = [("条".to_string(), Region { x: 0.0, y: 0.1, w: 1.0, h: 0.1 })].into();
+        let names: BTreeMap<String, Region> = [(
+            "条".to_string(),
+            Region {
+                x: 0.0,
+                y: 0.1,
+                w: 1.0,
+                h: 0.1,
+            },
+        )]
+        .into();
         let steps: Vec<UiStep> = serde_json::from_str(
             r#"[{"expect":{"ocr":"a","region":"条"}},
                 {"repeat":{"times":1,"until":{"ocr":"b","region":"条"},"steps":[{"tap":{"ocr":"c","region":"条"}}]}},
@@ -1419,27 +1712,55 @@ mod tests {
         .unwrap();
         let out = with_regions(&steps, &names);
         let rect = |l: &Locator| l.region.as_ref().unwrap().rect();
-        let want = Region { x: 0.0, y: 0.1, w: 1.0, h: 0.1 };
+        let want = Region {
+            x: 0.0,
+            y: 0.1,
+            w: 1.0,
+            h: 0.1,
+        };
         assert_eq!(rect(out[0].expect.as_ref().unwrap()), Ok(want));
         let rep = out[1].repeat.as_ref().unwrap();
         assert_eq!(rect(rep.until.as_ref().unwrap()), Ok(want));
         assert_eq!(rect(rep.steps[0].tap.as_ref().unwrap()), Ok(want));
         let blk = out[2].if_.as_ref().unwrap();
         assert_eq!(rect(&blk.when), Ok(want));
-        assert!(rect(blk.then[0].expect.as_ref().unwrap()).unwrap_err().contains("没有定义"), "没定义的名字运行时要说清楚");
-        assert_eq!(rect(out[3].expect.as_ref().unwrap()), Ok(Region { x: 0.5, y: 0.5, w: 0.1, h: 0.1 }));
+        assert!(
+            rect(blk.then[0].expect.as_ref().unwrap())
+                .unwrap_err()
+                .contains("没有定义"),
+            "没定义的名字运行时要说清楚"
+        );
+        assert_eq!(
+            rect(out[3].expect.as_ref().unwrap()),
+            Ok(Region {
+                x: 0.5,
+                y: 0.5,
+                w: 0.1,
+                h: 0.1
+            })
+        );
     }
 
     #[test]
     fn wait_accepts_ms_or_random_range() {
         let s: UiStep = serde_json::from_str(r#"{"wait": 300}"#).unwrap();
-        assert_eq!((s.action(), s.wait), (Some(UiAction::Wait), Some(Wait::Ms(300))));
+        assert_eq!(
+            (s.action(), s.wait),
+            (Some(UiAction::Wait), Some(Wait::Ms(300)))
+        );
         assert_eq!(Wait::Ms(300).pick(), 300);
         let w: Wait = serde_json::from_str(r#"{"min": 3000, "max": 8000}"#).unwrap();
         assert_eq!(w.describe(), "3000~8000 ms（随机）");
         let picks: Vec<u64> = (0..200).map(|_| w.pick()).collect();
         assert!(picks.iter().all(|p| (3000..=8000).contains(p)), "{picks:?}");
-        assert!(picks.iter().collect::<std::collections::BTreeSet<_>>().len() > 20, "随机区间应当取到不同的值");
+        assert!(
+            picks
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 20,
+            "随机区间应当取到不同的值"
+        );
         // 两端相等 = 固定值；反过来写会被检查出来
         assert_eq!(Wait::Range(WaitRange { min: 5, max: 5 }).pick(), 5);
         assert!(Wait::Range(WaitRange { min: 9, max: 1 }).check().is_err() && w.check().is_ok());
@@ -1462,7 +1783,16 @@ mod tests {
         assert_eq!(Repeat::default().var_name(), "i");
         // 展平：repeat、tap、if、then 里的 notify、else 里的 wait
         let flat = flatten_steps(std::slice::from_ref(&s));
-        assert_eq!(flat.iter().filter_map(|x| x.action()).collect::<Vec<_>>(), [UiAction::Repeat, UiAction::Click, UiAction::If, UiAction::Notify, UiAction::Wait]);
+        assert_eq!(
+            flat.iter().filter_map(|x| x.action()).collect::<Vec<_>>(),
+            [
+                UiAction::Repeat,
+                UiAction::Click,
+                UiAction::If,
+                UiAction::Notify,
+                UiAction::Wait
+            ]
+        );
         // 扫描 ocr 要能看到 until、if.when 里的定位
         assert!(s.all_locators().iter().any(|l| l.is_ocr()));
         assert!(flat[2].locator().is_some_and(|l| l.is_ocr()));
@@ -1470,25 +1800,50 @@ mod tests {
         assert!(!s.texts().iter().any(|t| t.contains("{{n}}")));
         let notify = flat[3];
         assert_eq!(notify.notify.as_ref().unwrap().message(), "{{n}} 有号");
-        assert_eq!(notify.notify.as_ref().unwrap().webhook(), Some("https://hooks.example.com/x"));
+        assert_eq!(
+            notify.notify.as_ref().unwrap().webhook(),
+            Some("https://hooks.example.com/x")
+        );
         assert!(notify.texts().contains(&"{{n}} 有号".to_string()));
         // notify 可以只写文字；写了不认识的字段会被挡住；exec（运行本机命令）已经移除，不再被认识
         let e: UiStep = serde_json::from_str(r#"{"notify": "有号了"}"#).unwrap();
-        assert_eq!((e.action(), e.notify.as_ref().unwrap().message(), e.notify.as_ref().unwrap().webhook()), (Some(UiAction::Notify), "有号了", None));
-        assert!(serde_json::from_str::<UiStep>(r#"{"notify": {"message": "x", "command": "rm -rf /"}}"#).is_err());
+        assert_eq!(
+            (
+                e.action(),
+                e.notify.as_ref().unwrap().message(),
+                e.notify.as_ref().unwrap().webhook()
+            ),
+            (Some(UiAction::Notify), "有号了", None)
+        );
+        assert!(serde_json::from_str::<UiStep>(
+            r#"{"notify": {"message": "x", "command": "rm -rf /"}}"#
+        )
+        .is_err());
         assert!(serde_json::from_str::<UiStep>(r#"{"exec": "echo hi"}"#).is_err());
         assert!(serde_json::from_str::<UiStep>(r#"{"repeat": {"times": 2, "step": []}}"#).is_err());
-        assert!(serde_json::from_str::<UiStep>(r#"{"if": {"when": {"text": "a"}, "than": []}}"#).is_err());
+        assert!(
+            serde_json::from_str::<UiStep>(r#"{"if": {"when": {"text": "a"}, "than": []}}"#)
+                .is_err()
+        );
         // 同一步写两个动作仍然只算多动作
         let two: UiStep = serde_json::from_str(r#"{"notify": "x", "wait": 1}"#).unwrap();
         assert_eq!(two.action(), None);
         // 三端都能用
         for kind in [UiKind::Web, UiKind::Android, UiKind::Desktop, UiKind::Vnc] {
-            assert!([UiAction::Repeat, UiAction::If, UiAction::Notify].iter().all(|a| a.supported(kind)), "{kind:?}");
+            assert!(
+                [UiAction::Repeat, UiAction::If, UiAction::Notify]
+                    .iter()
+                    .all(|a| a.supported(kind)),
+                "{kind:?}"
+            );
         }
         // 写回时字段名不变（if / else 是保留字，序列化要还原）
         let back = serde_json::to_value(&s).unwrap();
-        assert!(back["repeat"]["steps"][1]["if"]["else"].is_array() && back["repeat"]["steps"][1]["if"]["then"].is_array(), "{back}");
+        assert!(
+            back["repeat"]["steps"][1]["if"]["else"].is_array()
+                && back["repeat"]["steps"][1]["if"]["then"].is_array(),
+            "{back}"
+        );
     }
 
     #[test]

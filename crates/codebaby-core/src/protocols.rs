@@ -15,7 +15,9 @@ pub fn render(root: &Path, env: &str, raw: &str) -> Result<String> {
     v.push_str_layer(ctx.env_vars.clone());
     let out = v.render(raw);
     if let Some(lo) = crate::runner::scan_leftover_placeholders(&out).first() {
-        anyhow::bail!("{raw} 里的变量 {lo} 在环境 {env} 中没有定义（codebaby vars set {lo} <值> -e {env}）");
+        anyhow::bail!(
+            "{raw} 里的变量 {lo} 在环境 {env} 中没有定义（codebaby vars set {lo} <值> -e {env}）"
+        );
     }
     Ok(out)
 }
@@ -39,7 +41,9 @@ pub fn default_proxy(root: Option<&Path>) -> Result<crate::engine::proxy::ProxyP
 }
 
 fn project(root: &Path) -> crate::config::Project {
-    crate::runner::discover::project_file(root).and_then(|p| crate::config::load_strict(&p).ok()).unwrap_or_default()
+    crate::runner::discover::project_file(root)
+        .and_then(|p| crate::config::load_strict(&p).ok())
+        .unwrap_or_default()
 }
 
 /// 查询接口最多等 15 秒（编辑器里点「加载方法」不该卡太久）
@@ -48,17 +52,49 @@ fn timeout(root: &Path) -> u64 {
 }
 
 /// 列出服务的全部方法
-pub fn grpc_methods(root: &Path, env: &str, target: &str, insecure: bool) -> Result<Vec<MethodInfo>> {
+pub fn grpc_methods(
+    root: &Path,
+    env: &str,
+    target: &str,
+    insecure: bool,
+) -> Result<Vec<MethodInfo>> {
     let source = grpc_source(root)?;
-    let target = if matches!(source, Source::Reflection) { render(root, env, target)? } else { String::new() };
-    grpc::list_methods(&target, insecure, timeout(root), &source, &proxy(root, env)?)
+    let target = if matches!(source, Source::Reflection) {
+        render(root, env, target)?
+    } else {
+        String::new()
+    };
+    grpc::list_methods(
+        &target,
+        insecure,
+        timeout(root),
+        &source,
+        &proxy(root, env)?,
+    )
 }
 
 /// 方法详情与请求骨架
-pub fn grpc_describe(root: &Path, env: &str, target: &str, method: &str, insecure: bool) -> Result<MethodInfo> {
+pub fn grpc_describe(
+    root: &Path,
+    env: &str,
+    target: &str,
+    method: &str,
+    insecure: bool,
+) -> Result<MethodInfo> {
     let source = grpc_source(root)?;
-    let target = if matches!(source, Source::Reflection) { render(root, env, target)? } else { String::new() };
-    grpc::describe_method(&target, method, insecure, timeout(root), &source, &proxy(root, env)?)
+    let target = if matches!(source, Source::Reflection) {
+        render(root, env, target)?
+    } else {
+        String::new()
+    };
+    grpc::describe_method(
+        &target,
+        method,
+        insecure,
+        timeout(root),
+        &source,
+        &proxy(root, env)?,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -90,7 +126,13 @@ pub struct UiSnapshot {
 
 /// 快照的截图。`ocr` 时顺带识别屏幕文字：追加「文字(OCR)」元素和可直接粘贴的 `ocr` 定位，截图上框出识别到的每一行
 /// （界面结构里没有文字的页面——微信小程序、自绘控件——靠它写步骤）
-fn snapshot_shot(root: Option<&Path>, project: &crate::config::Project, d: &mut dyn crate::engine::ui::UiDriver, ocr: bool, elements: &mut Vec<SnapElement>) -> Result<Option<std::path::PathBuf>> {
+fn snapshot_shot(
+    root: Option<&Path>,
+    project: &crate::config::Project,
+    d: &mut dyn crate::engine::ui::UiDriver,
+    ocr: bool,
+    elements: &mut Vec<SnapElement>,
+) -> Result<Option<std::path::PathBuf>> {
     use crate::engine::{ocr as eocr, ocr_match, ui as eui};
     let file = |ext: &str| {
         let dir = snapshot_dir(root);
@@ -109,8 +151,19 @@ fn snapshot_shot(root: Option<&Path>, project: &crate::config::Project, d: &mut 
     let scale = if shot.scale > 0.0 { shot.scale } else { 1.0 };
     let min = ocr_match::DEFAULT_MIN_CONFIDENCE;
     let mut marks = vec![];
-    for (i, l) in frame.lines.iter().enumerate().filter(|(_, l)| l.confidence >= min) {
-        let q = ocr_match::Search { text: &l.text, exact: false, fuzzy: 0, min_confidence: min, row: None };
+    for (i, l) in frame
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.confidence >= min)
+    {
+        let q = ocr_match::Search {
+            text: &l.text,
+            exact: false,
+            fuzzy: 0,
+            min_confidence: min,
+            row: None,
+        };
         let hits = ocr_match::search(&frame, &q);
         let mut loc = serde_json::json!({ "ocr": l.text });
         // 同样的文字在屏幕上出现多次：按阅读顺序加 nth，写进步骤能定位到这一处
@@ -119,8 +172,22 @@ fn snapshot_shot(root: Option<&Path>, project: &crate::config::Project, d: &mut 
                 loc["nth"] = serde_json::json!(k);
             }
         }
-        elements.push(SnapElement { kind: "文字(OCR)".into(), name: l.text.clone(), locator: loc, states: vec![format!("置信度 {:.2}", l.confidence)] });
-        marks.push(eui::Mark { rect: eui::Rect { x: l.rect.x / scale, y: l.rect.y / scale, w: l.rect.w / scale, h: l.rect.h / scale }, kind: eui::MarkKind::Verified, point: None });
+        elements.push(SnapElement {
+            kind: "文字(OCR)".into(),
+            name: l.text.clone(),
+            locator: loc,
+            states: vec![format!("置信度 {:.2}", l.confidence)],
+        });
+        marks.push(eui::Mark {
+            rect: eui::Rect {
+                x: l.rect.x / scale,
+                y: l.rect.y / scale,
+                w: l.rect.w / scale,
+                h: l.rect.h / scale,
+            },
+            kind: eui::MarkKind::Verified,
+            point: None,
+        });
     }
     let jpg = eui::annotate(&shot, &marks)?;
     let f = file("jpg");
@@ -136,7 +203,13 @@ fn snapshot_dir(root: Option<&Path>) -> std::path::PathBuf {
 }
 
 /// 打开页面，列出可操作的元素与推荐定位（角色 + 名称；同名多个时加 nth；输入框用标签）
-pub fn web_snapshot(root: Option<&Path>, env: &str, url: &str, headed: bool, ocr: bool) -> Result<UiSnapshot> {
+pub fn web_snapshot(
+    root: Option<&Path>,
+    env: &str,
+    url: &str,
+    headed: bool,
+    ocr: bool,
+) -> Result<UiSnapshot> {
     use crate::engine::ui::UiDriver;
     let project = root.map(project).unwrap_or_default();
     let url = match root {
@@ -147,18 +220,30 @@ pub fn web_snapshot(root: Option<&Path>, env: &str, url: &str, headed: bool, ocr
         Some(r) => proxy(r, env)?,
         None => default_proxy(None)?,
     };
-    let mut b = crate::engine::cdp::open_browser(&project.web, &proxy, headed || project.web.headed.unwrap_or(false), std::time::Duration::from_secs(30))?;
+    let mut b = crate::engine::cdp::open_browser(
+        &project.web,
+        &proxy,
+        headed || project.web.headed.unwrap_or(false),
+        std::time::Duration::from_secs(30),
+    )?;
     let vp = project.web.viewport.unwrap_or_default();
-    let mut page = crate::engine::web::WebPage::open(&mut b, (vp.width, vp.height), std::time::Duration::from_millis(project.timeout_ms.max(1000)))?;
+    let mut page = crate::engine::web::WebPage::open(
+        &mut b,
+        (vp.width, vp.height),
+        std::time::Duration::from_millis(project.timeout_ms.max(1000)),
+    )?;
     page.goto(&url)?;
     page.settle(std::time::Duration::from_secs(5));
     let info = page.page()?;
     let raw = page.ax_elements()?;
     let mut seen: std::collections::HashMap<(String, String), usize> = Default::default();
-    let totals = raw.iter().fold(std::collections::HashMap::<(String, String), usize>::new(), |mut m, (r, n, _)| {
-        *m.entry((r.clone(), n.clone())).or_default() += 1;
-        m
-    });
+    let totals = raw.iter().fold(
+        std::collections::HashMap::<(String, String), usize>::new(),
+        |mut m, (r, n, _)| {
+            *m.entry((r.clone(), n.clone())).or_default() += 1;
+            m
+        },
+    );
     let form = ["textbox", "searchbox", "combobox", "spinbutton"];
     let mut elements: Vec<SnapElement> = raw
         .into_iter()
@@ -166,7 +251,11 @@ pub fn web_snapshot(root: Option<&Path>, env: &str, url: &str, headed: bool, ocr
             let key = (role.clone(), name.clone());
             let i = *seen.entry(key.clone()).and_modify(|x| *x += 1).or_insert(0);
             let many = totals.get(&key).copied().unwrap_or(1) > 1;
-            let role_key = if role == "PopUpButton" { "combobox".to_string() } else { role.clone() };
+            let role_key = if role == "PopUpButton" {
+                "combobox".to_string()
+            } else {
+                role.clone()
+            };
             let mut loc = if form.contains(&role_key.as_str()) && !name.is_empty() {
                 serde_json::json!({ "label": name })
             } else if name.is_empty() {
@@ -177,11 +266,21 @@ pub fn web_snapshot(root: Option<&Path>, env: &str, url: &str, headed: bool, ocr
             if many || name.is_empty() {
                 loc["nth"] = serde_json::json!(i);
             }
-            SnapElement { kind: crate::config::ui::role_label(&role_key).to_string(), name, locator: loc, states }
+            SnapElement {
+                kind: crate::config::ui::role_label(&role_key).to_string(),
+                name,
+                locator: loc,
+                states,
+            }
         })
         .collect();
     let shot = snapshot_shot(root, &project, &mut page, ocr, &mut elements)?;
-    Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
+    Ok(UiSnapshot {
+        location: info.location,
+        title: info.title,
+        elements,
+        screenshot: shot,
+    })
 }
 
 /// adb 能看到的设备
@@ -199,12 +298,23 @@ pub fn android_devices(root: Option<&Path>) -> Result<AndroidDevices> {
     use crate::engine::android;
     let project = root.map(project).unwrap_or_default();
     let mut adb = android::Adb::from_config(&project.android, &default_proxy(root)?)?;
-    let want = std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty()).or(project.android.serial.clone());
+    let want = std::env::var("ANDROID_SERIAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(project.android.serial.clone());
     let problem = match want.filter(|w| android::is_network_serial(w)) {
-        Some(w) => adb.actual_serial(&w).and_then(|actual| adb.ensure_connected(&actual)).err().map(|e| format!("{e:#}")),
+        Some(w) => adb
+            .actual_serial(&w)
+            .and_then(|actual| adb.ensure_connected(&actual))
+            .err()
+            .map(|e| format!("{e:#}")),
         None => None,
     };
-    Ok(AndroidDevices { list: adb.devices()?, problem, via: adb.via.clone() })
+    Ok(AndroidDevices {
+        list: adb.devices()?,
+        problem,
+        via: adb.via.clone(),
+    })
 }
 
 /// 读取设备当前界面，列出元素与推荐定位（id 唯一用 id，否则文字 / 描述）
@@ -214,12 +324,24 @@ pub fn android_snapshot(root: Option<&Path>, ocr: bool) -> Result<UiSnapshot> {
     let project = root.map(project).unwrap_or_default();
     let mut adb = android::Adb::from_config(&project.android, &default_proxy(root)?)?;
     let serial = adb.pick_serial(project.android.serial.as_deref())?;
-    let mut dev = android::Device::connect(adb, serial, String::new(), None, std::time::Duration::from_secs(10))?;
+    let mut dev = android::Device::connect(
+        adb,
+        serial,
+        String::new(),
+        None,
+        std::time::Duration::from_secs(10),
+    )?;
     let info = dev.page()?;
     let nodes = dev.nodes()?;
     let count = |f: &dyn Fn(&android::Node) -> bool| nodes.iter().filter(|n| f(n)).count();
     let mut elements = vec![];
-    for n in nodes.iter().filter(|n| n.visible && (n.clickable || !n.text.is_empty() || !n.desc.is_empty() || n.class.contains("EditText"))) {
+    for n in nodes.iter().filter(|n| {
+        n.visible
+            && (n.clickable
+                || !n.text.is_empty()
+                || !n.desc.is_empty()
+                || n.class.contains("EditText"))
+    }) {
         let short_id = n.id.rsplit('/').next().unwrap_or_default().to_string();
         let loc = if !short_id.is_empty() && count(&|x| x.id == n.id) == 1 {
             serde_json::json!({ "id": short_id })
@@ -255,11 +377,27 @@ pub fn android_snapshot(root: Option<&Path>, ocr: bool) -> Result<UiSnapshot> {
         if n.checkable && n.checked {
             states.push("已勾选".into());
         }
-        let name = if !n.text.is_empty() { n.text.clone() } else if !n.desc.is_empty() { n.desc.clone() } else { n.hint.clone() };
-        elements.push(SnapElement { kind: kind.into(), name, locator: loc, states });
+        let name = if !n.text.is_empty() {
+            n.text.clone()
+        } else if !n.desc.is_empty() {
+            n.desc.clone()
+        } else {
+            n.hint.clone()
+        };
+        elements.push(SnapElement {
+            kind: kind.into(),
+            name,
+            locator: loc,
+            states,
+        });
     }
     let shot = snapshot_shot(root, &project, &mut dev, ocr, &mut elements)?;
-    Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
+    Ok(UiSnapshot {
+        location: info.location,
+        title: info.title,
+        elements,
+        screenshot: shot,
+    })
 }
 
 /// 正在运行、有界面的 Mac 应用：(名称, bundle ID)
@@ -274,33 +412,77 @@ pub fn desktop_apps(root: Option<&Path>) -> Result<Vec<(String, String)>> {
         .into_iter()
         .flatten()
         .filter(|a| a.get("presentation").and_then(|p| p.as_str()) == Some("foreground"))
-        .filter_map(|a| Some((a.get("name")?.as_str()?.to_string(), a.get("bundle_id").and_then(|b| b.as_str()).unwrap_or_default().to_string())))
+        .filter_map(|a| {
+            Some((
+                a.get("name")?.as_str()?.to_string(),
+                a.get("bundle_id")
+                    .and_then(|b| b.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            ))
+        })
         .collect();
     out.sort();
     Ok(out)
 }
 
 /// 读取正在运行的 Mac 应用当前窗口，列出元素与推荐定位（角色 + 名称；同名多个时加 nth；其次 AXIdentifier）
-pub fn desktop_snapshot(root: Option<&Path>, app: &str, window: Option<&str>, ocr: bool) -> Result<UiSnapshot> {
+pub fn desktop_snapshot(
+    root: Option<&Path>,
+    app: &str,
+    window: Option<&str>,
+    ocr: bool,
+) -> Result<UiSnapshot> {
     use crate::engine::desktop;
     use crate::engine::ui::UiDriver;
     let project = root.map(project).unwrap_or_default();
     let ad = desktop::AgentDesktop::from_config(&project.desktop)?;
-    let mut a = desktop::App::new(ad, app.to_string(), window.map(String::from), std::time::Duration::from_secs(10));
+    let mut a = desktop::App::new(
+        ad,
+        app.to_string(),
+        window.map(String::from),
+        std::time::Duration::from_secs(10),
+    );
     a.attach()?;
     let info = a.page()?;
     let nodes = a.nodes()?;
     let key = |n: &desktop::Node| (n.role.clone(), n.name.clone());
-    let totals = nodes.iter().fold(std::collections::HashMap::<(String, String), usize>::new(), |mut m, n| {
-        *m.entry(key(n)).or_default() += 1;
-        m
-    });
-    let skip = ["window", "group", "scrollarea", "scrollbar", "ruler", "rulermarker", "splitter", "handle", "unknown", "toolbar", "column", "outline", "image"];
+    let totals = nodes.iter().fold(
+        std::collections::HashMap::<(String, String), usize>::new(),
+        |mut m, n| {
+            *m.entry(key(n)).or_default() += 1;
+            m
+        },
+    );
+    let skip = [
+        "window",
+        "group",
+        "scrollarea",
+        "scrollbar",
+        "ruler",
+        "rulermarker",
+        "splitter",
+        "handle",
+        "unknown",
+        "toolbar",
+        "column",
+        "outline",
+        "image",
+    ];
     let mut seen: std::collections::HashMap<(String, String), usize> = Default::default();
     let mut elements = vec![];
-    for n in nodes.iter().filter(|n| !skip.contains(&n.role.as_str()) && !n.has_state("hidden") && !n.rect.is_empty()) {
+    for n in nodes.iter().filter(|n| {
+        !skip.contains(&n.role.as_str()) && !n.has_state("hidden") && !n.rect.is_empty()
+    }) {
         let text_only = n.ref_id.is_none();
-        let shown = if n.role == "statictext" { n.value.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| n.name.clone()) } else { n.name.clone() };
+        let shown = if n.role == "statictext" {
+            n.value
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| n.name.clone())
+        } else {
+            n.name.clone()
+        };
         if text_only && (n.role != "statictext" || shown.is_empty()) {
             continue;
         }
@@ -316,19 +498,38 @@ pub fn desktop_snapshot(root: Option<&Path>, app: &str, window: Option<&str>, oc
         } else {
             serde_json::json!({ "role": n.role })
         };
-        if (many || (n.name.is_empty() && n.native_id.is_empty())) && n.role != "statictext" && loc.get("id").is_none() {
+        if (many || (n.name.is_empty() && n.native_id.is_empty()))
+            && n.role != "statictext"
+            && loc.get("id").is_none()
+        {
             loc["nth"] = serde_json::json!(i);
         }
         let mut states = vec![];
-        for (s, label) in [("disabled", "禁用"), ("checked", "已勾选"), ("offscreen", "不在可见范围"), ("readonly", "只读"), ("selected", "已选中")] {
+        for (s, label) in [
+            ("disabled", "禁用"),
+            ("checked", "已勾选"),
+            ("offscreen", "不在可见范围"),
+            ("readonly", "只读"),
+            ("selected", "已选中"),
+        ] {
             if n.has_state(s) {
                 states.push(label.to_string());
             }
         }
-        elements.push(SnapElement { kind: crate::config::ui::role_label(&n.role).to_string(), name: shown, locator: loc, states });
+        elements.push(SnapElement {
+            kind: crate::config::ui::role_label(&n.role).to_string(),
+            name: shown,
+            locator: loc,
+            states,
+        });
     }
     let shot = snapshot_shot(root, &project, &mut a, ocr, &mut elements)?;
-    Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
+    Ok(UiSnapshot {
+        location: info.location,
+        title: info.title,
+        elements,
+        screenshot: shot,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -336,7 +537,11 @@ pub fn desktop_snapshot(root: Option<&Path>, app: &str, window: Option<&str>, oc
 // ---------------------------------------------------------------------------------------------
 
 /// 解析远端：codebaby.json `vnc.hosts` 里的名字或 `主机[:端口]`；账号密码里的变量按项目 + 环境替换
-pub fn vnc_target(root: Option<&Path>, env: &str, host: &str) -> Result<crate::engine::rkvm::Target> {
+pub fn vnc_target(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+) -> Result<crate::engine::rkvm::Target> {
     let project = root.map(project).unwrap_or_default();
     let plain = crate::vars::Vars::new();
     let r = |s: &str| match root {
@@ -344,7 +549,10 @@ pub fn vnc_target(root: Option<&Path>, env: &str, host: &str) -> Result<crate::e
         None => plain.render(s),
     };
     let t = crate::engine::rkvm::Target::resolve(&r(host), &project.vnc.hosts, &r)?;
-    if let Some(lo) = crate::runner::scan_leftover_placeholders(&t.address).into_iter().next() {
+    if let Some(lo) = crate::runner::scan_leftover_placeholders(&t.address)
+        .into_iter()
+        .next()
+    {
         anyhow::bail!("远程桌面 {host} 的地址里变量 {lo} 没有值");
     }
     Ok(t)
@@ -359,9 +567,21 @@ fn vnc_proxy(root: Option<&Path>, env: &str) -> Result<crate::engine::proxy::Pro
 }
 
 /// 连上并报告服务端信息，截一张整屏图存到临时目录
-pub fn vnc_probe(root: Option<&Path>, env: &str, host: &str) -> Result<(crate::engine::rkvm::Target, crate::engine::rkvm::Probe, std::path::PathBuf)> {
+pub fn vnc_probe(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+) -> Result<(
+    crate::engine::rkvm::Target,
+    crate::engine::rkvm::Probe,
+    std::path::PathBuf,
+)> {
     let t = vnc_target(root, env, host)?;
-    let p = crate::engine::rkvm::probe(&t, &vnc_proxy(root, env)?, std::time::Duration::from_secs(15))?;
+    let p = crate::engine::rkvm::probe(
+        &t,
+        &vnc_proxy(root, env)?,
+        std::time::Duration::from_secs(15),
+    )?;
     let dir = snapshot_dir(root);
     let _ = std::fs::create_dir_all(&dir);
     let f = dir.join(format!("vnc-{}.png", crate::history::now_ms()));
@@ -374,54 +594,100 @@ pub fn vnc_snapshot(root: Option<&Path>, env: &str, host: &str, ocr: bool) -> Re
     use crate::engine::ui::UiDriver;
     let project = root.map(project).unwrap_or_default();
     let t = vnc_target(root, env, host)?;
-    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15)).with_proxy(vnc_proxy(root, env)?);
+    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
+        .with_proxy(vnc_proxy(root, env)?);
     r.attach()?;
     r.settle(std::time::Duration::from_secs(3));
     let info = r.page()?;
     let mut elements = vec![];
     let shot = snapshot_shot(root, &project, &mut r, ocr, &mut elements)?;
-    Ok(UiSnapshot { location: info.location, title: info.title, elements, screenshot: shot })
+    Ok(UiSnapshot {
+        location: info.location,
+        title: info.title,
+        elements,
+        screenshot: shot,
+    })
 }
 
 /// 单步操作远端（软件 KVM）：点击屏幕文字或坐标、输入、按键、滚动
 #[derive(Debug, Clone)]
 pub enum VncAct {
     /// 点击：屏幕文字（OCR，可加 nth）或坐标（帧缓冲像素）；button 1 左 / 3 右，count 2 = 双击
-    Click { text: Option<String>, nth: Option<usize>, at: Option<(u16, u16)>, button: u8, count: u32 },
+    Click {
+        text: Option<String>,
+        nth: Option<usize>,
+        at: Option<(u16, u16)>,
+        button: u8,
+        count: u32,
+    },
     /// 移动鼠标（悬停）
-    Move { text: Option<String>, nth: Option<usize>, at: Option<(u16, u16)> },
+    Move {
+        text: Option<String>,
+        nth: Option<usize>,
+        at: Option<(u16, u16)>,
+    },
     Type(String),
     Press(String),
     /// 滚动：手指方向 up / down / left / right，格数（None = 按远端键盘类型的缺省值）
-    Scroll { direction: String, notches: Option<u32>, at: Option<(u16, u16)> },
+    Scroll {
+        direction: String,
+        notches: Option<u32>,
+        at: Option<(u16, u16)>,
+    },
     /// 从 from 拖到 to（帧缓冲像素）
-    Drag { from: (u16, u16), to: (u16, u16) },
+    Drag {
+        from: (u16, u16),
+        to: (u16, u16),
+    },
 }
 
 /// 执行一步，等画面稳定后截图；返回 (说明, 截图路径)
-pub fn vnc_act(root: Option<&Path>, env: &str, host: &str, act: VncAct) -> Result<(String, std::path::PathBuf)> {
+pub fn vnc_act(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+    act: VncAct,
+) -> Result<(String, std::path::PathBuf)> {
     use crate::engine::ui::UiDriver;
     let project = root.map(project).unwrap_or_default();
     crate::engine::ocr::set_languages(project.ocr.languages.clone());
     let t = vnc_target(root, env, host)?;
-    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15)).with_proxy(vnc_proxy(root, env)?);
+    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
+        .with_proxy(vnc_proxy(root, env)?);
     r.attach()?;
     // 按文字找：截图识别，取第 nth 个
-    let locate = |r: &mut crate::engine::rkvm::Remote, text: &str, nth: Option<usize>| -> Result<(u16, u16, String)> {
-        let loc = crate::config::Locator { ocr: Some(text.to_string()), ..Default::default() };
+    let locate = |r: &mut crate::engine::rkvm::Remote,
+                  text: &str,
+                  nth: Option<usize>|
+     -> Result<(u16, u16, String)> {
+        let loc = crate::config::Locator {
+            ocr: Some(text.to_string()),
+            ..Default::default()
+        };
         let found = crate::engine::ocr_match::find(r, &loc)?;
         let note = crate::engine::ocr_match::take_note().unwrap_or_default();
         let visible: Vec<_> = found.into_iter().filter(|e| e.visible).collect();
         let el = match (visible.len(), nth) {
             (0, _) => anyhow::bail!("屏幕上没找到「{text}」：{note}"),
-            (_, Some(i)) => visible.get(i).cloned().ok_or_else(|| anyhow::anyhow!("「{text}」只找到 {} 处，没有第 {i} 个（从 0 开始）", visible.len()))?,
+            (_, Some(i)) => visible.get(i).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "「{text}」只找到 {} 处，没有第 {i} 个（从 0 开始）",
+                    visible.len()
+                )
+            })?,
             (1, None) => visible[0].clone(),
-            (n, None) => anyhow::bail!("「{text}」找到 {n} 处：加 --nth 指定第几个（从 0 开始，按阅读顺序）"),
+            (n, None) => {
+                anyhow::bail!("「{text}」找到 {n} 处：加 --nth 指定第几个（从 0 开始，按阅读顺序）")
+            }
         };
         let (x, y) = el.rect.center();
         Ok((x.round() as u16, y.round() as u16, el.tag))
     };
-    let target_of = |r: &mut crate::engine::rkvm::Remote, text: &Option<String>, nth: Option<usize>, at: Option<(u16, u16)>| -> Result<(u16, u16, String)> {
+    let target_of = |r: &mut crate::engine::rkvm::Remote,
+                     text: &Option<String>,
+                     nth: Option<usize>,
+                     at: Option<(u16, u16)>|
+     -> Result<(u16, u16, String)> {
         match (text, at) {
             (Some(t), _) => locate(r, t, nth),
             (None, Some((x, y))) => Ok((x, y, format!("({x}, {y})"))),
@@ -429,11 +695,27 @@ pub fn vnc_act(root: Option<&Path>, env: &str, host: &str, act: VncAct) -> Resul
         }
     };
     let what = match act {
-        VncAct::Click { text, nth, at, button, count } => {
+        VncAct::Click {
+            text,
+            nth,
+            at,
+            button,
+            count,
+        } => {
             let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
-            let btn = if button == 3 { rkvm::button::RIGHT } else if button == 2 { rkvm::button::MIDDLE } else { rkvm::button::LEFT };
+            let btn = if button == 3 {
+                rkvm::button::RIGHT
+            } else if button == 2 {
+                rkvm::button::MIDDLE
+            } else {
+                rkvm::button::LEFT
+            };
             r.connect()?.click(x, y, btn, count)?;
-            format!("{}{} {tag} @ ({x}, {y})", if button == 3 { "右键" } else { "" }, if count >= 2 { "双击" } else { "点击" })
+            format!(
+                "{}{} {tag} @ ({x}, {y})",
+                if button == 3 { "右键" } else { "" },
+                if count >= 2 { "双击" } else { "点击" }
+            )
         }
         VncAct::Move { text, nth, at } => {
             let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
@@ -448,20 +730,36 @@ pub fn vnc_act(root: Option<&Path>, env: &str, host: &str, act: VncAct) -> Resul
             r.press(&key)?;
             format!("按键 {key}")
         }
-        VncAct::Scroll { direction, notches, at } => {
+        VncAct::Scroll {
+            direction,
+            notches,
+            at,
+        } => {
             let btn = match direction.as_str() {
                 "up" => rkvm::button::WHEEL_DOWN,
                 "down" => rkvm::button::WHEEL_UP,
                 "left" => rkvm::button::WHEEL_RIGHT,
                 "right" => rkvm::button::WHEEL_LEFT,
-                other => anyhow::bail!("滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"),
+                other => anyhow::bail!(
+                    "滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"
+                ),
             };
-            let n = notches.unwrap_or_else(|| crate::engine::rkvm::default_notches(r.keyboard())).max(1);
+            let n = notches
+                .unwrap_or_else(|| crate::engine::rkvm::default_notches(r.keyboard()))
+                .max(1);
             let c = r.connect()?;
             let (w, h) = c.size();
             let (x, y) = at.unwrap_or((w / 2, h / 2));
             c.scroll(x, y, btn, n)?;
-            format!("在 ({x}, {y}) 向{}滚动 {n} 格", match direction.as_str() { "up" => "上", "down" => "下", "left" => "左", _ => "右" })
+            format!(
+                "在 ({x}, {y}) 向{}滚动 {n} 格",
+                match direction.as_str() {
+                    "up" => "上",
+                    "down" => "下",
+                    "left" => "左",
+                    _ => "右",
+                }
+            )
         }
         VncAct::Drag { from, to } => {
             r.connect()?.drag(from, to, rkvm::button::LEFT, 12)?;

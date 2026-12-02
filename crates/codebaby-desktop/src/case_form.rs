@@ -4,7 +4,7 @@
 //! 没变的字段原样保留文件里的写法（多行 JS 断言、末尾换行、`[200]` 这样的写法都不会被改写）。
 //! 协议（request / grpc / ws / web / android / desktop）切换时，换掉请求部分、其余（断言、捕获、脚本…）保留。
 use codebaby_core::config::{Locator, Protocol, UiAction, UiKind, UiStep, WsAction};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 /// gRPC 调用
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -48,13 +48,23 @@ impl StepForm {
             WsAction::Wait => "500".to_string(),
             _ => String::new(),
         };
-        StepForm { action, content, capture: String::new(), timeout: String::new(), raw: None }
+        StepForm {
+            action,
+            content,
+            capture: String::new(),
+            timeout: String::new(),
+            raw: None,
+        }
     }
 
     fn from_value(v: &Value) -> StepForm {
         let o = v.as_object().cloned().unwrap_or_default();
-        let step: codebaby_core::config::WsStep = serde_json::from_value(v.clone()).unwrap_or_default();
-        let action = step.action().or_else(|| step.actions().first().copied()).unwrap_or(WsAction::Send);
+        let step: codebaby_core::config::WsStep =
+            serde_json::from_value(v.clone()).unwrap_or_default();
+        let action = step
+            .action()
+            .or_else(|| step.actions().first().copied())
+            .unwrap_or(WsAction::Send);
         let compact = |x: &Value| serde_json::to_string(x).unwrap_or_default();
         let content = match action {
             WsAction::Send => match o.get("send") {
@@ -74,16 +84,35 @@ impl StepForm {
         let capture = o
             .get("capture")
             .and_then(Value::as_object)
-            .map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "))
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
             .unwrap_or_default();
-        let timeout = o.get("timeoutMs").map(|x| x.to_string()).unwrap_or_default();
-        StepForm { action, content, capture, timeout, raw: Some(v.clone()) }
+        let timeout = o
+            .get("timeoutMs")
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        StepForm {
+            action,
+            content,
+            capture,
+            timeout,
+            raw: Some(v.clone()),
+        }
     }
 
     /// 写回：与打开时相同就原样保留
     fn to_value(&self, n: usize) -> Result<Value, String> {
         if let Some(raw) = &self.raw {
-            if StepForm::from_value(raw) == (StepForm { raw: Some(raw.clone()), ..self.clone() }) {
+            if StepForm::from_value(raw)
+                == (StepForm {
+                    raw: Some(raw.clone()),
+                    ..self.clone()
+                })
+            {
                 return Ok(raw.clone());
             }
         }
@@ -102,24 +131,44 @@ impl StepForm {
                 o.insert("sendBinary".into(), Value::String(c.into()));
             }
             WsAction::Receive | WsAction::WaitFor => {
-                let v = if c.is_empty() { json!({}) } else { serde_json::from_str::<Value>(c).map_err(|e| format!("第 {n} 步的条件不是合法 JSON：{e}"))? };
+                let v = if c.is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(c)
+                        .map_err(|e| format!("第 {n} 步的条件不是合法 JSON：{e}"))?
+                };
                 if !v.is_object() {
                     return Err(format!("第 {n} 步的条件要写成对象：{{\"type\": \"joined\"}}，整条文本消息写 {{\"$\": \"pong\"}}"));
                 }
                 o.insert(self.action.key().into(), v);
             }
             WsAction::Wait => {
-                let ms: u64 = c.parse().map_err(|_| format!("第 {n} 步的静候时长「{c}」不是毫秒数"))?;
+                let ms: u64 = c
+                    .parse()
+                    .map_err(|_| format!("第 {n} 步的静候时长「{c}」不是毫秒数"))?;
                 o.insert("wait".into(), json!(ms));
             }
             WsAction::Close => {
-                let v = if c.is_empty() { Value::Bool(true) } else { json!(c.parse::<u16>().map_err(|_| format!("第 {n} 步的关闭码「{c}」不是数字"))?) };
+                let v = if c.is_empty() {
+                    Value::Bool(true)
+                } else {
+                    json!(c
+                        .parse::<u16>()
+                        .map_err(|_| format!("第 {n} 步的关闭码「{c}」不是数字"))?)
+                };
                 o.insert("close".into(), v);
             }
         }
         let mut cap = Map::new();
-        for pair in self.capture.split([',', '，']).map(str::trim).filter(|p| !p.is_empty()) {
-            let (k, v) = pair.split_once('=').ok_or_else(|| format!("第 {n} 步的捕获「{pair}」要写成 变量名=路径"))?;
+        for pair in self
+            .capture
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("第 {n} 步的捕获「{pair}」要写成 变量名=路径"))?;
             cap.insert(k.trim().into(), Value::String(v.trim().into()));
         }
         if !cap.is_empty() {
@@ -127,7 +176,12 @@ impl StepForm {
         }
         let t = self.timeout.trim();
         if !t.is_empty() {
-            o.insert("timeoutMs".into(), json!(t.parse::<u64>().map_err(|_| format!("第 {n} 步的超时「{t}」不是毫秒数"))?));
+            o.insert(
+                "timeoutMs".into(),
+                json!(t
+                    .parse::<u64>()
+                    .map_err(|_| format!("第 {n} 步的超时「{t}」不是毫秒数"))?),
+            );
         }
         Ok(Value::Object(o))
     }
@@ -178,7 +232,18 @@ pub fn ui_targets_locator(a: UiAction) -> bool {
 
 /// 动作带一行文字内容（repeat / if 是 JSON 对象文本，notify 是通知文字或 JSON 对象文本，wait 是毫秒数或 `{"min", "max"}`）
 pub fn ui_has_text(a: UiAction) -> bool {
-    matches!(a, UiAction::Goto | UiAction::Type | UiAction::Press | UiAction::Swipe | UiAction::Screenshot | UiAction::Wait | UiAction::Repeat | UiAction::If | UiAction::Notify)
+    matches!(
+        a,
+        UiAction::Goto
+            | UiAction::Type
+            | UiAction::Press
+            | UiAction::Swipe
+            | UiAction::Screenshot
+            | UiAction::Wait
+            | UiAction::Repeat
+            | UiAction::If
+            | UiAction::Notify
+    )
 }
 
 /// 目标是一整块 JSON 对象的动作：repeat / if
@@ -204,33 +269,66 @@ impl UiStepForm {
     pub fn new(action: UiAction) -> Self {
         let target = match action {
             UiAction::Wait => "500".to_string(),
-            UiAction::Repeat => r#"{"times": 10, "steps": [{"wait": {"min": 3000, "max": 8000}}]}"#.to_string(),
-            UiAction::If => r#"{"when": {"text": "要判断的文字"}, "then": [{"wait": 1000}]}"#.to_string(),
+            UiAction::Repeat => {
+                r#"{"times": 10, "steps": [{"wait": {"min": 3000, "max": 8000}}]}"#.to_string()
+            }
+            UiAction::If => {
+                r#"{"when": {"text": "要判断的文字"}, "then": [{"wait": 1000}]}"#.to_string()
+            }
             UiAction::Swipe => "up".to_string(),
             UiAction::Press => "Enter".to_string(),
             _ => String::new(),
         };
-        UiStepForm { action, target, value: String::new(), capture: String::new(), timeout: String::new(), optional: false, clear_data: false, raw: None }
+        UiStepForm {
+            action,
+            target,
+            value: String::new(),
+            capture: String::new(),
+            timeout: String::new(),
+            optional: false,
+            clear_data: false,
+            raw: None,
+        }
     }
 
     pub fn from_value(v: &Value, kind: UiKind) -> UiStepForm {
         let o = v.as_object().cloned().unwrap_or_default();
         let step: UiStep = serde_json::from_value(v.clone()).unwrap_or_default();
-        let action = step.action().or_else(|| step.actions().first().copied()).unwrap_or(UiAction::Click);
+        let action = step
+            .action()
+            .or_else(|| step.actions().first().copied())
+            .unwrap_or(UiAction::Click);
         let compact = |x: &Value| serde_json::to_string(x).unwrap_or_default();
         let target = if ui_targets_locator(action) {
             let key = action.key(kind);
             // 点击：Web / Mac 桌面写 click、Android 写 tap，两种写法都认
-            o.get(key).or_else(|| o.get(if key == "tap" { "click" } else if key == "click" { "tap" } else { key })).map(compact).unwrap_or_default()
+            o.get(key)
+                .or_else(|| {
+                    o.get(if key == "tap" {
+                        "click"
+                    } else if key == "click" {
+                        "tap"
+                    } else {
+                        key
+                    })
+                })
+                .map(compact)
+                .unwrap_or_default()
         } else {
             match action {
                 // 毫秒数或 {"min", "max"}；repeat / if 是整个对象；notify 是文字，带 webhook 时是对象
-                UiAction::Wait | UiAction::Repeat | UiAction::If | UiAction::Notify => match o.get(action.key(kind)) {
-                    Some(Value::String(t)) => t.clone(),
-                    Some(x) => compact(x),
-                    None => String::new(),
-                },
-                a => o.get(a.key(kind)).and_then(Value::as_str).unwrap_or_default().to_string(),
+                UiAction::Wait | UiAction::Repeat | UiAction::If | UiAction::Notify => {
+                    match o.get(action.key(kind)) {
+                        Some(Value::String(t)) => t.clone(),
+                        Some(x) => compact(x),
+                        None => String::new(),
+                    }
+                }
+                a => o
+                    .get(a.key(kind))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
             }
         };
         UiStepForm {
@@ -254,7 +352,12 @@ impl UiStepForm {
     /// 写回：与打开时相同就原样保留
     pub fn to_value(&self, n: usize, kind: UiKind) -> Result<Value, String> {
         if let Some(raw) = &self.raw {
-            if UiStepForm::from_value(raw, kind) == (UiStepForm { raw: Some(raw.clone()), ..self.clone() }) {
+            if UiStepForm::from_value(raw, kind)
+                == (UiStepForm {
+                    raw: Some(raw.clone()),
+                    ..self.clone()
+                })
+            {
                 return Ok(raw.clone());
             }
         }
@@ -267,22 +370,30 @@ impl UiStepForm {
         } else if a == UiAction::Wait {
             if t.starts_with('{') {
                 let v: Value = serde_json::from_str(t).map_err(|e| format!("第 {n} 步的静候不是合法 JSON：{e}（写毫秒数，或 {{\"min\": 3000, \"max\": 8000}}）"))?;
-                let w = serde_json::from_value::<codebaby_core::config::Wait>(v.clone()).map_err(|e| format!("第 {n} 步的静候写法不对：{e}"))?;
+                let w = serde_json::from_value::<codebaby_core::config::Wait>(v.clone())
+                    .map_err(|e| format!("第 {n} 步的静候写法不对：{e}"))?;
                 w.check().map_err(|e| format!("第 {n} 步：{e}"))?;
                 o.insert("wait".into(), v);
             } else if let Ok(ms) = t.parse::<u64>() {
                 o.insert("wait".into(), json!(ms));
             } else {
                 // 人话：「2.5s」「3s-8s」（原样保留用户写的文字）
-                let w = serde_json::from_value::<codebaby_core::config::Wait>(Value::String(t.into())).map_err(|e| format!("第 {n} 步的静候「{t}」写法不对：{e}"))?;
+                let w =
+                    serde_json::from_value::<codebaby_core::config::Wait>(Value::String(t.into()))
+                        .map_err(|e| format!("第 {n} 步的静候「{t}」写法不对：{e}"))?;
                 w.check().map_err(|e| format!("第 {n} 步：{e}"))?;
                 o.insert("wait".into(), Value::String(t.into()));
             }
         } else if ui_is_block(a) {
-            let v: Value = serde_json::from_str(t).map_err(|e| format!("第 {n} 步（{}）不是合法 JSON：{e}", a.label()))?;
+            let v: Value = serde_json::from_str(t)
+                .map_err(|e| format!("第 {n} 步（{}）不是合法 JSON：{e}", a.label()))?;
             let ok = match a {
-                UiAction::Repeat => serde_json::from_value::<codebaby_core::config::Repeat>(v.clone()).map(|_| ()),
-                _ => serde_json::from_value::<codebaby_core::config::IfBlock>(v.clone()).map(|_| ()),
+                UiAction::Repeat => {
+                    serde_json::from_value::<codebaby_core::config::Repeat>(v.clone()).map(|_| ())
+                }
+                _ => {
+                    serde_json::from_value::<codebaby_core::config::IfBlock>(v.clone()).map(|_| ())
+                }
             };
             ok.map_err(|e| format!("第 {n} 步（{}）写法不对：{e}", a.label()))?;
             o.insert(a.key(kind).into(), v);
@@ -292,7 +403,8 @@ impl UiStepForm {
             }
             if t.starts_with('{') {
                 let v: Value = serde_json::from_str(t).map_err(|e| format!("第 {n} 步的通知不是合法 JSON：{e}（直接写通知文字，或 {{\"message\": \"…\", \"webhook\": \"https://…\"}}）"))?;
-                serde_json::from_value::<codebaby_core::config::NotifySpec>(v.clone()).map_err(|e| format!("第 {n} 步的通知写法不对：{e}"))?;
+                serde_json::from_value::<codebaby_core::config::NotifySpec>(v.clone())
+                    .map_err(|e| format!("第 {n} 步的通知写法不对：{e}"))?;
                 o.insert("notify".into(), v);
             } else {
                 o.insert("notify".into(), Value::String(t.into()));
@@ -315,7 +427,9 @@ impl UiStepForm {
         if !c.is_empty() {
             let v: Value = serde_json::from_str(c).map_err(|e| format!("第 {n} 步的捕获不是合法 JSON：{e}（写成 {{\"变量名\": \"url\"}} 或 {{\"变量名\": 定位}}）"))?;
             if !v.is_object() {
-                return Err(format!("第 {n} 步的捕获要写成对象：{{\"变量名\": \"url\"}}"));
+                return Err(format!(
+                    "第 {n} 步的捕获要写成对象：{{\"变量名\": \"url\"}}"
+                ));
             }
             o.insert("capture".into(), v);
         }
@@ -326,7 +440,8 @@ impl UiStepForm {
                     o.insert("timeoutMs".into(), json!(ms));
                 }
                 Err(_) => {
-                    codebaby_core::config::ui::parse_duration_ms(tm).map_err(|e| format!("第 {n} 步的超时：{e}"))?;
+                    codebaby_core::config::ui::parse_duration_ms(tm)
+                        .map_err(|e| format!("第 {n} 步的超时：{e}"))?;
                     o.insert("timeout".into(), Value::String(tm.into()));
                 }
             }
@@ -398,7 +513,10 @@ fn text(v: Option<&Value>) -> String {
 }
 
 fn object(d: &Value, ptr: &str) -> Map<String, Value> {
-    d.pointer(ptr).and_then(Value::as_object).cloned().unwrap_or_default()
+    d.pointer(ptr)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn set(obj: &mut Map<String, Value>, key: &str, v: Option<Value>) {
@@ -418,12 +536,24 @@ impl CaseForm {
         let legacy_status = status.is_none() && d.get("expectStatus").is_some();
         let status = match status.or_else(|| d.get("expectStatus")) {
             Some(Value::Number(n)) => n.to_string(),
-            Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| x.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
             Some(Value::String(v)) => v.clone(),
             _ => String::new(),
         };
         let (mode, raw_json, body_text) = match d.pointer("/request/body") {
-            Some(Value::Object(o)) if o.contains_key("json") => (1, true, serde_json::to_string_pretty(&o["json"]).unwrap_or_default()),
+            Some(Value::Object(o)) if o.contains_key("json") => (
+                1,
+                true,
+                serde_json::to_string_pretty(&o["json"]).unwrap_or_default(),
+            ),
             Some(Value::Object(o)) if o.contains_key("text") => (1, false, text(o.get("text"))),
             Some(Value::Object(o)) if o.contains_key("form") => (2, true, String::new()),
             Some(Value::Object(o)) if o.contains_key("multipart") => (3, true, String::new()),
@@ -462,8 +592,21 @@ impl CaseForm {
             url: text(d.pointer("/ws/url")),
             headers: object(d, "/ws/headers"),
             query: object(d, "/ws/query"),
-            subprotocols: d.pointer("/ws/subprotocols").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
-            steps: d.pointer("/ws/steps").and_then(Value::as_array).map(|a| a.iter().map(StepForm::from_value).collect()).unwrap_or_default(),
+            subprotocols: d
+                .pointer("/ws/subprotocols")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+            steps: d
+                .pointer("/ws/steps")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(StepForm::from_value).collect())
+                .unwrap_or_default(),
         };
         let kind = ui_kind(protocol);
         let ui_key = format!("/{}", kind.key());
@@ -475,15 +618,32 @@ impl CaseForm {
                 UiKind::Vnc => "/vnc/host",
             })),
             window: text(d.pointer("/desktop/window")),
-            restart: d.pointer("/desktop/restart").and_then(Value::as_bool).unwrap_or(false),
+            restart: d
+                .pointer("/desktop/restart")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             activity: text(d.pointer("/android/activity")),
             apk: text(d.pointer("/android/apk")),
-            clear_data: d.pointer("/android/clearData").and_then(Value::as_bool).unwrap_or(false),
-            attach: d.pointer("/android/attach").and_then(Value::as_bool).unwrap_or(false),
-            steps: d.pointer(&format!("{ui_key}/steps")).and_then(Value::as_array).map(|a| a.iter().map(|s| UiStepForm::from_value(s, kind)).collect()).unwrap_or_default(),
+            clear_data: d
+                .pointer("/android/clearData")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            attach: d
+                .pointer("/android/attach")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            steps: d
+                .pointer(&format!("{ui_key}/steps"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|s| UiStepForm::from_value(s, kind)).collect())
+                .unwrap_or_default(),
         };
         let (data_mode, cases_inline, cases_file) = match d.get("cases") {
-            Some(Value::Array(a)) => (1, serde_json::to_string_pretty(a).unwrap_or_default(), String::new()),
+            Some(Value::Array(a)) => (
+                1,
+                serde_json::to_string_pretty(a).unwrap_or_default(),
+                String::new(),
+            ),
             Some(Value::Object(o)) => (2, String::new(), text(o.get("file"))),
             _ => (0, String::new(), String::new()),
         };
@@ -512,14 +672,24 @@ impl CaseForm {
             tests: d
                 .get("tests")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
                 .unwrap_or_default(),
             pre: text(d.get("pre")),
             post: text(d.get("post")),
             tags: d
                 .get("tags")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
                 .unwrap_or_default(),
             // 界面用例的超时规范写法是 timeout（人话，如 "15s"），旧写法 timeoutMs 也认；接口 / gRPC / WebSocket 仍是 timeoutMs 毫秒数
             timeout: match d.pointer(&format!("{key}/timeout")) {
@@ -529,8 +699,14 @@ impl CaseForm {
             },
             retry: num(d.pointer("/request/retry")),
             skip: d.get("skip").and_then(Value::as_bool).unwrap_or(false),
-            insecure: d.pointer(&format!("{key}/insecure")).and_then(Value::as_bool).unwrap_or(false),
-            follow_redirects: d.pointer("/request/followRedirects").and_then(Value::as_bool).unwrap_or(false),
+            insecure: d
+                .pointer(&format!("{key}/insecure"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            follow_redirects: d
+                .pointer("/request/followRedirects")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             data_mode,
             cases_inline,
             cases_file,
@@ -540,38 +716,67 @@ impl CaseForm {
     /// 表单 → 文档：以 base（打开时的文件）为底，只改与打开时不同的字段
     pub fn to_doc(&self, base: &Value) -> Result<Value, String> {
         let was = CaseForm::from_doc(base);
-        let mut d = if base.is_object() { base.clone() } else { json!({}) };
+        let mut d = if base.is_object() {
+            base.clone()
+        } else {
+            json!({})
+        };
         let obj = d.as_object_mut().expect("object");
 
         if self.name != was.name {
             let n = self.name.trim();
-            set(obj, "name", (!n.is_empty()).then(|| Value::String(n.into())));
+            set(
+                obj,
+                "name",
+                (!n.is_empty()).then(|| Value::String(n.into())),
+            );
         }
         if self.tags != was.tags {
-            let tags: Vec<Value> = self.tags.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| Value::String(t.into())).collect();
-            set(obj, "tags", (!tags.is_empty()).then_some(Value::Array(tags)));
+            let tags: Vec<Value> = self
+                .tags
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| Value::String(t.into()))
+                .collect();
+            set(
+                obj,
+                "tags",
+                (!tags.is_empty()).then_some(Value::Array(tags)),
+            );
         }
         if self.skip != was.skip {
             set(obj, "skip", self.skip.then_some(Value::Bool(true)));
         }
-        if (self.data_mode, &self.cases_inline, &self.cases_file) != (was.data_mode, &was.cases_inline, &was.cases_file) {
+        if (self.data_mode, &self.cases_inline, &self.cases_file)
+            != (was.data_mode, &was.cases_inline, &was.cases_file)
+        {
             let cases = match self.data_mode {
                 1 if !self.cases_inline.trim().is_empty() => {
-                    let v: Value = serde_json::from_str(&self.cases_inline).map_err(|e| format!("数据驱动（内联）JSON 解析失败: {e}"))?;
+                    let v: Value = serde_json::from_str(&self.cases_inline)
+                        .map_err(|e| format!("数据驱动（内联）JSON 解析失败: {e}"))?;
                     if !v.is_array() {
                         return Err("数据驱动（内联）必须是对象数组".into());
                     }
                     Some(v)
                 }
-                2 => Some(self.cases_file.trim()).filter(|f| !f.is_empty()).map(|f| json!({ "file": f })),
+                2 => Some(self.cases_file.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(|f| json!({ "file": f })),
                 _ => None,
             };
             set(obj, "cases", cases);
         }
 
         // expect：状态码 / 响应头 / 响应体各自独立比较
-        let mut expect = obj.get("expect").and_then(Value::as_object).cloned().unwrap_or_default();
-        if (&self.status, self.legacy_status) != (&was.status, was.legacy_status) || self.protocol != was.protocol {
+        let mut expect = obj
+            .get("expect")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if (&self.status, self.legacy_status) != (&was.status, was.legacy_status)
+            || self.protocol != was.protocol
+        {
             let st = status_value(&self.status, self.protocol)?;
             if self.legacy_status {
                 set(obj, "expectStatus", st);
@@ -581,25 +786,59 @@ impl CaseForm {
             }
         }
         if self.expect_headers != was.expect_headers {
-            set(&mut expect, "headers", (!self.expect_headers.is_empty()).then(|| Value::Object(self.expect_headers.clone())));
+            set(
+                &mut expect,
+                "headers",
+                (!self.expect_headers.is_empty())
+                    .then(|| Value::Object(self.expect_headers.clone())),
+            );
         }
         if self.expect_body != was.expect_body {
-            set(&mut expect, "body", (!self.expect_body.is_empty()).then(|| Value::Object(self.expect_body.clone())));
+            set(
+                &mut expect,
+                "body",
+                (!self.expect_body.is_empty()).then(|| Value::Object(self.expect_body.clone())),
+            );
         }
         if obj.get("expect").and_then(Value::as_object) != Some(&expect) {
-            set(obj, "expect", (!expect.is_empty()).then_some(Value::Object(expect)));
+            set(
+                obj,
+                "expect",
+                (!expect.is_empty()).then_some(Value::Object(expect)),
+            );
         }
         if self.capture != was.capture {
-            set(obj, "capture", (!self.capture.is_empty()).then(|| Value::Object(self.capture.clone())));
+            set(
+                obj,
+                "capture",
+                (!self.capture.is_empty()).then(|| Value::Object(self.capture.clone())),
+            );
         }
 
         if self.tests != was.tests {
-            let tests: Vec<Value> = self.tests.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| Value::String(l.into())).collect();
-            set(obj, "tests", (!tests.is_empty()).then_some(Value::Array(tests)));
+            let tests: Vec<Value> = self
+                .tests
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| Value::String(l.into()))
+                .collect();
+            set(
+                obj,
+                "tests",
+                (!tests.is_empty()).then_some(Value::Array(tests)),
+            );
         }
-        for (key, now, then) in [("pre", &self.pre, &was.pre), ("post", &self.post, &was.post)] {
+        for (key, now, then) in [
+            ("pre", &self.pre, &was.pre),
+            ("post", &self.post, &was.post),
+        ] {
             if now != then {
-                set(obj, key, (!now.trim().is_empty()).then(|| Value::String(now.trim_end().into())));
+                set(
+                    obj,
+                    key,
+                    (!now.trim().is_empty()).then(|| Value::String(now.trim_end().into())),
+                );
             }
         }
 
@@ -623,17 +862,24 @@ impl CaseForm {
             Protocol::Http => self.write_http(req, was)?,
             Protocol::Grpc => self.write_grpc(req, was)?,
             Protocol::Ws => self.write_ws(req, was)?,
-            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => self.write_ui(req, was)?,
+            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+                self.write_ui(req, was)?
+            }
         }
         let number = |t: &str| -> Result<Option<Value>, String> {
             let t = t.trim();
             if t.is_empty() {
                 return Ok(None);
             }
-            t.parse::<u64>().map(|n| Some(json!(n))).map_err(|_| format!("「{t}」不是非负整数"))
+            t.parse::<u64>()
+                .map(|n| Some(json!(n)))
+                .map_err(|_| format!("「{t}」不是非负整数"))
         };
         if self.timeout != was.timeout {
-            if matches!(self.protocol, Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc) {
+            if matches!(
+                self.protocol,
+                Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc
+            ) {
                 // 界面用例：写人话的 timeout（输入数字当毫秒，换成 15s 这样的写法），并去掉旧的 timeoutMs
                 let t = self.timeout.trim();
                 let text = if t.is_empty() {
@@ -641,7 +887,8 @@ impl CaseForm {
                 } else if let Ok(ms) = t.parse::<u64>() {
                     Some(codebaby_core::config::ui::format_duration_ms(ms))
                 } else {
-                    codebaby_core::config::ui::parse_duration_ms(t).map_err(|e| format!("超时：{e}"))?;
+                    codebaby_core::config::ui::parse_duration_ms(t)
+                        .map_err(|e| format!("超时：{e}"))?;
                     Some(t.to_string())
                 };
                 set(req, "timeoutMs", None);
@@ -658,7 +905,11 @@ impl CaseForm {
                 set(req, "retry", number(&self.retry)?);
             }
             if self.follow_redirects != was.follow_redirects {
-                set(req, "followRedirects", self.follow_redirects.then_some(Value::Bool(true)));
+                set(
+                    req,
+                    "followRedirects",
+                    self.follow_redirects.then_some(Value::Bool(true)),
+                );
             }
         }
         Ok(d)
@@ -668,27 +919,45 @@ impl CaseForm {
 impl CaseForm {
     fn write_http(&self, req: &mut Map<String, Value>, was: &CaseForm) -> Result<(), String> {
         if self.method != was.method || !req.contains_key("method") {
-            let m = if self.method.is_empty() { "GET".to_string() } else { self.method.clone() };
+            let m = if self.method.is_empty() {
+                "GET".to_string()
+            } else {
+                self.method.clone()
+            };
             req.insert("method".into(), Value::String(m));
         }
         if self.url != was.url || !req.contains_key("url") {
-            let url = if self.url.trim().is_empty() && !req.contains_key("url") { "{{baseUrl}}/".to_string() } else { self.url.trim().to_string() };
+            let url = if self.url.trim().is_empty() && !req.contains_key("url") {
+                "{{baseUrl}}/".to_string()
+            } else {
+                self.url.trim().to_string()
+            };
             req.insert("url".into(), Value::String(url));
         }
         if self.headers != was.headers {
-            set(req, "headers", (!self.headers.is_empty()).then(|| Value::Object(self.headers.clone())));
+            set(
+                req,
+                "headers",
+                (!self.headers.is_empty()).then(|| Value::Object(self.headers.clone())),
+            );
         }
         if self.query != was.query {
-            set(req, "query", (!self.query.is_empty()).then(|| Value::Object(self.query.clone())));
+            set(
+                req,
+                "query",
+                (!self.query.is_empty()).then(|| Value::Object(self.query.clone())),
+            );
         }
         if self.body != was.body {
             let b = &self.body;
             let v = match b.mode {
                 // raw JSON：合法 JSON 存 {"json"}；不合法则按文本原样发送（界面上有提示）
-                1 if !b.text.trim().is_empty() && b.raw_json => Some(match serde_json::from_str::<Value>(&b.text) {
-                    Ok(v) => json!({ "json": v }),
-                    Err(_) => json!({ "text": b.text }),
-                }),
+                1 if !b.text.trim().is_empty() && b.raw_json => {
+                    Some(match serde_json::from_str::<Value>(&b.text) {
+                        Ok(v) => json!({ "json": v }),
+                        Err(_) => json!({ "text": b.text }),
+                    })
+                }
                 1 if !b.text.trim().is_empty() => Some(json!({ "text": b.text })),
                 2 => Some(json!({ "form": b.form })),
                 3 => Some(json!({ "multipart": b.multipart })),
@@ -702,7 +971,11 @@ impl CaseForm {
     fn write_grpc(&self, req: &mut Map<String, Value>, was: &CaseForm) -> Result<(), String> {
         let (g, w) = (&self.grpc, &was.grpc);
         if g.target != w.target || !req.contains_key("target") {
-            let t = if g.target.trim().is_empty() { "{{grpcTarget}}" } else { g.target.trim() };
+            let t = if g.target.trim().is_empty() {
+                "{{grpcTarget}}"
+            } else {
+                g.target.trim()
+            };
             req.insert("target".into(), Value::String(t.into()));
         }
         if g.method != w.method || !req.contains_key("method") {
@@ -713,17 +986,26 @@ impl CaseForm {
             req.remove("messages");
             let t = g.message.trim();
             if !t.is_empty() {
-                let v: Value = serde_json::from_str(t).map_err(|e| format!("请求消息不是合法 JSON：{e}"))?;
+                let v: Value =
+                    serde_json::from_str(t).map_err(|e| format!("请求消息不是合法 JSON：{e}"))?;
                 match (g.streaming, v) {
-                    (true, Value::Array(items)) => req.insert("messages".into(), Value::Array(items)),
+                    (true, Value::Array(items)) => {
+                        req.insert("messages".into(), Value::Array(items))
+                    }
                     (true, one) => req.insert("messages".into(), Value::Array(vec![one])),
-                    (false, Value::Array(_)) => return Err("单条消息要写成对象；要发多条请打开「多条消息（流式）」".into()),
+                    (false, Value::Array(_)) => {
+                        return Err("单条消息要写成对象；要发多条请打开「多条消息（流式）」".into())
+                    }
                     (false, one) => req.insert("message".into(), one),
                 };
             }
         }
         if g.metadata != w.metadata {
-            set(req, "metadata", (!g.metadata.is_empty()).then(|| Value::Object(g.metadata.clone())));
+            set(
+                req,
+                "metadata",
+                (!g.metadata.is_empty()).then(|| Value::Object(g.metadata.clone())),
+            );
         }
         Ok(())
     }
@@ -731,22 +1013,53 @@ impl CaseForm {
     fn write_ws(&self, req: &mut Map<String, Value>, was: &CaseForm) -> Result<(), String> {
         let (s, w) = (&self.ws, &was.ws);
         if s.url != w.url || !req.contains_key("url") {
-            let u = if s.url.trim().is_empty() { "{{wsBase}}/" } else { s.url.trim() };
+            let u = if s.url.trim().is_empty() {
+                "{{wsBase}}/"
+            } else {
+                s.url.trim()
+            };
             req.insert("url".into(), Value::String(u.into()));
         }
         if s.headers != w.headers {
-            set(req, "headers", (!s.headers.is_empty()).then(|| Value::Object(s.headers.clone())));
+            set(
+                req,
+                "headers",
+                (!s.headers.is_empty()).then(|| Value::Object(s.headers.clone())),
+            );
         }
         if s.query != w.query {
-            set(req, "query", (!s.query.is_empty()).then(|| Value::Object(s.query.clone())));
+            set(
+                req,
+                "query",
+                (!s.query.is_empty()).then(|| Value::Object(s.query.clone())),
+            );
         }
         if s.subprotocols != w.subprotocols {
-            let p: Vec<Value> = s.subprotocols.split([',', '，']).map(str::trim).filter(|x| !x.is_empty()).map(|x| Value::String(x.into())).collect();
-            set(req, "subprotocols", (!p.is_empty()).then_some(Value::Array(p)));
+            let p: Vec<Value> = s
+                .subprotocols
+                .split([',', '，'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| Value::String(x.into()))
+                .collect();
+            set(
+                req,
+                "subprotocols",
+                (!p.is_empty()).then_some(Value::Array(p)),
+            );
         }
         if s.steps != w.steps || (!req.contains_key("steps") && !s.steps.is_empty()) {
-            let steps: Vec<Value> = s.steps.iter().enumerate().map(|(i, st)| st.to_value(i + 1)).collect::<Result<_, _>>()?;
-            set(req, "steps", (!steps.is_empty() || req.contains_key("steps")).then_some(Value::Array(steps)));
+            let steps: Vec<Value> = s
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, st)| st.to_value(i + 1))
+                .collect::<Result<_, _>>()?;
+            set(
+                req,
+                "steps",
+                (!steps.is_empty() || req.contains_key("steps")).then_some(Value::Array(steps)),
+            );
         }
         Ok(())
     }
@@ -763,21 +1076,36 @@ impl CaseForm {
         };
         if s.target != w.target || !req.contains_key(key) {
             let t = s.target.trim();
-            let t = if t.is_empty() && kind == UiKind::Web { "{{webBase}}/" } else { t };
+            let t = if t.is_empty() && kind == UiKind::Web {
+                "{{webBase}}/"
+            } else {
+                t
+            };
             req.insert(key.into(), Value::String(t.into()));
         }
         if kind == UiKind::Desktop {
             if s.window != w.window {
-                set(req, "window", (!s.window.trim().is_empty()).then(|| Value::String(s.window.trim().into())));
+                set(
+                    req,
+                    "window",
+                    (!s.window.trim().is_empty()).then(|| Value::String(s.window.trim().into())),
+                );
             }
             if s.restart != w.restart {
                 set(req, "restart", s.restart.then_some(Value::Bool(true)));
             }
         }
         if kind == UiKind::Android {
-            for (k, now, then) in [("activity", &s.activity, &w.activity), ("apk", &s.apk, &w.apk)] {
+            for (k, now, then) in [
+                ("activity", &s.activity, &w.activity),
+                ("apk", &s.apk, &w.apk),
+            ] {
                 if now != then {
-                    set(req, k, (!now.trim().is_empty()).then(|| Value::String(now.trim().into())));
+                    set(
+                        req,
+                        k,
+                        (!now.trim().is_empty()).then(|| Value::String(now.trim().into())),
+                    );
                 }
             }
             if s.clear_data != w.clear_data {
@@ -794,7 +1122,13 @@ impl CaseForm {
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(i, st)| UiStepForm { raw: if fresh { None } else { st.raw.clone() }, ..st.clone() }.to_value(i + 1, kind))
+                .map(|(i, st)| {
+                    UiStepForm {
+                        raw: if fresh { None } else { st.raw.clone() },
+                        ..st.clone()
+                    }
+                    .to_value(i + 1, kind)
+                })
                 .collect::<Result<_, _>>()?;
             req.insert("steps".into(), Value::Array(steps));
         }
@@ -812,29 +1146,56 @@ pub fn status_value(t: &str, protocol: Protocol) -> Result<Option<Value>, String
     if t.starts_with("{{") && t.ends_with("}}") {
         return Ok(Some(Value::String(t.into())));
     }
-    let parts: Vec<&str> = t.split([',', ' ', '，']).map(str::trim).filter(|x| !x.is_empty()).collect();
-    if matches!(protocol, Protocol::Android | Protocol::Desktop | Protocol::Vnc) {
-        return Err(format!("{} 用例没有状态码：清空它，用步骤里的断言验证界面", protocol.label()));
+    let parts: Vec<&str> = t
+        .split([',', ' ', '，'])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .collect();
+    if matches!(
+        protocol,
+        Protocol::Android | Protocol::Desktop | Protocol::Vnc
+    ) {
+        return Err(format!(
+            "{} 用例没有状态码：清空它，用步骤里的断言验证界面",
+            protocol.label()
+        ));
     }
     if protocol == Protocol::Grpc {
         let names: Vec<String> = parts
             .iter()
-            .map(|p| codebaby_core::config::protocols::parse_grpc_code(p).map(codebaby_core::config::protocols::grpc_code_name))
+            .map(|p| {
+                codebaby_core::config::protocols::parse_grpc_code(p)
+                    .map(codebaby_core::config::protocols::grpc_code_name)
+            })
             .collect::<Option<_>>()
-            .ok_or_else(|| format!("gRPC 状态「{t}」写法不对：写 OK、NOT_FOUND 或 OK, NOT_FOUND"))?;
+            .ok_or_else(|| {
+                format!("gRPC 状态「{t}」写法不对：写 OK、NOT_FOUND 或 OK, NOT_FOUND")
+            })?;
         // 原文写的是数字就保留数字
         if parts.iter().all(|p| p.parse::<u16>().is_ok()) {
             let codes: Vec<u16> = parts.iter().map(|p| p.parse().unwrap()).collect();
-            return Ok(Some(if codes.len() == 1 { json!(codes[0]) } else { json!(codes) }));
+            return Ok(Some(if codes.len() == 1 {
+                json!(codes[0])
+            } else {
+                json!(codes)
+            }));
         }
-        return Ok(Some(if names.len() == 1 { json!(names[0]) } else { json!(names) }));
+        return Ok(Some(if names.len() == 1 {
+            json!(names[0])
+        } else {
+            json!(names)
+        }));
     }
     let codes: Vec<u16> = parts
         .iter()
         .map(|x| x.parse::<u16>().ok().filter(|c| (100..600).contains(c)))
         .collect::<Option<_>>()
         .ok_or_else(|| format!("状态码「{t}」写法不对：写 200、200, 201 或 {{{{status}}}}"))?;
-    Ok(Some(if codes.len() == 1 { json!(codes[0]) } else { json!(codes) }))
+    Ok(Some(if codes.len() == 1 {
+        json!(codes[0])
+    } else {
+        json!(codes)
+    }))
 }
 
 #[cfg(test)]
@@ -909,7 +1270,11 @@ mod tests {
         g.timeout = "2m".into();
         assert_eq!(g.to_doc(&d).unwrap()["android"]["timeout"], "2m");
         g.timeout = "20000".into();
-        assert_eq!(g.to_doc(&d).unwrap()["android"]["timeout"], "20s", "输入数字当毫秒，写成人话");
+        assert_eq!(
+            g.to_doc(&d).unwrap()["android"]["timeout"],
+            "20s",
+            "输入数字当毫秒，写成人话"
+        );
         g.timeout = String::new();
         assert!(g.to_doc(&d).unwrap()["android"].get("timeout").is_none());
         g.timeout = "很久".into();
@@ -921,7 +1286,10 @@ mod tests {
         let mut g = f.clone();
         g.timeout = "8s".into();
         let w = g.to_doc(&old).unwrap();
-        assert_eq!((w["web"].get("timeoutMs"), &w["web"]["timeout"]), (None, &json!("8s")));
+        assert_eq!(
+            (w["web"].get("timeoutMs"), &w["web"]["timeout"]),
+            (None, &json!("8s"))
+        );
         // 接口用例仍是 timeoutMs 毫秒数
         let api = json!({"name": "x", "request": {"method": "GET", "url": "{{baseUrl}}/a", "timeoutMs": 800}});
         let mut g = CaseForm::from_doc(&api);
@@ -944,7 +1312,14 @@ mod tests {
         let mut g = f.clone();
         g.status = "201".into();
         let d = g.to_doc(&base).unwrap();
-        assert_eq!((d["expectStatus"].clone(), d["tests"].clone(), d["post"].clone()), (json!(201), base["tests"].clone(), base["post"].clone()));
+        assert_eq!(
+            (
+                d["expectStatus"].clone(),
+                d["tests"].clone(),
+                d["post"].clone()
+            ),
+            (json!(201), base["tests"].clone(), base["post"].clone())
+        );
         // 新增响应体断言：expect 出现，其余不动
         let mut g = f.clone();
         g.expect_body.insert("code".into(), json!(0));
@@ -954,11 +1329,17 @@ mod tests {
         // 改写 tests：按行拆分
         let mut g = f.clone();
         g.tests = "a === 1\n\n  b === 2 ".into();
-        assert_eq!(g.to_doc(&base).unwrap()["tests"], json!(["a === 1", "b === 2"]));
+        assert_eq!(
+            g.to_doc(&base).unwrap()["tests"],
+            json!(["a === 1", "b === 2"])
+        );
         // 请求体改成非法 JSON：按文本发送；清空：去掉 body
         let mut g = f.clone();
         g.body.text = "{oops".into();
-        assert_eq!(g.to_doc(&base).unwrap()["request"]["body"], json!({"text": "{oops"}));
+        assert_eq!(
+            g.to_doc(&base).unwrap()["request"]["body"],
+            json!({"text": "{oops"})
+        );
         g.body.text = " ".into();
         assert!(g.to_doc(&base).unwrap()["request"].get("body").is_none());
         // 写错的数字 / 状态码：报错，不悄悄丢掉
@@ -974,7 +1355,10 @@ mod tests {
         g.status = "".into();
         assert!(g.to_doc(&base2).unwrap().get("expect").is_none());
         g.status = "200, 201".into();
-        assert_eq!(g.to_doc(&base2).unwrap()["expect"], json!({"status": [200, 201]}));
+        assert_eq!(
+            g.to_doc(&base2).unwrap()["expect"],
+            json!({"status": [200, 201]})
+        );
         for doc in [g.to_doc(&base2).unwrap(), f.to_doc(&base).unwrap()] {
             serde_json::from_value::<codebaby_core::config::TestCase>(doc).unwrap();
         }
@@ -995,7 +1379,9 @@ mod tests {
         g.grpc.target = "{{grpcTarget}}".into();
         g.grpc.method = "shop.v1.OrderService/GetOrder".into();
         g.grpc.message = r#"{"id": "{{id:number}}"}"#.into();
-        g.grpc.metadata.insert("authorization".into(), json!("Bearer {{token}}"));
+        g.grpc
+            .metadata
+            .insert("authorization".into(), json!("Bearer {{token}}"));
         g.status = "OK, NOT_FOUND".into();
         let d = g.to_doc(&base).unwrap();
         assert!(d.get("request").is_none());
@@ -1003,13 +1389,22 @@ mod tests {
             d["grpc"],
             json!({"target": "{{grpcTarget}}", "method": "shop.v1.OrderService/GetOrder", "message": {"id": "{{id:number}}"}, "metadata": {"authorization": "Bearer {{token}}"}, "timeoutMs": 800})
         );
-        assert_eq!(d["expect"], json!({"status": ["OK", "NOT_FOUND"], "body": {"id": 1}}));
-        assert_eq!((d["capture"].clone(), d["tags"].clone()), (base["capture"].clone(), base["tags"].clone()));
+        assert_eq!(
+            d["expect"],
+            json!({"status": ["OK", "NOT_FOUND"], "body": {"id": 1}})
+        );
+        assert_eq!(
+            (d["capture"].clone(), d["tags"].clone()),
+            (base["capture"].clone(), base["tags"].clone())
+        );
         // 多条消息：写 messages
         g.grpc.streaming = true;
         g.grpc.message = r#"[{"sku": "A"}, {"sku": "B"}]"#.into();
         let d = g.to_doc(&base).unwrap();
-        assert_eq!((d["grpc"].get("message"), &d["grpc"]["messages"]), (None, &json!([{"sku": "A"}, {"sku": "B"}])));
+        assert_eq!(
+            (d["grpc"].get("message"), &d["grpc"]["messages"]),
+            (None, &json!([{"sku": "A"}, {"sku": "B"}]))
+        );
         // 写错的状态名：报错
         g.status = "NOTFOUND".into();
         assert!(g.to_doc(&base).is_err());
@@ -1041,7 +1436,10 @@ mod tests {
         });
         let f = CaseForm::from_doc(&base);
         assert_eq!(f.protocol, Protocol::Web);
-        assert_eq!(f.ui.steps.iter().map(|s| s.action).collect::<Vec<_>>(), [UiAction::Fill, UiAction::Click, UiAction::WaitFor]);
+        assert_eq!(
+            f.ui.steps.iter().map(|s| s.action).collect::<Vec<_>>(),
+            [UiAction::Fill, UiAction::Click, UiAction::WaitFor]
+        );
         assert_eq!(f.ui.steps[1].target, r#"{"role":"button","name":"登录"}"#);
         assert_eq!(f.to_doc(&base).unwrap(), base);
         let mut g = f.clone();
@@ -1051,8 +1449,14 @@ mod tests {
         g.ui.steps.push(add);
         g.ui.steps.push(UiStepForm::new(UiAction::Back));
         let d = g.to_doc(&base).unwrap();
-        assert_eq!(d["web"]["steps"][1], json!({"click": {"text": "提交"}, "timeoutMs": 5000}));
-        assert_eq!((&d["web"]["steps"][3], &d["web"]["steps"][4]), (&json!({"press": "Enter"}), &json!({"back": true})));
+        assert_eq!(
+            d["web"]["steps"][1],
+            json!({"click": {"text": "提交"}, "timeoutMs": 5000})
+        );
+        assert_eq!(
+            (&d["web"]["steps"][3], &d["web"]["steps"][4]),
+            (&json!({"press": "Enter"}), &json!({"back": true}))
+        );
         serde_json::from_value::<codebaby_core::config::TestCase>(d).unwrap();
         let mut bad = f.clone();
         bad.ui.steps[0].target = "{oops".into();
@@ -1068,7 +1472,10 @@ mod tests {
         assert!(d.get("web").is_none());
         assert_eq!(d["android"]["app"], "com.example.shop");
         assert_eq!(d["android"]["clearData"], true);
-        assert_eq!(d["android"]["steps"][1], json!({"tap": {"role": "button", "name": "登录"}, "timeoutMs": 5000}));
+        assert_eq!(
+            d["android"]["steps"][1],
+            json!({"tap": {"role": "button", "name": "登录"}, "timeoutMs": 5000})
+        );
         serde_json::from_value::<codebaby_core::config::TestCase>(d).unwrap();
 
         // 切到 Mac 桌面：点击仍写 click，窗口与重启写在 desktop 上
@@ -1080,11 +1487,29 @@ mod tests {
         m.status = String::new();
         let d = m.to_doc(&base).unwrap();
         assert!(d.get("web").is_none());
-        assert_eq!((&d["desktop"]["app"], &d["desktop"]["window"], &d["desktop"]["restart"]), (&json!("TextEdit"), &json!("Untitled"), &json!(true)));
-        assert_eq!(d["desktop"]["steps"][1], json!({"click": {"role": "button", "name": "登录"}, "timeoutMs": 5000}));
+        assert_eq!(
+            (
+                &d["desktop"]["app"],
+                &d["desktop"]["window"],
+                &d["desktop"]["restart"]
+            ),
+            (&json!("TextEdit"), &json!("Untitled"), &json!(true))
+        );
+        assert_eq!(
+            d["desktop"]["steps"][1],
+            json!({"click": {"role": "button", "name": "登录"}, "timeoutMs": 5000})
+        );
         serde_json::from_value::<codebaby_core::config::TestCase>(d.clone()).unwrap();
         let back = CaseForm::from_doc(&d);
-        assert_eq!((back.protocol, back.ui.target.as_str(), back.ui.window.as_str(), back.ui.restart), (Protocol::Desktop, "TextEdit", "Untitled", true));
+        assert_eq!(
+            (
+                back.protocol,
+                back.ui.target.as_str(),
+                back.ui.window.as_str(),
+                back.ui.restart
+            ),
+            (Protocol::Desktop, "TextEdit", "Untitled", true)
+        );
     }
 
     /// 人话时长：`"3s-8s"` / `"2.5s"` / `"timeout": "15s"` 读出来是原文，改动后仍写成原文，不被换成毫秒数
@@ -1097,8 +1522,20 @@ mod tests {
             {"tap": {"ocr": "11-28"}, "timeout": "15s"},
             {"repeat": {"for": "forever", "cycle": {"date": ["11-28", "11-29"]}, "steps": [{"wait": "1s"}]}}
         ]);
-        let forms: Vec<UiStepForm> = steps.as_array().unwrap().iter().map(|v| UiStepForm::from_value(v, UiKind::Android)).collect();
-        assert_eq!((forms[0].target.as_str(), forms[1].target.as_str(), forms[2].timeout.as_str()), ("3s-8s", "2.5s", "15s"));
+        let forms: Vec<UiStepForm> = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| UiStepForm::from_value(v, UiKind::Android))
+            .collect();
+        assert_eq!(
+            (
+                forms[0].target.as_str(),
+                forms[1].target.as_str(),
+                forms[2].timeout.as_str()
+            ),
+            ("3s-8s", "2.5s", "15s")
+        );
         assert!(forms[3].target.contains("\"cycle\""), "{}", forms[3].target);
         for (f, v) in forms.iter().zip(steps.as_array().unwrap()) {
             assert_eq!(&f.to_value(1, UiKind::Android).unwrap(), v, "没改原样写回");
@@ -1106,17 +1543,32 @@ mod tests {
         // 改成别的人话时长：按文字写回；毫秒数仍写 timeoutMs
         let mut w = forms[0].clone();
         w.target = "1s~2s".into();
-        assert_eq!(w.to_value(1, UiKind::Android).unwrap(), json!({"wait": "1s~2s"}));
+        assert_eq!(
+            w.to_value(1, UiKind::Android).unwrap(),
+            json!({"wait": "1s~2s"})
+        );
         let mut t = forms[2].clone();
         t.timeout = "2m".into();
-        assert_eq!(t.to_value(1, UiKind::Android).unwrap(), json!({"tap": {"ocr": "11-28"}, "timeout": "2m"}));
+        assert_eq!(
+            t.to_value(1, UiKind::Android).unwrap(),
+            json!({"tap": {"ocr": "11-28"}, "timeout": "2m"})
+        );
         t.timeout = "5000".into();
-        assert_eq!(t.to_value(1, UiKind::Android).unwrap(), json!({"tap": {"ocr": "11-28"}, "timeoutMs": 5000}));
+        assert_eq!(
+            t.to_value(1, UiKind::Android).unwrap(),
+            json!({"tap": {"ocr": "11-28"}, "timeoutMs": 5000})
+        );
         // 写错报第几步
         w.target = "三秒".into();
-        assert!(w.to_value(4, UiKind::Android).unwrap_err().contains("第 4 步"));
+        assert!(w
+            .to_value(4, UiKind::Android)
+            .unwrap_err()
+            .contains("第 4 步"));
         t.timeout = "很久".into();
-        assert!(t.to_value(2, UiKind::Android).unwrap_err().contains("第 2 步"));
+        assert!(t
+            .to_value(2, UiKind::Android)
+            .unwrap_err()
+            .contains("第 2 步"));
     }
 
     /// 循环 / 条件 / 随机等待 / 通知：读出来是文本、没改原样写回，改了按动作写；写错报第几步
@@ -1130,30 +1582,64 @@ mod tests {
             {"wait": {"min": 1, "max": 2}},
             {"wait": 500}
         ]);
-        let forms: Vec<UiStepForm> = steps.as_array().unwrap().iter().map(|v| UiStepForm::from_value(v, UiKind::Android)).collect();
-        assert_eq!(forms.iter().map(|f| f.action).collect::<Vec<_>>(), [UiAction::Repeat, UiAction::If, UiAction::Notify, UiAction::Wait, UiAction::Wait]);
+        let forms: Vec<UiStepForm> = steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| UiStepForm::from_value(v, UiKind::Android))
+            .collect();
+        assert_eq!(
+            forms.iter().map(|f| f.action).collect::<Vec<_>>(),
+            [
+                UiAction::Repeat,
+                UiAction::If,
+                UiAction::Notify,
+                UiAction::Wait,
+                UiAction::Wait
+            ]
+        );
         // 文本：repeat / if 是整个对象，notify 带 webhook 时是对象、只有文字时是文字本身，wait 是毫秒数或区间对象
-        assert!(forms[0].target.starts_with('{') && forms[0].target.contains("\"times\":5"), "{}", forms[0].target);
+        assert!(
+            forms[0].target.starts_with('{') && forms[0].target.contains("\"times\":5"),
+            "{}",
+            forms[0].target
+        );
         assert!(forms[2].target.starts_with('{') && forms[2].optional);
         let range: Value = serde_json::from_str(&forms[3].target).unwrap();
         assert_eq!(range, json!({"min": 1, "max": 2}));
         assert_eq!(forms[4].target, "500");
         for (f, v) in forms.iter().zip(steps.as_array().unwrap()) {
-            assert_eq!(&f.to_value(1, UiKind::Android).unwrap(), v, "没改应当原样写回");
+            assert_eq!(
+                &f.to_value(1, UiKind::Android).unwrap(),
+                v,
+                "没改应当原样写回"
+            );
         }
         // 改一下（让 raw 不再相等）：按动作重新生成
         let mut f = forms[0].clone();
         f.target = r#"{"times": 3, "steps": [{"wait": 1000}]}"#.into();
-        assert_eq!(f.to_value(1, UiKind::Android).unwrap(), json!({"repeat": {"times": 3, "steps": [{"wait": 1000}]}}));
+        assert_eq!(
+            f.to_value(1, UiKind::Android).unwrap(),
+            json!({"repeat": {"times": 3, "steps": [{"wait": 1000}]}})
+        );
         let mut e = UiStepForm::new(UiAction::Notify);
         e.target = "有号了".into();
-        assert_eq!(e.to_value(1, UiKind::Web).unwrap(), json!({"notify": "有号了"}));
+        assert_eq!(
+            e.to_value(1, UiKind::Web).unwrap(),
+            json!({"notify": "有号了"})
+        );
         e.target = r#"{"message": "x", "webhook": "https://h.example/x"}"#.into();
         e.optional = true;
-        assert_eq!(e.to_value(1, UiKind::Web).unwrap(), json!({"notify": {"message": "x", "webhook": "https://h.example/x"}, "optional": true}));
+        assert_eq!(
+            e.to_value(1, UiKind::Web).unwrap(),
+            json!({"notify": {"message": "x", "webhook": "https://h.example/x"}, "optional": true})
+        );
         let mut w = UiStepForm::new(UiAction::Wait);
         w.target = r#"{"min": 3000, "max": 8000}"#.into();
-        assert_eq!(w.to_value(1, UiKind::Web).unwrap(), json!({"wait": {"min": 3000, "max": 8000}}));
+        assert_eq!(
+            w.to_value(1, UiKind::Web).unwrap(),
+            json!({"wait": {"min": 3000, "max": 8000}})
+        );
         // 新建时的默认内容本身是合法写法
         for a in [UiAction::Repeat, UiAction::If, UiAction::Wait] {
             let v = UiStepForm::new(a).to_value(1, UiKind::Web).unwrap();
@@ -1190,8 +1676,22 @@ mod tests {
             "expect": {"status": 101}
         });
         let f = CaseForm::from_doc(&base);
-        assert_eq!(f.ws.steps.iter().map(|s| s.action).collect::<Vec<_>>(), [WsAction::Receive, WsAction::Send, WsAction::Wait, WsAction::Close]);
-        assert_eq!((f.ws.steps[0].capture.as_str(), f.ws.steps[3].content.as_str()), ("sid=sid", "4000"));
+        assert_eq!(
+            f.ws.steps.iter().map(|s| s.action).collect::<Vec<_>>(),
+            [
+                WsAction::Receive,
+                WsAction::Send,
+                WsAction::Wait,
+                WsAction::Close
+            ]
+        );
+        assert_eq!(
+            (
+                f.ws.steps[0].capture.as_str(),
+                f.ws.steps[3].content.as_str()
+            ),
+            ("sid=sid", "4000")
+        );
         let mut g = f.clone();
         g.ws.steps[1].content = "ping".into();
         g.ws.steps[2].action = WsAction::WaitFor;

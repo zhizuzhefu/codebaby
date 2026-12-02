@@ -43,7 +43,10 @@ impl<'a> Search<'a> {
             text: loc.ocr.as_deref()?,
             exact: loc.exact.unwrap_or(false),
             fuzzy: loc.fuzzy.unwrap_or(0) as usize,
-            min_confidence: loc.min_confidence.map(|c| c as f32).unwrap_or(DEFAULT_MIN_CONFIDENCE),
+            min_confidence: loc
+                .min_confidence
+                .map(|c| c as f32)
+                .unwrap_or(DEFAULT_MIN_CONFIDENCE),
             row: loc.row.as_deref(),
         })
     }
@@ -88,7 +91,11 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     for (i, ca) in a.iter().enumerate() {
         let mut cur = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
-            cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+            cur.push(
+                (prev[j] + usize::from(ca != cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
         }
         prev = cur;
     }
@@ -105,7 +112,11 @@ pub fn find_spans(text: &str, want: &str, exact: bool, fuzzy: usize) -> Vec<(usi
     let total = text.chars().count();
     if exact {
         let d = levenshtein(&nt, &nw);
-        return if d <= fuzzy { vec![(0, total, d)] } else { vec![] };
+        return if d <= fuzzy {
+            vec![(0, total, d)]
+        } else {
+            vec![]
+        };
     }
     let m = nw.len();
     let span = |s: usize, l: usize, d: usize| (map[s], map[s + l - 1] + 1, d);
@@ -152,7 +163,12 @@ fn union(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
     rects.reduce(|a, b| {
         let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
         let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
-        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
     })
 }
 
@@ -164,11 +180,20 @@ pub fn span_rect(line: &Line, start: usize, end: usize) -> Rect {
             return r;
         }
     }
-    let weights: Vec<f64> = line.text.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).collect();
+    let weights: Vec<f64> = line
+        .text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+        .collect();
     let total: f64 = weights.iter().sum::<f64>().max(1e-9);
     let before: f64 = weights[..start].iter().sum();
     let inside: f64 = weights[start..end].iter().sum();
-    Rect { x: line.rect.x + line.rect.w * before / total, y: line.rect.y, w: line.rect.w * inside / total, h: line.rect.h }
+    Rect {
+        x: line.rect.x + line.rect.w * before / total,
+        y: line.rect.y,
+        w: line.rect.w * inside / total,
+        h: line.rect.h,
+    }
 }
 
 /// 同一横排的纵向范围：行锚点上下各放宽 30% 行高（卡片里文字的基线并不严格对齐）
@@ -187,7 +212,12 @@ fn same_row(a: &Rect, b: &Rect) -> bool {
 
 /// 在识别结果里找：按阅读顺序返回全部命中
 pub fn search(frame: &Frame, q: &Search) -> Vec<Hit> {
-    let lines: Vec<(usize, &Line)> = frame.lines.iter().enumerate().filter(|(_, l)| l.confidence >= q.min_confidence).collect();
+    let lines: Vec<(usize, &Line)> = frame
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.confidence >= q.min_confidence)
+        .collect();
     // 同一横排：先找行锚点，命中必须落在某个锚点所在的横排里
     let bands: Option<Vec<(f64, f64)>> = q.row.map(|r| {
         lines
@@ -212,7 +242,13 @@ pub fn search(frame: &Frame, q: &Search) -> Vec<Hit> {
         for (s, e, _) in find_spans(&l.text, q.text, q.exact, q.fuzzy) {
             let rect = span_rect(l, s, e);
             if in_row(&rect) {
-                hits.push(Hit { line: *i, rect, text: l.text.clone(), matched: l.text.chars().skip(s).take(e - s).collect(), confidence: l.confidence });
+                hits.push(Hit {
+                    line: *i,
+                    rect,
+                    text: l.text.clone(),
+                    matched: l.text.chars().skip(s).take(e - s).collect(),
+                    confidence: l.confidence,
+                });
             }
         }
     }
@@ -233,8 +269,17 @@ fn all_text(lines: &[(usize, &Line)], in_row: &dyn Fn(&Rect) -> bool) -> Option<
         prev = Some(&l.rect);
     }
     let rect = union(picked.iter().map(|(_, l)| l.rect))?;
-    let confidence = picked.iter().map(|(_, l)| l.confidence).fold(1.0_f32, f32::min);
-    Some(Hit { line: first.0, rect, text: text.clone(), matched: text, confidence })
+    let confidence = picked
+        .iter()
+        .map(|(_, l)| l.confidence)
+        .fold(1.0_f32, f32::min);
+    Some(Hit {
+        line: first.0,
+        rect,
+        text: text.clone(),
+        matched: text,
+        confidence,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,8 +289,16 @@ fn all_text(lines: &[(usize, &Line)], in_row: &dyn Fn(&Rect) -> bool) -> Option<
 /// 把命中换算成各驱动通用的元素：坐标从截图像素换回驱动自己的坐标系（`scale` = 坐标到图片像素的倍数）
 pub fn element_of(hit: &Hit, scale: f64, frame: &Frame) -> Element {
     let s = if scale > 0.0 { scale } else { 1.0 };
-    let rect = Rect { x: hit.rect.x / s, y: hit.rect.y / s, w: hit.rect.w / s, h: hit.rect.h / s };
-    let inside = hit.rect.x + hit.rect.w > 0.0 && hit.rect.y + hit.rect.h > 0.0 && hit.rect.x < frame.width as f64 && hit.rect.y < frame.height as f64;
+    let rect = Rect {
+        x: hit.rect.x / s,
+        y: hit.rect.y / s,
+        w: hit.rect.w / s,
+        h: hit.rect.h / s,
+    };
+    let inside = hit.rect.x + hit.rect.w > 0.0
+        && hit.rect.y + hit.rect.h > 0.0
+        && hit.rect.x < frame.width as f64
+        && hit.rect.y < frame.height as f64;
     Element {
         handle: usize::MAX,
         rect,
@@ -255,7 +308,14 @@ pub fn element_of(hit: &Hit, scale: f64, frame: &Frame) -> Element {
         editable: true,
         text: hit.text.clone(),
         value: Some(hit.text.clone()),
-        tag: format!("屏幕文字「{}」", hit.matched.chars().take(30).collect::<String>().replace('\n', " ")),
+        tag: format!(
+            "屏幕文字「{}」",
+            hit.matched
+                .chars()
+                .take(30)
+                .collect::<String>()
+                .replace('\n', " ")
+        ),
         visual: true,
         confidence: Some(hit.confidence),
         ..Default::default()
@@ -271,7 +331,10 @@ thread_local! {
 
 /// 取走最近一次识别用的截图（超过 `max_age` 的不要：画面可能已经变了）
 pub fn take_fresh_shot(max_age: std::time::Duration) -> Option<super::ui::Shot> {
-    LAST_SHOT.with(|s| s.borrow_mut().take()).filter(|(t, _)| t.elapsed() <= max_age).map(|(_, s)| s)
+    LAST_SHOT
+        .with(|s| s.borrow_mut().take())
+        .filter(|(t, _)| t.elapsed() <= max_age)
+        .map(|(_, s)| s)
 }
 
 /// 最近一次 OCR 查找的摘要，取走即清空
@@ -288,8 +351,14 @@ fn summarize(frame: &Frame, hits: &[Hit], whole: bool) -> String {
         return format!("识别到 {} 行文字", frame.lines.len());
     }
     if !hits.is_empty() {
-        let (lo, hi) = hits.iter().fold((1.0_f32, 0.0_f32), |(lo, hi), h| (lo.min(h.confidence), hi.max(h.confidence)));
-        return if (hi - lo).abs() < 0.005 { format!("OCR 命中 {} 处（置信度 {hi:.2}）", hits.len()) } else { format!("OCR 命中 {} 处（置信度 {lo:.2}～{hi:.2}）", hits.len()) };
+        let (lo, hi) = hits.iter().fold((1.0_f32, 0.0_f32), |(lo, hi), h| {
+            (lo.min(h.confidence), hi.max(h.confidence))
+        });
+        return if (hi - lo).abs() < 0.005 {
+            format!("OCR 命中 {} 处（置信度 {hi:.2}）", hits.len())
+        } else {
+            format!("OCR 命中 {} 处（置信度 {lo:.2}～{hi:.2}）", hits.len())
+        };
     }
     let mut seen: Vec<&str> = vec![];
     for l in &frame.lines {
@@ -309,19 +378,32 @@ fn summarize(frame: &Frame, hits: &[Hit], whole: bool) -> String {
         shown.push_str(t);
         count += 1;
     }
-    format!("屏幕上识别到 {} 行文字：{shown}{}", frame.lines.len(), if count < seen.len() { "…" } else { "" })
+    format!(
+        "屏幕上识别到 {} 行文字：{shown}{}",
+        frame.lines.len(),
+        if count < seen.len() { "…" } else { "" }
+    )
 }
 
 /// 截图 → 识别 → 按定位找，返回命中的元素（驱动无关：Web / Android / Mac 桌面共用）
 pub fn find(d: &mut dyn UiDriver, loc: &Locator) -> Result<Vec<Element>> {
-    let Some(q) = Search::from_locator(loc) else { return Ok(vec![]) };
+    let Some(q) = Search::from_locator(loc) else {
+        return Ok(vec![]);
+    };
     let shot = d.screenshot_for_ocr()?;
-    let region = loc.region.as_ref().map(|r| r.rect().map_err(|e| anyhow::anyhow!(e))).transpose()?;
+    let region = loc
+        .region
+        .as_ref()
+        .map(|r| r.rect().map_err(|e| anyhow::anyhow!(e)))
+        .transpose()?;
     let frame = ocr::recognize(&shot.bytes, region.as_ref(), &ocr::languages())?;
     let hits = search(&frame, &q);
     let note = summarize(&frame, &hits, q.text.trim() == "*");
     NOTE.with(|n| *n.borrow_mut() = Some(note));
-    let elements = hits.iter().map(|h| element_of(h, shot.scale, &frame)).collect();
+    let elements = hits
+        .iter()
+        .map(|h| element_of(h, shot.scale, &frame))
+        .collect();
     LAST_SHOT.with(|s| *s.borrow_mut() = Some((std::time::Instant::now(), shot)));
     Ok(elements)
 }
@@ -336,20 +418,38 @@ mod tests {
 
     /// 没有逐字位置的行（按字宽估算）
     fn line(text: &str, rect: Rect, confidence: f32) -> Line {
-        Line { text: text.into(), rect, confidence, glyphs: vec![] }
+        Line {
+            text: text.into(),
+            rect,
+            confidence,
+            glyphs: vec![],
+        }
     }
 
     fn frame(lines: Vec<Line>) -> Frame {
-        Frame { width: 1080, height: 2400, lines }
+        Frame {
+            width: 1080,
+            height: 2400,
+            lines,
+        }
     }
 
     fn q(text: &str) -> Search<'_> {
-        Search { text, exact: false, fuzzy: 0, min_confidence: DEFAULT_MIN_CONFIDENCE, row: None }
+        Search {
+            text,
+            exact: false,
+            fuzzy: 0,
+            min_confidence: DEFAULT_MIN_CONFIDENCE,
+            row: None,
+        }
     }
 
     #[test]
     fn normalizes_whitespace_width_and_case() {
-        assert_eq!(normalize("挂号费： ￥ 80").0.iter().collect::<String>(), "挂号费:¥80");
+        assert_eq!(
+            normalize("挂号费： ￥ 80").0.iter().collect::<String>(),
+            "挂号费:¥80"
+        );
         assert_eq!(normalize("Sign  In").0.iter().collect::<String>(), "signin");
         assert_eq!(normalize("11–24").0.iter().collect::<String>(), "11-24");
         // 映射回原文的字符序号：空白被丢弃，后面的字符序号照原文
@@ -360,9 +460,15 @@ mod tests {
     #[test]
     fn finds_all_occurrences_and_maps_back_to_original_chars() {
         // 一行里出现两次
-        assert_eq!(find_spans("已约满 已约满", "已约满", false, 0), vec![(0, 3, 0), (4, 7, 0)]);
+        assert_eq!(
+            find_spans("已约满 已约满", "已约满", false, 0),
+            vec![(0, 3, 0), (4, 7, 0)]
+        );
         // 包含 / 完全相等
-        assert_eq!(find_spans("王媛媛 主任医师", "主任医师", false, 0), vec![(4, 8, 0)]);
+        assert_eq!(
+            find_spans("王媛媛 主任医师", "主任医师", false, 0),
+            vec![(4, 8, 0)]
+        );
         assert!(find_spans("王媛媛 主任医师", "主任医师", true, 0).is_empty());
         assert_eq!(find_spans("已 约 满", "已约满", true, 0), vec![(0, 5, 0)]);
         assert!(find_spans("其他院区号源查看", "已约满", false, 0).is_empty());
@@ -373,9 +479,15 @@ mod tests {
     #[test]
     fn fuzzy_tolerates_misrecognized_characters_only_when_asked() {
         assert!(find_spans("己约满", "已约满", false, 0).is_empty());
-        assert_eq!(find_spans("11-24 己约满", "已约满", false, 1), vec![(6, 9, 1)]);
+        assert_eq!(
+            find_spans("11-24 己约满", "已约满", false, 1),
+            vec![(6, 9, 1)]
+        );
         // 有完全相同的就不再做模糊匹配
-        assert_eq!(find_spans("己约满 已约满", "已约满", false, 1), vec![(4, 7, 0)]);
+        assert_eq!(
+            find_spans("己约满 已约满", "已约满", false, 1),
+            vec![(4, 7, 0)]
+        );
         // 相差太多
         assert!(find_spans("未放号", "已约满", false, 1).is_empty());
         // exact + fuzzy：整行允许相差 n 个字
@@ -385,12 +497,24 @@ mod tests {
     #[test]
     fn span_rect_uses_glyph_boxes_or_estimates_by_width() {
         // 有逐字位置：合并命中那几个字
-        let l = Line { text: "ab已".into(), rect: r(0.0, 10.0, 90.0, 20.0), confidence: 1.0, glyphs: vec![r(0.0, 10.0, 20.0, 20.0), r(20.0, 10.0, 20.0, 20.0), r(50.0, 11.0, 40.0, 18.0)] };
+        let l = Line {
+            text: "ab已".into(),
+            rect: r(0.0, 10.0, 90.0, 20.0),
+            confidence: 1.0,
+            glyphs: vec![
+                r(0.0, 10.0, 20.0, 20.0),
+                r(20.0, 10.0, 20.0, 20.0),
+                r(50.0, 11.0, 40.0, 18.0),
+            ],
+        };
         assert_eq!(span_rect(&l, 1, 3), r(20.0, 10.0, 70.0, 20.0));
         // 没有：按字宽估算，汉字权重 1、其他 0.55
         let l = line("ab已约", r(0.0, 0.0, 310.0, 40.0), 1.0);
         let x = span_rect(&l, 2, 4);
-        assert!((x.x - 110.0).abs() < 1e-6 && (x.w - 200.0).abs() < 1e-6, "{x:?}");
+        assert!(
+            (x.x - 110.0).abs() < 1e-6 && (x.w - 200.0).abs() < 1e-6,
+            "{x:?}"
+        );
     }
 
     #[test]
@@ -407,7 +531,10 @@ mod tests {
         assert_eq!(hits[0].rect.x, 70.0);
         assert_eq!(hits[1].rect.x, 258.0);
         // 调低门槛就都能看到
-        let low = Search { min_confidence: 0.1, ..q("已约满") };
+        let low = Search {
+            min_confidence: 0.1,
+            ..q("已约满")
+        };
         assert_eq!(search(&f, &low).len(), 3);
     }
 
@@ -421,14 +548,31 @@ mod tests {
             line("贾维茜 主治医师", r(240.0, 883.0, 331.0, 52.0), 1.0),
             line("预约", r(878.0, 883.0, 132.0, 45.0), 1.0),
         ]);
-        let on_first = Search { row: Some("王媛媛"), ..q("已约满") };
+        let on_first = Search {
+            row: Some("王媛媛"),
+            ..q("已约满")
+        };
         let hits = search(&f, &on_first);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rect.y, 610.0);
         // 第二张卡片那一行没有「已约满」
-        assert!(search(&f, &Search { row: Some("贾维茜"), ..q("已约满") }).is_empty());
+        assert!(search(
+            &f,
+            &Search {
+                row: Some("贾维茜"),
+                ..q("已约满")
+            }
+        )
+        .is_empty());
         // 找不到锚点 = 没有命中，不报错（页面可能还在加载）
-        assert!(search(&f, &Search { row: Some("不存在的人"), ..q("已约满") }).is_empty());
+        assert!(search(
+            &f,
+            &Search {
+                row: Some("不存在的人"),
+                ..q("已约满")
+            }
+        )
+        .is_empty());
     }
 
     #[test]
@@ -444,7 +588,13 @@ mod tests {
         assert_eq!(hits[0].text, "挂号费： ¥80 其他院区号源查看\n已约满");
         assert_eq!(hits[0].rect, r(240.0, 698.0, 774.0, 251.0));
         // 加 row：只取同一横排
-        let one = search(&f, &Search { row: Some("挂号费"), ..q("*") });
+        let one = search(
+            &f,
+            &Search {
+                row: Some("挂号费"),
+                ..q("*")
+            },
+        );
         assert_eq!(one[0].text, "挂号费： ¥80 其他院区号源查看");
         // 什么都没识别到
         assert!(search(&frame(vec![]), &q("*")).is_empty());

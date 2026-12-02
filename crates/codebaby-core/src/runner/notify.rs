@@ -16,9 +16,17 @@ pub struct NotifyOutcome {
     pub error: Option<String>,
 }
 
-pub fn send(message: &str, webhook: Option<&str>, project_root: &Path, proxy: &crate::engine::proxy::ProxyPolicy) -> NotifyOutcome {
+pub fn send(
+    message: &str,
+    webhook: Option<&str>,
+    project_root: &Path,
+    proxy: &crate::engine::proxy::ProxyPolicy,
+) -> NotifyOutcome {
     let msg: String = message.trim().chars().take(MAX_CHARS).collect();
-    let mut out = NotifyOutcome { done: vec![], error: None };
+    let mut out = NotifyOutcome {
+        done: vec![],
+        error: None,
+    };
     if msg.is_empty() {
         out.error = Some("notify 要写通知内容".into());
         return out;
@@ -43,7 +51,10 @@ fn append_log(root: &Path, msg: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = crate::history::state_dir(root);
     std::fs::create_dir_all(&dir)?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("alerts.log"))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("alerts.log"))?;
     writeln!(f, "{} {}", local_time(), msg.replace('\n', " "))
 }
 
@@ -55,7 +66,15 @@ fn local_time() -> String {
         // SAFETY: localtime_r 只写入我们提供的 tm
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         if !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-            return format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
         }
     }
     format!("{}", crate::history::now_ms() / 1000)
@@ -69,8 +88,8 @@ fn desktop_notification(msg: &str) -> bool {
     use objc2::runtime::Bool;
     use objc2_foundation::{NSBundle, NSError, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
-        UNUserNotificationCenter,
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNNotificationSound, UNUserNotificationCenter,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -81,7 +100,11 @@ fn desktop_notification(msg: &str) -> bool {
         }
 
         static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = format!("codebaby-{}-{}", crate::history::now_ms(), SEQ.fetch_add(1, Ordering::Relaxed));
+        let id = format!(
+            "codebaby-{}-{}",
+            crate::history::now_ms(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let body = msg.to_string();
 
         let center = UNUserNotificationCenter::currentNotificationCenter();
@@ -117,7 +140,14 @@ fn desktop_notification(msg: &str) -> bool {
 
     let mut c = Command::new("notify-send");
     c.args(["codebaby", msg]);
-    let Ok(mut child) = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let Ok(mut child) = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
@@ -137,7 +167,11 @@ fn desktop_notification(_msg: &str) -> bool {
     false
 }
 
-fn post_webhook(url: &str, msg: &str, proxy: &crate::engine::proxy::ProxyPolicy) -> Result<(), String> {
+fn post_webhook(
+    url: &str,
+    msg: &str,
+    proxy: &crate::engine::proxy::ProxyPolicy,
+) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("webhook 要以 http:// 或 https:// 开头：{url}"));
     }
@@ -154,7 +188,10 @@ fn post_webhook(url: &str, msg: &str, proxy: &crate::engine::proxy::ProxyPolicy)
     match CurlTransport::new().execute(&req) {
         Ok(r) if (200..300).contains(&r.status) => Ok(()),
         Ok(r) if r.status > 0 => Err(format!("webhook 返回 HTTP {}", r.status)),
-        Ok(r) => Err(format!("webhook 发送失败：{}", r.transport_error.unwrap_or_else(|| "连不上".into()))),
+        Ok(r) => Err(format!(
+            "webhook 发送失败：{}",
+            r.transport_error.unwrap_or_else(|| "连不上".into())
+        )),
         Err(e) => Err(format!("webhook 发送失败：{e:#}")),
     }
 }
@@ -168,10 +205,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proxy = crate::engine::proxy::ProxyPolicy::default();
         let r = send("11-28 有号\n第二行", None, dir.path(), &proxy);
-        assert!(r.error.is_none() && r.done.contains(&"alerts.log"), "{:?}", r.done);
+        assert!(
+            r.error.is_none() && r.done.contains(&"alerts.log"),
+            "{:?}",
+            r.done
+        );
         let log = std::fs::read_to_string(dir.path().join(".codebaby/alerts.log")).unwrap();
-        assert!(log.trim_end().ends_with("11-28 有号 第二行") && log.lines().count() == 1, "{log}");
-        assert!(send("  ", None, dir.path(), &proxy).error.unwrap().contains("通知内容"));
-        assert!(send("x", Some("ftp://a/b"), dir.path(), &proxy).error.unwrap().contains("http"));
+        assert!(
+            log.trim_end().ends_with("11-28 有号 第二行") && log.lines().count() == 1,
+            "{log}"
+        );
+        assert!(send("  ", None, dir.path(), &proxy)
+            .error
+            .unwrap()
+            .contains("通知内容"));
+        assert!(send("x", Some("ftp://a/b"), dir.path(), &proxy)
+            .error
+            .unwrap()
+            .contains("http"));
     }
 }

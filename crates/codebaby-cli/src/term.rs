@@ -51,7 +51,12 @@ fn pad_dw(s: &str, w: usize) -> String {
 /// 批量渲染结果表（收集后统一打印，保证列对齐）：
 /// mark | 用例名(动态宽) | METHOD | URL(path 完整,超长剥 query) | 状态 | 耗时
 pub fn print_results(results: &[CaseResult], verbose: bool) {
-    let name_w = results.iter().map(|r| display_width(&r.name)).max().unwrap_or(0).max(4);
+    let name_w = results
+        .iter()
+        .map(|r| display_width(&r.name))
+        .max()
+        .unwrap_or(0)
+        .max(4);
     let urls: Vec<String> = results.iter().map(|r| display_url(&r.url)).collect();
     let url_w = urls.iter().map(|u| display_width(u)).max().unwrap_or(3);
 
@@ -67,7 +72,9 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
         };
 
         if r.skipped {
-            println!("{YELLOW}⇣{RESET} {name} {DIM}{method}{RESET} {url_disp} {YELLOW}skipped{RESET}");
+            println!(
+                "{YELLOW}⇣{RESET} {name} {DIM}{method}{RESET} {url_disp} {YELLOW}skipped{RESET}"
+            );
             continue;
         }
 
@@ -97,7 +104,10 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
         if let Some(e) = &r.error {
             println!("    {RED}↳ {e}{RESET}");
         }
-        let evidence = r.response_snapshot.as_ref().and_then(|s| s.evidence.as_ref());
+        let evidence = r
+            .response_snapshot
+            .as_ref()
+            .and_then(|s| s.evidence.as_ref());
         if let (Some(ev), true) = (evidence, verbose) {
             print_ui_steps(ev, "    ");
         }
@@ -121,7 +131,14 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
                 println!("    {DIM}失败截图 {}/{shot}{RESET}", ev.dir);
             }
             if !ev.artifacts.is_empty() {
-                println!("    {DIM}失败现场 {}{RESET}", ev.artifacts.iter().map(|a| format!("{}（{}）", a.file, a.label)).collect::<Vec<_>>().join("  "));
+                println!(
+                    "    {DIM}失败现场 {}{RESET}",
+                    ev.artifacts
+                        .iter()
+                        .map(|a| format!("{}（{}）", a.file, a.label))
+                        .collect::<Vec<_>>()
+                        .join("  ")
+                );
             }
         }
     }
@@ -136,10 +153,21 @@ pub fn print_ui_steps(ev: &codebaby_core::engine::ui::UiEvidence, indent: &str) 
             UiStepStatus::Failed => ("✘", RED),
             UiStepStatus::Skipped => ("⇣", YELLOW),
         };
-        let shot = s.screenshot.as_deref().map(|f| format!("  {DIM}{f}{RESET}")).unwrap_or_default();
-        println!("{indent}{color}{mark}{RESET} {DIM}#{}{RESET} {}  {DIM}{}ms{RESET}{shot}", s.index, s.title, s.duration_ms);
+        let shot = s
+            .screenshot
+            .as_deref()
+            .map(|f| format!("  {DIM}{f}{RESET}"))
+            .unwrap_or_default();
+        println!(
+            "{indent}{color}{mark}{RESET} {DIM}#{}{RESET} {}  {DIM}{}ms{RESET}{shot}",
+            s.index, s.title, s.duration_ms
+        );
         if let Some(d) = &s.detail {
-            let c = if s.status == UiStepStatus::Failed { RED } else { DIM };
+            let c = if s.status == UiStepStatus::Failed {
+                RED
+            } else {
+                DIM
+            };
             println!("{indent}    {c}↳ {}{RESET}", d.replace('\n', " "));
         }
     }
@@ -167,7 +195,12 @@ pub fn print_summary(results: &[CaseResult], compare: Option<&Comparison>) {
     let dirs: Vec<String> = results
         .iter()
         .filter_map(|r| r.response_snapshot.as_ref()?.evidence.as_ref())
-        .map(|e| e.dir.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_else(|| e.dir.clone()))
+        .map(|e| {
+            e.dir
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_else(|| e.dir.clone())
+        })
         .fold(vec![], |mut acc, d| {
             if !acc.contains(&d) {
                 acc.push(d);
@@ -175,8 +208,15 @@ pub fn print_summary(results: &[CaseResult], compare: Option<&Comparison>) {
             acc
         });
     if !dirs.is_empty() {
-        let shots: usize = results.iter().filter_map(|r| r.response_snapshot.as_ref()?.evidence.as_ref()).map(|e| e.steps.iter().filter(|s| s.screenshot.is_some()).count()).sum();
-        println!("{DIM}截图证据 {shots} 张：{}（-v 列出每一步；--report html 生成带截图的报告）{RESET}", dirs.join("  "));
+        let shots: usize = results
+            .iter()
+            .filter_map(|r| r.response_snapshot.as_ref()?.evidence.as_ref())
+            .map(|e| e.steps.iter().filter(|s| s.screenshot.is_some()).count())
+            .sum();
+        println!(
+            "{DIM}截图证据 {shots} 张：{}（-v 列出每一步；--report html 生成带截图的报告）{RESET}",
+            dirs.join("  ")
+        );
     }
     if let Some(target) = unreachable_service(results) {
         println!("{YELLOW}所有失败的用例都连不上 {target}：被测服务没启动，或环境里的 baseUrl 不对。{RESET}");
@@ -189,7 +229,16 @@ pub fn print_summary(results: &[CaseResult], compare: Option<&Comparison>) {
 
 /// 失败的用例（至少两个）全都是「连不上同一个 主机:端口」→ 返回它。这时逐个看报错没有意义，一句话告诉怎么办
 fn unreachable_service(results: &[CaseResult]) -> Option<String> {
-    let mut targets = results.iter().filter(|r| !r.passed() && !r.skipped).map(|r| r.error.as_deref().and_then(|e| e.strip_prefix("连不上 ")).and_then(|e| e.split_once('：')).map(|(t, _)| t.to_string()));
+    let mut targets = results
+        .iter()
+        .filter(|r| !r.passed() && !r.skipped)
+        .map(|r| {
+            r.error
+                .as_deref()
+                .and_then(|e| e.strip_prefix("连不上 "))
+                .and_then(|e| e.split_once('：'))
+                .map(|(t, _)| t.to_string())
+        });
     let first = targets.next()??;
     let mut n = 1;
     for t in targets {
@@ -216,13 +265,17 @@ fn print_compare(c: &Comparison) {
         c.fixed.len(),
         c.still_failing.len()
     );
-    for (label, color, v) in [("新失败", RED, &c.new_failures), ("已修复", GREEN, &c.fixed), ("仍失败", YELLOW, &c.still_failing), ("不稳定", YELLOW, &c.flaky)] {
+    for (label, color, v) in [
+        ("新失败", RED, &c.new_failures),
+        ("已修复", GREEN, &c.fixed),
+        ("仍失败", YELLOW, &c.still_failing),
+        ("不稳定", YELLOW, &c.flaky),
+    ] {
         if !v.is_empty() {
             println!("  {color}{label}{RESET} {}", names(v));
         }
     }
 }
-
 
 /// 运行期提示（teardown 失败等）
 pub fn print_notices(notices: &[String]) {
@@ -238,19 +291,36 @@ pub fn print_verify_stage(phase: verify::StagePhase<'_>) {
             if s.index == 0 {
                 println!("{BOLD}verify{RESET} {DIM}stages={}{RESET}", s.total);
             }
-            let planned = if s.planned > 0 { format!(" ({})", s.planned) } else { String::new() };
-            println!("{DIM}── {}/{}: {}{planned}{RESET}", s.index + 1, s.total, s.label);
+            let planned = if s.planned > 0 {
+                format!(" ({})", s.planned)
+            } else {
+                String::new()
+            };
+            println!(
+                "{DIM}── {}/{}: {}{planned}{RESET}",
+                s.index + 1,
+                s.total,
+                s.label
+            );
         }
         verify::StagePhase::Finished(_, outcome) => match outcome {
             verify::StageOutcome::Validated(issues) => {
                 for i in issues.iter() {
-                    let (color, sym) = if i.level == "error" { (RED, "✘") } else { (YELLOW, "⚠") };
+                    let (color, sym) = if i.level == "error" {
+                        (RED, "✘")
+                    } else {
+                        (YELLOW, "⚠")
+                    };
                     println!("{color}{sym}{RESET} {} [{}]: {}", i.file, i.rule, i.message);
                 }
                 let errors = issues.iter().filter(|i| i.level == "error").count();
                 if errors == 0 {
                     let warns = issues.len();
-                    let extra = if warns > 0 { format!(" {DIM}（{warns} 个警告）{RESET}") } else { String::new() };
+                    let extra = if warns > 0 {
+                        format!(" {DIM}（{warns} 个警告）{RESET}")
+                    } else {
+                        String::new()
+                    };
                     println!("{GREEN}✔{RESET} 配置校验通过{extra}");
                 }
             }
@@ -307,10 +377,26 @@ pub fn print_verify_plan(plan: &verify::PlanReport) {
         }
         for case in &stage.cases {
             let role = if case.required { "必验" } else { "辅助" };
-            let action = if case.skipped { " · 跳过" } else if case.may_write { " · 可能有副作用" } else { "" };
-            let user = case.user.as_deref().map(|u| format!(" · 用户 {u}")).unwrap_or_default();
-            let retries = case.retries.map(|n| format!(" · 传输失败最多重试 {n} 次")).unwrap_or_default();
-            println!("  {} {} · {} · {}{user}{action}{retries}", case.method, case.name, case.file, role);
+            let action = if case.skipped {
+                " · 跳过"
+            } else if case.may_write {
+                " · 可能有副作用"
+            } else {
+                ""
+            };
+            let user = case
+                .user
+                .as_deref()
+                .map(|u| format!(" · 用户 {u}"))
+                .unwrap_or_default();
+            let retries = case
+                .retries
+                .map(|n| format!(" · 传输失败最多重试 {n} 次"))
+                .unwrap_or_default();
+            println!(
+                "  {} {} · {} · {}{user}{action}{retries}",
+                case.method, case.name, case.file, role
+            );
         }
     }
     if let Some(why) = &plan.blocked {

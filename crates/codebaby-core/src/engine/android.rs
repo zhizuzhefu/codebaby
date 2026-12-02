@@ -39,7 +39,10 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Node>> {
     let doc = roxmltree::Document::parse(&xml[start..end]).context("界面结构不是合法的 XML")?;
     let mut out = vec![];
     for n in doc.descendants().filter(|n| n.has_tag_name("node")) {
-        let attrs: BTreeMap<String, String> = n.attributes().map(|a| (a.name().to_string(), a.value().to_string())).collect();
+        let attrs: BTreeMap<String, String> = n
+            .attributes()
+            .map(|a| (a.name().to_string(), a.value().to_string()))
+            .collect();
         let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
         let flag = |k: &str| attrs.get(k).map(|v| v == "true").unwrap_or(false);
         let rect = parse_bounds(&get("bounds")).unwrap_or_default();
@@ -56,7 +59,11 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Node>> {
             checked: flag("checked"),
             clickable: flag("clickable"),
             focused: flag("focused"),
-            visible: attrs.get("visible-to-user").map(|v| v == "true").unwrap_or(true) && !rect.is_empty(),
+            visible: attrs
+                .get("visible-to-user")
+                .map(|v| v == "true")
+                .unwrap_or(true)
+                && !rect.is_empty(),
             password: flag("password"),
             attrs,
         });
@@ -66,9 +73,18 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Node>> {
 
 /// `[0,63][1080,210]` → Rect
 pub fn parse_bounds(s: &str) -> Option<Rect> {
-    let nums: Vec<f64> = s.split(|c: char| !c.is_ascii_digit() && c != '-').filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
+    let nums: Vec<f64> = s
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect();
     match nums.as_slice() {
-        [x0, y0, x1, y1] => Some(Rect { x: *x0, y: *y0, w: x1 - x0, h: y1 - y0 }),
+        [x0, y0, x1, y1] => Some(Rect {
+            x: *x0,
+            y: *y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }),
         _ => None,
     }
 }
@@ -132,21 +148,30 @@ fn class_has_role(class: &str, checkable: bool, role: &str) -> bool {
 pub fn find_adb(configured: Option<&str>) -> Result<PathBuf> {
     if let Some(p) = configured.filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(p);
-        return if pb.is_file() { Ok(pb) } else { super::cdp::which(p).ok_or_else(|| anyhow!("找不到 adb：{p}（codebaby.json 的 android.adb）")) };
+        return if pb.is_file() {
+            Ok(pb)
+        } else {
+            super::cdp::which(p)
+                .ok_or_else(|| anyhow!("找不到 adb：{p}（codebaby.json 的 android.adb）"))
+        };
     }
     if let Some(p) = super::cdp::which("adb") {
         return Ok(p);
     }
     for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Ok(home) = std::env::var(var) {
-            let p = Path::new(&home).join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
+            let p = Path::new(&home)
+                .join("platform-tools")
+                .join(if cfg!(windows) { "adb.exe" } else { "adb" });
             if p.is_file() {
                 return Ok(p);
             }
         }
     }
     // 从 Finder / 启动台打开的桌面端拿不到登录 shell 的 PATH（Homebrew 装的 adb 在 /opt/homebrew/bin），再看常见位置
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     if let Some(p) = first_existing(&well_known_adb(home.as_deref(), local_app_data.as_deref())) {
         return Ok(p);
@@ -157,7 +182,10 @@ pub fn find_adb(configured: Option<&str>) -> Result<PathBuf> {
 /// 常见的 adb 安装位置（按优先级）：Homebrew、Android Studio 默认 SDK 目录
 fn well_known_adb(home: Option<&Path>, local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
-    let mut v: Vec<PathBuf> = vec![PathBuf::from("/opt/homebrew/bin").join(exe), PathBuf::from("/usr/local/bin").join(exe)];
+    let mut v: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin").join(exe),
+        PathBuf::from("/usr/local/bin").join(exe),
+    ];
     if let Some(h) = home {
         v.push(h.join("Library/Android/sdk/platform-tools").join(exe));
         v.push(h.join("Android/Sdk/platform-tools").join(exe));
@@ -196,17 +224,31 @@ pub fn is_network_serial(serial: &str) -> bool {
 fn parse_server(s: &str) -> Result<(String, u16)> {
     let s = s.trim().trim_start_matches("tcp:");
     match s.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() => Ok((h.trim_matches(['[', ']']).to_string(), p.parse().map_err(|_| anyhow!("android.server 的端口不对：{s}"))?)),
+        Some((h, p)) if !h.is_empty() => Ok((
+            h.trim_matches(['[', ']']).to_string(),
+            p.parse()
+                .map_err(|_| anyhow!("android.server 的端口不对：{s}"))?,
+        )),
         _ if !s.is_empty() => Ok((s.to_string(), 5037)),
         _ => bail!("android.server 为空"),
     }
 }
 
 impl Adb {
-    pub fn from_config(cfg: &crate::config::ui::AndroidConfig, proxy: &super::proxy::ProxyPolicy) -> Result<Self> {
+    pub fn from_config(
+        cfg: &crate::config::ui::AndroidConfig,
+        proxy: &super::proxy::ProxyPolicy,
+    ) -> Result<Self> {
         let path = find_adb(cfg.adb.as_deref())?;
-        let mut server = cfg.server.as_deref().filter(|s| !s.trim().is_empty()).map(parse_server).transpose()?;
-        let mut via = server.as_ref().map(|(h, p)| format!("远程 adb server {h}:{p}"));
+        let mut server = cfg
+            .server
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(parse_server)
+            .transpose()?;
+        let mut via = server
+            .as_ref()
+            .map(|(h, p)| format!("远程 adb server {h}:{p}"));
         // adb 不支持代理：远程 server 经代理时，adb 连本地转发端口
         if let Some((h, p)) = server.clone() {
             if let Some(px) = proxy.route(&h, false) {
@@ -215,7 +257,13 @@ impl Adb {
                 server = Some(("127.0.0.1".into(), local.port()));
             }
         }
-        Ok(Self { path, server, proxy: proxy.clone(), via, tunneled: None })
+        Ok(Self {
+            path,
+            server,
+            proxy: proxy.clone(),
+            via,
+            tunneled: None,
+        })
     }
 
     /// 指定的序列号 → adb 里实际用的序列号：网络设备经代理时，是到它的本地转发端口 `127.0.0.1:端口`
@@ -254,7 +302,8 @@ impl Adb {
 
     /// 已知的设备与状态（device / offline / unauthorized …）
     pub fn devices(&self) -> Result<Vec<(String, String)>> {
-        let out = String::from_utf8_lossy(&self.run(&["devices"], Duration::from_secs(10))?).into_owned();
+        let out =
+            String::from_utf8_lossy(&self.run(&["devices"], Duration::from_secs(10))?).into_owned();
         Ok(out
             .lines()
             .skip(1)
@@ -267,7 +316,11 @@ impl Adb {
 
     /// 网络设备（`主机:端口`）没连上就 `adb connect`，等到可用；失败时说明原因
     pub fn ensure_connected(&self, serial: &str) -> Result<()> {
-        let state = |list: &[(String, String)]| list.iter().find(|(id, _)| id == serial).map(|(_, s)| s.clone());
+        let state = |list: &[(String, String)]| {
+            list.iter()
+                .find(|(id, _)| id == serial)
+                .map(|(_, s)| s.clone())
+        };
         let mut current = state(&self.devices()?);
         if current.as_deref() == Some("device") || !is_network_serial(serial) {
             return Ok(());
@@ -277,10 +330,19 @@ impl Adb {
             let _ = self.run(&["disconnect", serial], Duration::from_secs(10));
         }
         let tunnel = self.tunneled.clone().filter(|(a, _, _)| a == serial);
-        let shown = tunnel.as_ref().map(|(_, w, _)| w.clone()).unwrap_or_else(|| serial.to_string());
-        let out = self.run(&["connect", serial], Duration::from_secs(20)).map(|b| String::from_utf8_lossy(&b).trim().to_string())?;
+        let shown = tunnel
+            .as_ref()
+            .map(|(_, w, _)| w.clone())
+            .unwrap_or_else(|| serial.to_string());
+        let out = self
+            .run(&["connect", serial], Duration::from_secs(20))
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())?;
         let low = out.to_ascii_lowercase();
-        if !low.contains("connected to") || low.contains("failed") || low.contains("cannot") || low.contains("unable") {
+        if !low.contains("connected to")
+            || low.contains("failed")
+            || low.contains("cannot")
+            || low.contains("unable")
+        {
             if let Some((_, w, px)) = &tunnel {
                 // 别在 adb 里留下一条离线的本地转发设备
                 let _ = self.run(&["disconnect", serial], Duration::from_secs(10));
@@ -294,8 +356,13 @@ impl Adb {
             current = state(&self.devices()?);
             match current.as_deref() {
                 Some("device") => return Ok(()),
-                Some("unauthorized") => bail!("远程设备 {shown} 未授权：在设备上允许这台电脑调试（无线调试需先 adb pair）"),
-                _ if Instant::now() >= deadline => bail!("远程设备 {shown} 已连接但不可用（状态 {}）", current.as_deref().unwrap_or("不在列表里")),
+                Some("unauthorized") => bail!(
+                    "远程设备 {shown} 未授权：在设备上允许这台电脑调试（无线调试需先 adb pair）"
+                ),
+                _ if Instant::now() >= deadline => bail!(
+                    "远程设备 {shown} 已连接但不可用（状态 {}）",
+                    current.as_deref().unwrap_or("不在列表里")
+                ),
                 _ => std::thread::sleep(Duration::from_millis(300)),
             }
         }
@@ -304,7 +371,11 @@ impl Adb {
     /// 选定设备：ANDROID_SERIAL → 项目 android.serial → 唯一连接的设备。
     /// 指定的是 `主机:端口` 时自动 `adb connect`
     pub fn pick_serial(&mut self, configured: Option<&str>) -> Result<String> {
-        if let Some(asked) = std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty()).or(configured.map(String::from)) {
+        if let Some(asked) = std::env::var("ANDROID_SERIAL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or(configured.map(String::from))
+        {
             let want = self.actual_serial(&asked)?;
             if is_network_serial(&want) {
                 self.ensure_connected(&want)?;
@@ -312,12 +383,23 @@ impl Adb {
             let list = self.devices()?;
             return match list.iter().find(|(id, _)| *id == want) {
                 Some((_, s)) if s == "device" => Ok(want),
-                Some((_, s)) => bail!("设备 {want} 状态为 {s}{}", if s == "unauthorized" { "：在设备上允许 USB 调试" } else { "" }),
+                Some((_, s)) => bail!(
+                    "设备 {want} 状态为 {s}{}",
+                    if s == "unauthorized" {
+                        "：在设备上允许 USB 调试"
+                    } else {
+                        ""
+                    }
+                ),
                 None => bail!("设备 {want} 没有连接（adb devices 里没有）"),
             };
         }
         let list = self.devices()?;
-        let ready: Vec<&String> = list.iter().filter(|(_, s)| s == "device").map(|(id, _)| id).collect();
+        let ready: Vec<&String> = list
+            .iter()
+            .filter(|(_, s)| s == "device")
+            .map(|(id, _)| id)
+            .collect();
         match ready.as_slice() {
             [one] => Ok(one.to_string()),
             [] if list.iter().any(|(_, s)| s == "unauthorized") => bail!("设备未授权：在手机上允许 USB 调试"),
@@ -329,7 +411,13 @@ impl Adb {
 
 /// 运行 adb，超时即结束进程
 pub fn run_adb(adb: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
-    let mut child = Command::new(adb).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("运行 adb 失败：{}", adb.display()))?;
+    let mut child = Command::new(adb)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("运行 adb 失败：{}", adb.display()))?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let out = std::thread::spawn(move || {
@@ -350,14 +438,28 @@ pub fn run_adb(adb: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> 
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("adb {} 超过 {} 秒没有结束", args.join(" "), timeout.as_secs());
+            bail!(
+                "adb {} 超过 {} 秒没有结束",
+                args.join(" "),
+                timeout.as_secs()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let out = out.join().unwrap_or_default();
-    let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().to_string();
+    let err = String::from_utf8_lossy(&err.join().unwrap_or_default())
+        .trim()
+        .to_string();
     if !status.success() {
-        bail!("adb {} 失败：{}", args.join(" "), if err.is_empty() { String::from_utf8_lossy(&out).trim().to_string() } else { err });
+        bail!(
+            "adb {} 失败：{}",
+            args.join(" "),
+            if err.is_empty() {
+                String::from_utf8_lossy(&out).trim().to_string()
+            } else {
+                err
+            }
+        );
     }
     Ok(out)
 }
@@ -386,15 +488,45 @@ impl Device {
         Ok(self.nodes.clone())
     }
 
-    pub fn connect(adb: Adb, serial: String, app: String, activity: Option<String>, launch_timeout: Duration) -> Result<Self> {
-        let mut d = Device { adb, serial, app, activity, size: (0, 0), nodes: vec![], last_xml: String::new(), since: String::new(), launch_timeout, notes: vec![] };
+    pub fn connect(
+        adb: Adb,
+        serial: String,
+        app: String,
+        activity: Option<String>,
+        launch_timeout: Duration,
+    ) -> Result<Self> {
+        let mut d = Device {
+            adb,
+            serial,
+            app,
+            activity,
+            size: (0, 0),
+            nodes: vec![],
+            last_xml: String::new(),
+            since: String::new(),
+            launch_timeout,
+            notes: vec![],
+        };
         let size = d.shell("wm size")?;
         // Override size（改过分辨率）优先
-        let line = size.lines().rev().find(|l| l.contains("size:")).unwrap_or_default().to_string();
-        if let Some((w, h)) = line.rsplit(' ').next().and_then(|s| s.trim().split_once('x')) {
+        let line = size
+            .lines()
+            .rev()
+            .find(|l| l.contains("size:"))
+            .unwrap_or_default()
+            .to_string();
+        if let Some((w, h)) = line
+            .rsplit(' ')
+            .next()
+            .and_then(|s| s.trim().split_once('x'))
+        {
             d.size = (w.parse().unwrap_or(0), h.parse().unwrap_or(0));
         }
-        d.since = d.shell("date '+%m-%d %H:%M:%S.000'").unwrap_or_default().trim().to_string();
+        d.since = d
+            .shell("date '+%m-%d %H:%M:%S.000'")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         Ok(d)
     }
 
@@ -410,7 +542,8 @@ impl Device {
 
     pub fn install(&self, apk: &Path) -> Result<()> {
         let p = apk.to_string_lossy();
-        self.adb(&["install", "-r", "-t", &p], Duration::from_secs(300)).map(|_| ())
+        self.adb(&["install", "-r", "-t", &p], Duration::from_secs(300))
+            .map(|_| ())
     }
 
     /// 抓取当前界面结构（界面在动画中时 uiautomator 会拒绝，稍后重试）
@@ -423,7 +556,9 @@ impl Device {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     if text.contains("<hierarchy") {
                         self.nodes = parse_hierarchy(&text)?;
-                        self.last_xml = text[text.find('<').unwrap_or(0)..text.rfind('>').map(|i| i + 1).unwrap_or(text.len())].to_string();
+                        self.last_xml = text[text.find('<').unwrap_or(0)
+                            ..text.rfind('>').map(|i| i + 1).unwrap_or(text.len())]
+                            .to_string();
                         return Ok(());
                     }
                     last = text.trim().to_string();
@@ -443,7 +578,11 @@ impl Device {
             if let Some(comp) = line.split_whitespace().find(|w| w.contains('/')) {
                 let comp = comp.trim_end_matches('}');
                 if let Some((pkg, act)) = comp.split_once('/') {
-                    let act = if let Some(rest) = act.strip_prefix('.') { format!("{pkg}.{rest}") } else { act.to_string() };
+                    let act = if let Some(rest) = act.strip_prefix('.') {
+                        format!("{pkg}.{rest}")
+                    } else {
+                        act.to_string()
+                    };
                     return Ok((pkg.to_string(), act));
                 }
             }
@@ -452,11 +591,17 @@ impl Device {
     }
 
     fn tap_xy(&self, x: f64, y: f64) -> Result<()> {
-        self.shell(&format!("input tap {} {}", x.round() as i64, y.round() as i64)).map(|_| ())
+        self.shell(&format!(
+            "input tap {} {}",
+            x.round() as i64,
+            y.round() as i64
+        ))
+        .map(|_| ())
     }
 
     fn keycodes(&self, codes: &[&str]) -> Result<()> {
-        self.shell(&format!("input keyevent {}", codes.join(" "))).map(|_| ())
+        self.shell(&format!("input keyevent {}", codes.join(" ")))
+            .map(|_| ())
     }
 
     fn input_text(&self, text: &str) -> Result<()> {
@@ -469,7 +614,11 @@ impl Device {
             for c in text.chars() {
                 match c {
                     ' ' => esc.push_str("%s"),
-                    c if c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '-' | '_' | '@' | '/' | ':' | '+' | '=') => esc.push(c),
+                    c if c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | ',' | '-' | '_' | '@' | '/' | ':' | '+' | '=') =>
+                    {
+                        esc.push(c)
+                    }
                     c => {
                         esc.push('\\');
                         esc.push(c);
@@ -484,8 +633,14 @@ impl Device {
         if !has.contains(ime) {
             bail!("输入非英文字符需要设备安装 ADBKeyBoard 输入法（github.com/senzhk/ADBKeyBoard），安装后无需手动切换");
         }
-        let prev = self.shell("settings get secure default_input_method").unwrap_or_default().trim().to_string();
-        self.shell(&format!("ime enable {ime} >/dev/null; ime set {ime} >/dev/null"))?;
+        let prev = self
+            .shell("settings get secure default_input_method")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        self.shell(&format!(
+            "ime enable {ime} >/dev/null; ime set {ime} >/dev/null"
+        ))?;
         std::thread::sleep(Duration::from_millis(300));
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
@@ -506,10 +661,22 @@ impl Device {
             checked: n.checkable.then_some(n.checked),
             editable: n.class.contains("EditText"),
             readonly: false,
-            text: if n.text.is_empty() { n.desc.clone() } else { n.text.clone() },
+            text: if n.text.is_empty() {
+                n.desc.clone()
+            } else {
+                n.text.clone()
+            },
             value: (n.class.contains("EditText") && !n.password).then(|| n.text.clone()),
             secret: n.password,
-            tag: format!("{}{}", n.class.rsplit('.').next().unwrap_or(&n.class), if n.id.is_empty() { String::new() } else { format!(" #{}", n.id.rsplit('/').next().unwrap_or(&n.id)) }),
+            tag: format!(
+                "{}{}",
+                n.class.rsplit('.').next().unwrap_or(&n.class),
+                if n.id.is_empty() {
+                    String::new()
+                } else {
+                    format!(" #{}", n.id.rsplit('/').next().unwrap_or(&n.id))
+                }
+            ),
             ..Default::default()
         }
     }
@@ -563,12 +730,18 @@ impl UiDriver for Device {
             bail!("Android 用 id / text / desc / label / role 定位（css / testId / placeholder 只用于 Web）");
         }
         self.dump()?;
-        Ok((0..self.nodes.len()).filter(|i| node_matches(&self.nodes[*i], loc)).map(|i| self.element_of(i)).collect())
+        Ok((0..self.nodes.len())
+            .filter(|i| node_matches(&self.nodes[*i], loc))
+            .map(|i| self.element_of(i))
+            .collect())
     }
 
     fn page(&mut self) -> Result<PageInfo> {
         let (pkg, act) = self.focus()?;
-        Ok(PageInfo { location: pkg, title: act })
+        Ok(PageInfo {
+            location: pkg,
+            title: act,
+        })
     }
 
     fn actionable(&mut self, el: &Element) -> Result<Actionable> {
@@ -586,7 +759,8 @@ impl UiDriver for Device {
     fn long_press(&mut self, el: &Element) -> Result<()> {
         let (x, y) = el.rect.center();
         let (x, y) = (x.round() as i64, y.round() as i64);
-        self.shell(&format!("input swipe {x} {y} {x} {y} 800")).map(|_| ())
+        self.shell(&format!("input swipe {x} {y} {x} {y} 800"))
+            .map(|_| ())
     }
 
     fn hover(&mut self, _el: &Element) -> Result<()> {
@@ -601,7 +775,14 @@ impl UiDriver for Device {
         self.tap_xy(x, y)?;
         std::thread::sleep(Duration::from_millis(200));
         // 清空：移到末尾后按删除键，次数取当前文字长度（提示文字算在内也无妨）
-        let n = el.value.as_deref().unwrap_or_default().chars().count().max(1) + 2;
+        let n = el
+            .value
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            .max(1)
+            + 2;
         let mut codes = vec!["KEYCODE_MOVE_END"];
         codes.extend(std::iter::repeat_n("KEYCODE_DEL", n));
         self.keycodes(&codes)?;
@@ -628,9 +809,15 @@ impl UiDriver for Device {
             "down" => (w / 2.0, h * 0.25, w / 2.0, h * 0.75),
             "left" => (w * 0.8, h / 2.0, w * 0.2, h / 2.0),
             "right" => (w * 0.2, h / 2.0, w * 0.8, h / 2.0),
-            other => bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}"),
+            other => {
+                bail!("swipe 方向写 up / down / left / right（手指移动的方向），不认识 {other}")
+            }
         };
-        self.shell(&format!("input swipe {} {} {} {} 300", x0 as i64, y0 as i64, x1 as i64, y1 as i64)).map(|_| ())
+        self.shell(&format!(
+            "input swipe {} {} {} {} 300",
+            x0 as i64, y0 as i64, x1 as i64, y1 as i64
+        ))
+        .map(|_| ())
     }
 
     fn back(&mut self) -> Result<()> {
@@ -653,17 +840,33 @@ impl UiDriver for Device {
         }
         let out = match &self.activity {
             Some(act) => {
-                let comp = if act.contains('/') { act.clone() } else { format!("{app}/{act}") };
+                let comp = if act.contains('/') {
+                    act.clone()
+                } else {
+                    format!("{app}/{act}")
+                };
                 self.shell(&format!("am start -W -n {comp}"))?
             }
-            None => self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?,
+            None => self.shell(&format!(
+                "monkey -p {app} -c android.intent.category.LAUNCHER 1"
+            ))?,
         };
-        if out.contains("Error") || out.contains("No activities found") || out.contains("monkey aborted") {
+        if out.contains("Error")
+            || out.contains("No activities found")
+            || out.contains("monkey aborted")
+        {
             let installed = self.shell(&format!("pm path {app}")).unwrap_or_default();
             if installed.trim().is_empty() {
                 bail!("设备上没有安装 {app}（用例的 apk 字段可以先安装）");
             }
-            bail!("启动 {app} 失败：{}", out.lines().find(|l| l.contains("Error") || l.contains("aborted") || l.contains("No activities")).unwrap_or(out.trim()));
+            bail!(
+                "启动 {app} 失败：{}",
+                out.lines()
+                    .find(|l| l.contains("Error")
+                        || l.contains("aborted")
+                        || l.contains("No activities"))
+                    .unwrap_or(out.trim())
+            );
         }
         // 等应用来到前台
         let deadline = Instant::now() + self.launch_timeout;
@@ -686,9 +889,15 @@ impl UiDriver for Device {
             return Ok(());
         }
         if pkg.is_empty() {
-            bail!("设备上没有前台应用（锁屏了？）：先解锁并打开 {}，再运行（attach 不会启动应用）", self.app);
+            bail!(
+                "设备上没有前台应用（锁屏了？）：先解锁并打开 {}，再运行（attach 不会启动应用）",
+                self.app
+            );
         }
-        bail!("设备前台是 {pkg}，不是 {}：先在设备上打开要检查的页面，再运行（attach 不会启动应用）", self.app)
+        bail!(
+            "设备前台是 {pkg}，不是 {}：先在设备上打开要检查的页面，再运行（attach 不会启动应用）",
+            self.app
+        )
     }
 
     fn stop(&mut self) -> Result<()> {
@@ -709,7 +918,10 @@ impl UiDriver for Device {
     }
 
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>> {
-        Ok(self.nodes.get(el.handle).and_then(|n| n.attrs.get(name).cloned()))
+        Ok(self
+            .nodes
+            .get(el.handle)
+            .and_then(|n| n.attrs.get(name).cloned()))
     }
 
     fn failure_scene(&mut self, dir: &Path) -> Vec<Artifact> {
@@ -718,25 +930,47 @@ impl UiDriver for Device {
             self.notes.push("失败时读取界面结构也失败了".into());
         }
         let mut save = |label: &str, file: &str, content: &str| {
-            if !content.is_empty() && crate::fsx::write(dir.join(file), content.as_bytes()).is_ok() {
-                out.push(Artifact { label: label.into(), file: file.into() });
+            if !content.is_empty() && crate::fsx::write(dir.join(file), content.as_bytes()).is_ok()
+            {
+                out.push(Artifact {
+                    label: label.into(),
+                    file: file.into(),
+                });
             }
         };
         save("界面结构（uiautomator）", "window.xml", &self.last_xml);
         let since = self.since.clone();
-        let log = self.adb(&["logcat", "-d", "-v", "time", "-T", &since], ADB).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let log = self
+            .adb(&["logcat", "-d", "-v", "time", "-T", &since], ADB)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let tail: Vec<&str> = log.lines().collect();
         let tail = tail[tail.len().saturating_sub(5000)..].join("\n");
         save("logcat（本用例期间）", "logcat.txt", &tail);
-        let crash = self.adb(&["logcat", "-d", "-b", "crash", "-T", &since], ADB).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let crash = self
+            .adb(&["logcat", "-d", "-b", "crash", "-T", &since], ADB)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         save("崩溃日志", "crash.txt", crash.trim());
         out
     }
 
     fn environment(&mut self) -> Vec<(String, String)> {
-        let prop = |k: &str| self.shell(&format!("getprop {k}")).map(|s| s.trim().to_string()).unwrap_or_default();
-        let model = format!("{} {}", prop("ro.product.manufacturer"), prop("ro.product.model"));
-        let android = format!("Android {}（API {}）", prop("ro.build.version.release"), prop("ro.build.version.sdk"));
+        let prop = |k: &str| {
+            self.shell(&format!("getprop {k}"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let model = format!(
+            "{} {}",
+            prop("ro.product.manufacturer"),
+            prop("ro.product.model")
+        );
+        let android = format!(
+            "Android {}（API {}）",
+            prop("ro.build.version.release"),
+            prop("ro.build.version.sdk")
+        );
         let app = self.app.clone();
         let version = self
             .shell(&format!("dumpsys package {app} | grep -m1 versionName"))
@@ -773,8 +1007,16 @@ mod tests {
         std::fs::create_dir_all(&sdk).unwrap();
         let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
         let cands = super::well_known_adb(Some(home.path()), None);
-        assert!(cands.contains(&sdk.join(exe)) && cands.iter().any(|p| p.starts_with("/opt/homebrew/bin")), "{cands:?}");
-        assert_eq!(super::first_existing(&cands).filter(|p| p.starts_with(home.path())), None, "没有 adb 文件时不能当作找到");
+        assert!(
+            cands.contains(&sdk.join(exe))
+                && cands.iter().any(|p| p.starts_with("/opt/homebrew/bin")),
+            "{cands:?}"
+        );
+        assert_eq!(
+            super::first_existing(&cands).filter(|p| p.starts_with(home.path())),
+            None,
+            "没有 adb 文件时不能当作找到"
+        );
         std::fs::write(sdk.join(exe), "").unwrap();
         assert_eq!(super::first_existing(&[sdk.join(exe)]), Some(sdk.join(exe)));
     }
@@ -789,7 +1031,10 @@ mod tests {
         assert!(!is_network_serial("R58M123ABC"));
         assert!(!is_network_serial("adb-R58M._adb-tls-connect._tcp"));
         assert_eq!(parse_server("10.0.0.8").unwrap(), ("10.0.0.8".into(), 5037));
-        assert_eq!(parse_server("tcp:10.0.0.8:5038").unwrap(), ("10.0.0.8".into(), 5038));
+        assert_eq!(
+            parse_server("tcp:10.0.0.8:5038").unwrap(),
+            ("10.0.0.8".into(), 5038)
+        );
         assert!(parse_server("host:abc").is_err());
     }
 
@@ -799,9 +1044,24 @@ mod tests {
     fn parses_dump_and_matches_locators() {
         let nodes = parse_hierarchy(XML).unwrap();
         assert_eq!(nodes.len(), 4);
-        assert_eq!(nodes[1].rect, Rect { x: 60.0, y: 400.0, w: 960.0, h: 120.0 });
+        assert_eq!(
+            nodes[1].rect,
+            Rect {
+                x: 60.0,
+                y: 400.0,
+                w: 960.0,
+                h: 120.0
+            }
+        );
         let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
-        let hits = |l: &Locator| nodes.iter().enumerate().filter(|(_, n)| node_matches(n, l)).map(|(i, _)| i).collect::<Vec<_>>();
+        let hits = |l: &Locator| {
+            nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| node_matches(n, l))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(hits(&loc(r#"{"id": "phone"}"#)), vec![1]);
         assert_eq!(hits(&loc(r#"{"id": "com.x.shop:id/phone"}"#)), vec![1]);
         assert_eq!(hits(&loc(r#"{"label": "手机号"}"#)), vec![1]);
@@ -809,7 +1069,15 @@ mod tests {
         assert_eq!(hits(&loc(r#"{"role": "button", "name": "登录"}"#)), vec![2]);
         assert_eq!(hits(&loc(r#"{"role": "checkbox"}"#)), vec![3]);
         assert!(!nodes[2].enabled && nodes[3].checked);
-        assert_eq!(parse_bounds("[0,63][1080,210]"), Some(Rect { x: 0.0, y: 63.0, w: 1080.0, h: 147.0 }));
+        assert_eq!(
+            parse_bounds("[0,63][1080,210]"),
+            Some(Rect {
+                x: 0.0,
+                y: 63.0,
+                w: 1080.0,
+                h: 147.0
+            })
+        );
         assert_eq!(keycode("Back").unwrap(), "KEYCODE_BACK");
         assert!(keycode("Hyper").is_err());
     }

@@ -17,7 +17,10 @@ pub const REPO: &str = "zhizuzhefu/codebaby";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 pub fn repo() -> String {
-    std::env::var("CODEBABY_UPDATE_REPO").ok().filter(|s| s.contains('/')).unwrap_or_else(|| REPO.to_string())
+    std::env::var("CODEBABY_UPDATE_REPO")
+        .ok()
+        .filter(|s| s.contains('/'))
+        .unwrap_or_else(|| REPO.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +51,8 @@ pub const AUTO_COOLDOWN_SECS: u64 = 24 * 3600;
 impl Release {
     /// 自动更新可以下载了吗：发布满 [`AUTO_COOLDOWN_SECS`]（不知道发布时间就不等）
     pub fn settled(&self, now_secs: u64) -> bool {
-        self.published_at.is_none_or(|t| now_secs >= t + AUTO_COOLDOWN_SECS)
+        self.published_at
+            .is_none_or(|t| now_secs >= t + AUTO_COOLDOWN_SECS)
     }
 
     pub fn is_newer(&self) -> bool {
@@ -93,7 +97,14 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
             None => (v.split_once('+').map(|(c, _)| c).unwrap_or(v), false),
         };
         let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-        Some(((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)), pre))
+        Some((
+            (
+                it.next()??,
+                it.next().flatten().unwrap_or(0),
+                it.next().flatten().unwrap_or(0),
+            ),
+            pre,
+        ))
     }
     match (parse(latest), parse(current)) {
         (Some((l, lpre)), Some((c, cpre))) => l > c || (l == c && cpre && !lpre),
@@ -104,12 +115,21 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// GitHub `releases/latest` 的响应 → Release
 pub fn parse_release(json: &str) -> Result<Release> {
     let v: Value = serde_json::from_str(json).context("发布信息不是合法 JSON")?;
-    let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("发布信息里没有 tag_name"))?.to_string();
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or_else(|| anyhow!("发布信息里没有 tag_name"))?
+        .to_string();
     let assets = v["assets"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|x| Some(Asset { name: x["name"].as_str()?.to_string(), url: x["browser_download_url"].as_str()?.to_string(), size: x["size"].as_u64().unwrap_or(0) }))
+                .filter_map(|x| {
+                    Some(Asset {
+                        name: x["name"].as_str()?.to_string(),
+                        url: x["browser_download_url"].as_str()?.to_string(),
+                        size: x["size"].as_u64().unwrap_or(0),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -140,11 +160,19 @@ fn parse_utc_secs(s: &str) -> Option<u64> {
     u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
 }
 
-fn get(url: &str, accept: &str, timeout_ms: u64, proxy: &ProxyPolicy) -> Result<crate::engine::Response> {
+fn get(
+    url: &str,
+    accept: &str,
+    timeout_ms: u64,
+    proxy: &ProxyPolicy,
+) -> Result<crate::engine::Response> {
     let req = ResolvedRequest {
         method: "GET".into(),
         url: url.into(),
-        headers: vec![("User-Agent".into(), format!("codebaby/{CURRENT}")), ("Accept".into(), accept.into())],
+        headers: vec![
+            ("User-Agent".into(), format!("codebaby/{CURRENT}")),
+            ("Accept".into(), accept.into()),
+        ],
         timeout_ms,
         follow_redirects: true,
         proxy: proxy.clone(),
@@ -160,8 +188,13 @@ fn get(url: &str, accept: &str, timeout_ms: u64, proxy: &ProxyPolicy) -> Result<
 /// 最新的正式版本；仓库里还没有发布时返回 None
 pub fn latest(proxy: &ProxyPolicy) -> Result<Option<Release>> {
     let repo = repo();
-    let r = get(&format!("https://api.github.com/repos/{repo}/releases/latest"), "application/vnd.github+json", 15_000, proxy)
-        .with_context(|| "无法连接 GitHub 检查新版本（网络或代理问题）".to_string())?;
+    let r = get(
+        &format!("https://api.github.com/repos/{repo}/releases/latest"),
+        "application/vnd.github+json",
+        15_000,
+        proxy,
+    )
+    .with_context(|| "无法连接 GitHub 检查新版本（网络或代理问题）".to_string())?;
     match r.status {
         200 => parse_release(&r.body_text()).map(Some),
         404 => Ok(None),
@@ -175,7 +208,9 @@ pub fn download(rel: &Release, asset: &Asset, dir: &Path, proxy: &ProxyPolicy) -
     if !asset.url.starts_with("https://github.com/") {
         bail!("下载地址不在 github.com：{}", asset.url);
     }
-    let sum = rel.checksum_of(asset).ok_or_else(|| anyhow!("发布里没有 {} 的校验文件，不安装", asset.name))?;
+    let sum = rel
+        .checksum_of(asset)
+        .ok_or_else(|| anyhow!("发布里没有 {} 的校验文件，不安装", asset.name))?;
     let expected = get(&sum.url, "application/octet-stream", 30_000, proxy)?;
     if expected.status != 200 {
         bail!("下载校验文件失败：HTTP {}", expected.status);
@@ -193,11 +228,18 @@ pub fn download(rel: &Release, asset: &Asset, dir: &Path, proxy: &ProxyPolicy) -
 
 /// 校验文件的格式：`<64 位十六进制>  文件名`（sha256sum / shasum 的输出）
 pub fn verify_sha256(data: &[u8], checksum_text: &str, name: &str) -> Result<()> {
-    let want = checksum_text.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    let want = checksum_text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{name} 的校验文件格式不对");
     }
-    let got: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let got: String = Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if got != want {
         bail!("{name} 校验失败（下载损坏或被篡改）：期望 {want}，实际 {got}");
     }
@@ -211,16 +253,26 @@ pub fn exe_in_app_bundle(exe: &Path) -> bool {
 
 /// 用 tar.gz 里的 codebaby 替换当前可执行文件；返回被替换的路径
 pub fn install_cli(archive: &Path, expect_version: &str) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("找不到当前可执行文件")?.canonicalize()?;
+    let exe = std::env::current_exe()
+        .context("找不到当前可执行文件")?
+        .canonicalize()?;
     if exe_in_app_bundle(&exe) {
         bail!("当前的 codebaby 在 codebaby.app 里：用 App 的「检查更新」或重新安装 DMG 更新，命令行会随 App 一起更新");
     }
-    let dir = exe.parent().ok_or_else(|| anyhow!("可执行文件没有所在目录"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow!("可执行文件没有所在目录"))?;
     let tmp = std::env::temp_dir().join(format!("codebaby-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let result = (|| -> Result<PathBuf> {
-        let st = std::process::Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(&tmp).status().context("运行 tar 解压失败")?;
+        let st = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&tmp)
+            .status()
+            .context("运行 tar 解压失败")?;
         if !st.success() {
             bail!("解压 {} 失败", archive.display());
         }
@@ -229,13 +281,21 @@ pub fn install_cli(archive: &Path, expect_version: &str) -> Result<PathBuf> {
             bail!("安装包里没有 codebaby");
         }
         // 先确认新程序能跑、版本对，再替换
-        let out = std::process::Command::new(&new_bin).arg("--version").output().context("新版本无法运行")?;
+        let out = std::process::Command::new(&new_bin)
+            .arg("--version")
+            .output()
+            .context("新版本无法运行")?;
         let shown = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !shown.contains(expect_version) {
             bail!("安装包里的版本是「{shown}」，不是 {expect_version}");
         }
         let staged = dir.join(".codebaby.upgrade");
-        std::fs::copy(&new_bin, &staged).with_context(|| format!("无法写入 {}：没有权限？用 sudo 重试，或换成你有权限的安装位置", dir.display()))?;
+        std::fs::copy(&new_bin, &staged).with_context(|| {
+            format!(
+                "无法写入 {}：没有权限？用 sudo 重试，或换成你有权限的安装位置",
+                dir.display()
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -269,11 +329,24 @@ mod tests {
         assert_eq!(parse_utc_secs("1970-01-02T00:00:00Z"), Some(86400));
         assert_eq!(parse_utc_secs("2026-11-25T14:53:49Z"), Some(1_795_618_429));
         assert_eq!(parse_utc_secs("昨天"), None);
-        let mk = |t: Option<u64>| Release { tag: "v1".into(), version: "1".into(), notes: String::new(), page: String::new(), assets: vec![], published_at: t };
+        let mk = |t: Option<u64>| Release {
+            tag: "v1".into(),
+            version: "1".into(),
+            notes: String::new(),
+            page: String::new(),
+            assets: vec![],
+            published_at: t,
+        };
         assert!(!mk(Some(1000)).settled(1000 + AUTO_COOLDOWN_SECS - 1));
         assert!(mk(Some(1000)).settled(1000 + AUTO_COOLDOWN_SECS));
-        assert!(mk(None).settled(0), "不知道发布时间就不等，避免永远更新不了");
-        let r = parse_release(r#"{"tag_name":"v0.4.0","published_at":"2026-11-25T14:53:49Z","assets":[]}"#).unwrap();
+        assert!(
+            mk(None).settled(0),
+            "不知道发布时间就不等，避免永远更新不了"
+        );
+        let r = parse_release(
+            r#"{"tag_name":"v0.4.0","published_at":"2026-11-25T14:53:49Z","assets":[]}"#,
+        )
+        .unwrap();
         assert_eq!(r.published_at, Some(1_795_618_429));
     }
 
@@ -284,13 +357,22 @@ mod tests {
             {"name":"codebaby-aarch64-apple-darwin.tar.gz.sha256","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/codebaby-aarch64-apple-darwin.tar.gz.sha256","size":90},
             {"name":"codebaby-0.4.0.dmg","browser_download_url":"https://github.com/o/r/releases/download/v0.4.0/codebaby-0.4.0.dmg","size":30}]}"#;
         let r = parse_release(json).unwrap();
-        assert_eq!((r.version.as_str(), r.tag.as_str(), r.notes.as_str()), ("0.4.0", "v0.4.0", "新增 X"));
+        assert_eq!(
+            (r.version.as_str(), r.tag.as_str(), r.notes.as_str()),
+            ("0.4.0", "v0.4.0", "新增 X")
+        );
         assert_eq!(r.dmg_asset().unwrap().name, "codebaby-0.4.0.dmg");
         if target() == Some("aarch64-apple-darwin") {
             let a = r.cli_asset().unwrap();
-            assert_eq!(r.checksum_of(a).unwrap().name, "codebaby-aarch64-apple-darwin.tar.gz.sha256");
+            assert_eq!(
+                r.checksum_of(a).unwrap().name,
+                "codebaby-aarch64-apple-darwin.tar.gz.sha256"
+            );
         }
-        assert!(r.checksum_of(r.dmg_asset().unwrap()).is_none(), "没有校验文件的附件不安装");
+        assert!(
+            r.checksum_of(r.dmg_asset().unwrap()).is_none(),
+            "没有校验文件的附件不安装"
+        );
         assert!(parse_release("{}").is_err());
     }
 
@@ -298,13 +380,18 @@ mod tests {
     fn checksum_detects_corruption() {
         let good = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  x.tar.gz\n";
         assert!(verify_sha256(b"hello world", good, "x").is_ok());
-        assert!(verify_sha256(b"hello w0rld", good, "x").unwrap_err().to_string().contains("校验失败"));
+        assert!(verify_sha256(b"hello w0rld", good, "x")
+            .unwrap_err()
+            .to_string()
+            .contains("校验失败"));
         assert!(verify_sha256(b"hello world", "not a hash", "x").is_err());
     }
 
     #[test]
     fn app_bundle_is_not_replaced_in_place() {
-        assert!(exe_in_app_bundle(Path::new("/Applications/codebaby.app/Contents/MacOS/codebaby")));
+        assert!(exe_in_app_bundle(Path::new(
+            "/Applications/codebaby.app/Contents/MacOS/codebaby"
+        )));
         assert!(!exe_in_app_bundle(Path::new("/usr/local/bin/codebaby")));
     }
 }

@@ -31,7 +31,10 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
             _ => (t.clone(), None),
         };
         let val = |it: &mut std::iter::Peekable<_>| -> Result<String> {
-            inline.clone().or_else(|| Iterator::next(it)).ok_or_else(|| anyhow!("{flag} 缺少参数"))
+            inline
+                .clone()
+                .or_else(|| Iterator::next(it))
+                .ok_or_else(|| anyhow!("{flag} 缺少参数"))
         };
         match flag.as_str() {
             "-X" | "--request" => method = val(&mut it)?.to_uppercase(),
@@ -41,7 +44,9 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
                     headers.insert(k.trim().to_string(), json!(v.trim()));
                 }
             }
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => data.push(val(&mut it)?),
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
+                data.push(val(&mut it)?)
+            }
             "--json" => {
                 json_flag = true;
                 data.push(val(&mut it)?);
@@ -53,7 +58,9 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
             }
             "-F" | "--form" | "--form-string" => {
                 let v = val(&mut it)?;
-                let (k, v) = v.split_once('=').ok_or_else(|| anyhow!("-F 参数应为 name=value: {v}"))?;
+                let (k, v) = v
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("-F 参数应为 name=value: {v}"))?;
                 let field = match v.strip_prefix('@').filter(|_| flag != "--form-string") {
                     Some(spec) => {
                         // @path;type=x;filename=y
@@ -89,14 +96,19 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
             "-e" | "--referer" => {
                 headers.insert("Referer".into(), json!(val(&mut it)?));
             }
-            "-m" | "--max-time" => timeout_ms = val(&mut it)?.parse::<f64>().ok().map(|s| (s * 1000.0) as u64),
+            "-m" | "--max-time" => {
+                timeout_ms = val(&mut it)?
+                    .parse::<f64>()
+                    .ok()
+                    .map(|s| (s * 1000.0) as u64)
+            }
             "--url" => url = val(&mut it)?,
             "-G" | "--get" => get = true,
             "-k" | "--insecure" => insecure = true,
             "-L" | "--location" => follow = true,
             // 带参数但与用例无关的选项：吞掉参数
-            "-o" | "--output" | "-w" | "--write-out" | "--connect-timeout" | "--retry" | "-x" | "--proxy" | "-c"
-            | "--cookie-jar" | "--resolve" | "--cacert" | "--cert" | "--key" => {
+            "-o" | "--output" | "-w" | "--write-out" | "--connect-timeout" | "--retry" | "-x"
+            | "--proxy" | "-c" | "--cookie-jar" | "--resolve" | "--cacert" | "--cert" | "--key" => {
                 val(&mut it)?;
             }
             other if !other.starts_with('-') && url.is_empty() => url = other.to_string(),
@@ -120,9 +132,16 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
     }
     let has_body = !data.is_empty() || !form.is_empty() || !multipart.is_empty();
     if method.is_empty() {
-        method = if has_body { "POST".into() } else { "GET".into() };
+        method = if has_body {
+            "POST".into()
+        } else {
+            "GET".into()
+        };
     }
-    let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()));
+    let ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()));
     let body = if !multipart.is_empty() {
         // libcurl 生成带 boundary 的 Content-Type，手写的会导致 boundary 不匹配
         if let Some((k, v)) = &ct {
@@ -135,8 +154,12 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
         Some(json!({ "form": form }))
     } else if !data.is_empty() {
         let d = data.join("&");
-        let is_form = ct.as_ref().is_some_and(|(_, v)| v.starts_with("application/x-www-form-urlencoded"));
-        let parsed = serde_json::from_str::<Value>(&d).ok().filter(|v| v.is_object() || v.is_array());
+        let is_form = ct
+            .as_ref()
+            .is_some_and(|(_, v)| v.starts_with("application/x-www-form-urlencoded"));
+        let parsed = serde_json::from_str::<Value>(&d)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array());
         match parsed {
             Some(v) if !is_form => {
                 // json body 自动补 Content-Type，抄来的同值头去掉，用例更干净
@@ -149,7 +172,9 @@ pub fn import_curl(cmd: &str) -> Result<serde_json::Value> {
             }
             _ => {
                 if json_flag {
-                    headers.entry("Content-Type").or_insert(json!("application/json"));
+                    headers
+                        .entry("Content-Type")
+                        .or_insert(json!("application/json"));
                 }
                 Some(json!({ "text": d }))
             }
@@ -232,14 +257,20 @@ fn shell_words(s: &str) -> Result<Vec<String>> {
                             Some('t') => cur.push('\t'),
                             Some('r') => cur.push('\r'),
                             Some('x') => {
-                                let hex: String = (0..2).filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit())).collect();
+                                let hex: String = (0..2)
+                                    .filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit()))
+                                    .collect();
                                 if let Ok(b) = u8::from_str_radix(&hex, 16) {
                                     cur.push(b as char);
                                 }
                             }
                             Some('u') => {
-                                let hex: String = (0..4).filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit())).collect();
-                                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                let hex: String = (0..4)
+                                    .filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit()))
+                                    .collect();
+                                if let Some(ch) =
+                                    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                                {
                                     cur.push(ch);
                                 }
                             }
@@ -297,12 +328,12 @@ pub fn import(spec_path: &Path, out_dir: &Path, env_name: &str) -> Result<Import
         openapi::import(&doc, out_dir, env_name, 3)
     } else if doc.get("swagger").is_some() {
         openapi::import(&doc, out_dir, env_name, 2)
-    } else if doc.get("info").and_then(|i| i.get("schema")).is_some()
-        || doc.get("item").is_some()
-    {
+    } else if doc.get("info").and_then(|i| i.get("schema")).is_some() || doc.get("item").is_some() {
         postman::import(&doc, out_dir, env_name)
     } else {
-        Err(anyhow!("无法识别格式：需包含 openapi/swagger（API spec）或 item（Postman Collection）"))
+        Err(anyhow!(
+            "无法识别格式：需包含 openapi/swagger（API spec）或 item（Postman Collection）"
+        ))
     }?;
     crate::guide::write_agent_entry(out_dir)?;
     Ok(summary)

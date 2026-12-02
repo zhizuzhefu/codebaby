@@ -9,28 +9,28 @@
 //! 响应体是只读编辑器，选中片段可直接 ⌘C。
 use crate::step_viewer::{StepViewer, ViewerStep};
 use crate::style;
+use codebaby_core::config::Protocol;
+use codebaby_core::engine::Frame;
+use codebaby_core::report::{CaseReport, TestReport};
+use codebaby_core::runner::CaseResult;
+use codebaby_core::suggest::{self, Addition, JsonField};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
     button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
     notification::Notification,
     tab::{Tab, TabBar},
     tag::Tag,
     tooltip::Tooltip,
-    WindowExt as _,
-    v_flex,
+    v_flex, ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AppContext as _, ClipboardItem, Context, Entity,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window,
 };
-use codebaby_core::config::Protocol;
-use codebaby_core::engine::Frame;
-use codebaby_core::report::{CaseReport, TestReport};
-use codebaby_core::runner::CaseResult;
-use codebaby_core::suggest::{self, Addition, JsonField};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +47,16 @@ enum RespTab {
 }
 
 impl RespTab {
-    const ALL: [RespTab; 8] = [RespTab::Steps, RespTab::Dialog, RespTab::Body, RespTab::Fields, RespTab::Headers, RespTab::Tests, RespTab::Curl, RespTab::Logs];
+    const ALL: [RespTab; 8] = [
+        RespTab::Steps,
+        RespTab::Dialog,
+        RespTab::Body,
+        RespTab::Fields,
+        RespTab::Headers,
+        RespTab::Tests,
+        RespTab::Curl,
+        RespTab::Logs,
+    ];
 }
 
 /// 面板展示所需的统一视图（来自完整结果或历史协议结果）
@@ -114,7 +123,9 @@ pub struct ResponsePanel {
 }
 
 fn pretty(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| serde_json::to_string_pretty(&v).ok())
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
 }
 
 /// URL 去掉 scheme + host，保留路径与查询（粘贴到代码 / 路由表里用）
@@ -128,8 +139,17 @@ fn path_and_query(url: &str) -> String {
 
 impl ResponsePanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let body = cx.new(|cx| EditorState::new(window, cx).language("json".to_string()).line_number(true).soft_wrap(true));
-        let field_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选字段路径 / 值").clean_on_escape());
+        let body = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json".to_string())
+                .line_number(true)
+                .soft_wrap(true)
+        });
+        let field_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选字段路径 / 值")
+                .clean_on_escape()
+        });
         let sub = cx.subscribe(&field_filter, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
@@ -155,7 +175,9 @@ impl ResponsePanel {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = Some(SharedString::from(key.to_string()));
         self._copied_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.copied = None;
                 cx.notify();
@@ -172,7 +194,11 @@ impl ResponsePanel {
     fn body_text(&self) -> Option<String> {
         let s = self.shown.as_ref()?;
         let raw = s.body.clone()?;
-        Some(if self.raw_body { raw } else { s.body_pretty.clone().unwrap_or(raw) })
+        Some(if self.raw_body {
+            raw
+        } else {
+            s.body_pretty.clone().unwrap_or(raw)
+        })
     }
 
     fn set_raw_body(&mut self, raw: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,7 +207,6 @@ impl ResponsePanel {
         self.body.update(cx, |s, cx| s.set_value(text, window, cx));
         cx.notify();
     }
-
 
     /// 项目根（截图等证据文件相对它）
     pub fn set_root(&mut self, root: Option<std::path::PathBuf>) {
@@ -195,7 +220,13 @@ impl ResponsePanel {
     }
 
     /// 本次 Desktop 运行的完整结果
-    pub fn show_result(&mut self, r: &CaseResult, origin: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_result(
+        &mut self,
+        r: &CaseResult,
+        origin: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let resp = r.full_response.as_ref();
         let shown = Shown {
             file: r.rel.clone(),
@@ -204,7 +235,11 @@ impl ResponsePanel {
             protocol: r.protocol,
             responded: r.responded(),
             frames: resp.map(|x| x.frames.clone()).unwrap_or_default(),
-            evidence: resp.and_then(|x| x.evidence.clone()).or_else(|| r.response_snapshot.as_ref().and_then(|s| s.evidence.clone())),
+            evidence: resp.and_then(|x| x.evidence.clone()).or_else(|| {
+                r.response_snapshot
+                    .as_ref()
+                    .and_then(|s| s.evidence.clone())
+            }),
             status: r.status,
             duration_ms: r.duration_ms,
             size: resp.map(|x| x.size),
@@ -216,7 +251,15 @@ impl ResponsePanel {
             body_pretty: None,
             body_truncated: false,
             raw: r.raw_body.clone(),
-            tests: r.tests.iter().map(|t| TestReport { expr: t.expr.clone(), pass: t.pass, detail: t.detail.clone() }).collect(),
+            tests: r
+                .tests
+                .iter()
+                .map(|t| TestReport {
+                    expr: t.expr.clone(),
+                    pass: t.pass,
+                    detail: t.detail.clone(),
+                })
+                .collect(),
             curl: r.curl_cmd.clone(),
             logs: r.logs.clone(),
             origin: origin.to_string(),
@@ -227,12 +270,23 @@ impl ResponsePanel {
 
     /// 正在实时展示这个用例的进度（用例结束后要换成最终结论）
     pub fn is_live_for(&self, file: &str) -> bool {
-        self.shown.as_ref().is_some_and(|s| s.live && s.file == file)
+        self.shown
+            .as_ref()
+            .is_some_and(|s| s.live && s.file == file)
     }
 
     /// 正在运行的界面用例：每完成一步就刷新一次，不必等用例结束
-    pub fn show_live(&mut self, live: &crate::run::LiveCase, window: &mut Window, cx: &mut Context<Self>) {
-        let evidence = codebaby_core::engine::ui::UiEvidence { dir: live.dir.clone(), steps: live.steps.clone(), ..Default::default() };
+    pub fn show_live(
+        &mut self,
+        live: &crate::run::LiveCase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let evidence = codebaby_core::engine::ui::UiEvidence {
+            dir: live.dir.clone(),
+            steps: live.steps.clone(),
+            ..Default::default()
+        };
         let shown = Shown {
             file: live.file.clone(),
             method: "WEB".into(),
@@ -240,23 +294,34 @@ impl ResponsePanel {
             responded: true,
             evidence: Some(evidence),
             passed: true,
-            origin: live.progress.as_ref().map_or_else(|| "进行中".to_string(), |p| format!("进行中 · {p}")),
+            origin: live
+                .progress
+                .as_ref()
+                .map_or_else(|| "进行中".to_string(), |p| format!("进行中 · {p}")),
             live: true,
             ..Default::default()
         };
         self.set(shown, window, cx);
-        self.steps_scroll.scroll_to_item(live.steps.len().saturating_sub(1));
+        self.steps_scroll
+            .scroll_to_item(live.steps.len().saturating_sub(1));
     }
 
     /// 共享历史中的协议结果（可能来自 CLI / CI / AI）
-    pub fn show_report(&mut self, r: &CaseReport, origin: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_report(
+        &mut self,
+        r: &CaseReport,
+        origin: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snap = r.response.as_ref();
         let shown = Shown {
             file: r.file.clone(),
             method: r.method.clone(),
             url: r.url.clone(),
             protocol: r.protocol,
-            responded: snap.is_some() || (matches!(r.protocol, Protocol::Http | Protocol::Ws) && r.status > 0),
+            responded: snap.is_some()
+                || (matches!(r.protocol, Protocol::Http | Protocol::Ws) && r.status > 0),
             frames: snap.map(|s| s.frames.clone()).unwrap_or_default(),
             evidence: snap.and_then(|s| s.evidence.clone()),
             status: r.status,
@@ -284,19 +349,28 @@ impl ResponsePanel {
         self.fields = if shown.body_truncated || shown.raw.is_some() {
             vec![]
         } else {
-            shown.body.as_deref().map(|b| suggest::fields(b, 20, 500)).unwrap_or_default()
+            shown
+                .body
+                .as_deref()
+                .map(|b| suggest::fields(b, 20, 500))
+                .unwrap_or_default()
         };
         if self.tab == RespTab::Fields && self.fields.is_empty() {
             self.tab = RespTab::Body;
         }
         // 失败时直接把视线引到断言；WebSocket 默认看对话
-        let failed_assertions = !shown.passed && !shown.skipped && !shown.tests.is_empty() && shown.error.is_none();
+        let failed_assertions =
+            !shown.passed && !shown.skipped && !shown.tests.is_empty() && shown.error.is_none();
         if failed_assertions || (shown.body.is_none() && !shown.tests.is_empty()) {
             self.tab = RespTab::Tests;
         } else if self.tab == RespTab::Tests && shown.tests.is_empty() {
             self.tab = RespTab::Body;
         }
-        if shown.protocol == Protocol::Ws && !shown.frames.is_empty() && !failed_assertions && matches!(self.tab, RespTab::Body | RespTab::Tests) {
+        if shown.protocol == Protocol::Ws
+            && !shown.frames.is_empty()
+            && !failed_assertions
+            && matches!(self.tab, RespTab::Body | RespTab::Tests)
+        {
             self.tab = RespTab::Dialog;
         }
         if self.tab == RespTab::Dialog && !Self::has_dialog(&shown) {
@@ -306,7 +380,11 @@ impl ResponsePanel {
         if shown.evidence.is_some() {
             self.tab = RespTab::Steps;
         } else if self.tab == RespTab::Steps {
-            self.tab = if failed_assertions { RespTab::Tests } else { RespTab::Body };
+            self.tab = if failed_assertions {
+                RespTab::Tests
+            } else {
+                RespTab::Body
+            };
         }
         self.shown = Some(shown);
         let text = self.body_text().unwrap_or_default();
@@ -319,7 +397,11 @@ impl ResponsePanel {
         match s.protocol {
             Protocol::Ws => !s.frames.is_empty(),
             Protocol::Grpc => s.frames.len() > 2,
-            Protocol::Http | Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => false,
+            Protocol::Http
+            | Protocol::Web
+            | Protocol::Android
+            | Protocol::Desktop
+            | Protocol::Vnc => false,
         }
     }
 
@@ -368,7 +450,9 @@ impl ResponsePanel {
                     Protocol::Http => "响应头",
                     Protocol::Grpc => "元数据",
                     Protocol::Ws => "握手头",
-                    Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => "页面响应头",
+                    Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+                        "页面响应头"
+                    }
                 };
                 match s.map(|s| s.headers.len()).filter(|n| *n > 0) {
                     Some(n) => format!("{title} {n}"),
@@ -376,7 +460,11 @@ impl ResponsePanel {
                 }
             }
             RespTab::Tests => match s.filter(|s| !s.tests.is_empty()) {
-                Some(s) => format!("断言 {}/{}", s.tests.iter().filter(|t| t.pass).count(), s.tests.len()),
+                Some(s) => format!(
+                    "断言 {}/{}",
+                    s.tests.iter().filter(|t| t.pass).count(),
+                    s.tests.len()
+                ),
                 None => "断言".into(),
             },
             RespTab::Curl if protocol == Protocol::Http => "cURL".into(),
@@ -394,7 +482,13 @@ impl ResponsePanel {
         s.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|(_, v)| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .unwrap_or_default()
     }
 
@@ -402,13 +496,43 @@ impl ResponsePanel {
     fn save_binary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &self.shown else { return };
         let Some(bytes) = s.raw.clone() else { return };
-        let disposition = s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v.clone());
-        let from_disposition = disposition.and_then(|d| d.split("filename=").nth(1).map(|f| f.trim_matches(['"', ' ', ';']).to_string()));
-        let ext = gpui_kit::ImageFormat::from_mime_type(&Self::content_type(s)).map(|f| f.extension()).unwrap_or("bin");
-        let from_url = path_and_query(&s.url).split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
-        let name = from_disposition.filter(|f| !f.is_empty()).unwrap_or_else(|| {
-            if from_url.contains('.') { from_url } else { format!("{}.{ext}", if from_url.is_empty() { "response" } else { &from_url }) }
+        let disposition = s
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+            .map(|(_, v)| v.clone());
+        let from_disposition = disposition.and_then(|d| {
+            d.split("filename=")
+                .nth(1)
+                .map(|f| f.trim_matches(['"', ' ', ';']).to_string())
         });
+        let ext = gpui_kit::ImageFormat::from_mime_type(&Self::content_type(s))
+            .map(|f| f.extension())
+            .unwrap_or("bin");
+        let from_url = path_and_query(&s.url)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let name = from_disposition
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| {
+                if from_url.contains('.') {
+                    from_url
+                } else {
+                    format!(
+                        "{}.{ext}",
+                        if from_url.is_empty() {
+                            "response"
+                        } else {
+                            &from_url
+                        }
+                    )
+                }
+            });
         let dir = dirs_download();
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |_, cx| {
@@ -426,7 +550,11 @@ impl ResponsePanel {
         let raw = s.raw.clone().unwrap_or_default();
         let ct = Self::content_type(s);
         let format = gpui_kit::ImageFormat::from_mime_type(&ct);
-        let label = format!("二进制 · {} · {}", if ct.is_empty() { "未知类型" } else { &ct }, human_size(raw.len() as u64));
+        let label = format!(
+            "二进制 · {} · {}",
+            if ct.is_empty() { "未知类型" } else { &ct },
+            human_size(raw.len() as u64)
+        );
         v_flex()
             .flex_1()
             .min_h_0()
@@ -453,9 +581,19 @@ impl ResponsePanel {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().muted)
                     .p_2()
-                    .child(gpui_kit::img(Arc::new(gpui_kit::Image::from_bytes(f, raw.as_ref().clone()))).max_w_full())
+                    .child(
+                        gpui_kit::img(Arc::new(gpui_kit::Image::from_bytes(
+                            f,
+                            raw.as_ref().clone(),
+                        )))
+                        .max_w_full(),
+                    )
                     .into_any_element(),
-                None => empty_hint("非图片的二进制内容（文件下载 / PDF / 压缩包…）：用「另存为…」保存后查看", cx).into_any_element(),
+                None => empty_hint(
+                    "非图片的二进制内容（文件下载 / PDF / 压缩包…）：用「另存为…」保存后查看",
+                    cx,
+                )
+                .into_any_element(),
             })
     }
 
@@ -463,18 +601,26 @@ impl ResponsePanel {
 
     fn emit_add(&mut self, add: Addition, cx: &mut Context<Self>) {
         if let Some(s) = &self.shown {
-            cx.emit(ResponsePanelEvent::Add { file: s.file.clone(), add });
+            cx.emit(ResponsePanelEvent::Add {
+                file: s.file.clone(),
+                add,
+            });
         }
     }
 
     fn capture(&mut self, field: JsonField, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.shown.as_ref().map(|s| s.file.clone()) else { return };
+        let Some(file) = self.shown.as_ref().map(|s| s.file.clone()) else {
+            return;
+        };
         let view = cx.entity().downgrade();
         crate::dialogs::prompt_text(
             window,
             cx,
             "捕获为变量",
-            format!("写入用例的 capture：<名称> ← {}；后续用例用 {{{{名称}}}} 引用", field.path),
+            format!(
+                "写入用例的 capture：<名称> ← {}；后续用例用 {{{{名称}}}} 引用",
+                field.path
+            ),
             field.var_name(),
             "添加",
             move |name, _, cx| {
@@ -504,7 +650,11 @@ impl ResponsePanel {
             .fields
             .iter()
             .enumerate()
-            .filter(|(_, f)| query.is_empty() || f.path.to_lowercase().contains(&query) || f.preview().to_lowercase().contains(&query))
+            .filter(|(_, f)| {
+                query.is_empty()
+                    || f.path.to_lowercase().contains(&query)
+                    || f.preview().to_lowercase().contains(&query)
+            })
             .map(|(ix, f)| {
                 let key = format!("field:{ix}");
                 let (f1, f2, f3, path) = (f.clone(), f.clone(), f.clone(), f.path.clone());
@@ -531,14 +681,22 @@ impl ResponsePanel {
                             .child(f.path.clone())
                             .tooltip({
                                 let p = f.path.clone();
-                                move |window, cx| Tooltip::new(format!("{p}（点击复制路径）")).build(window, cx)
+                                move |window, cx| {
+                                    Tooltip::new(format!("{p}（点击复制路径）")).build(window, cx)
+                                }
                             })
                             .on_click(cx.listener({
                                 let key = key.clone();
                                 move |this, _, _, cx| this.copy(&key, path.clone(), cx)
                             })),
                     )
-                    .child(div().w(px(56.)).flex_shrink_0().text_color(muted).child(f.kind()))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .text_color(muted)
+                            .child(f.kind()),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -561,24 +719,38 @@ impl ResponsePanel {
                                     .xsmall()
                                     .ghost()
                                     .label("断言值")
-                                    .tooltip(format!("expect.body：{}", f1.value_expect().snippet()))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.emit_add(f1.value_expect(), cx))),
+                                    .tooltip(format!(
+                                        "expect.body：{}",
+                                        f1.value_expect().snippet()
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_add(f1.value_expect(), cx)
+                                    })),
                             )
                             .child(
                                 Button::new(("field-type", ix))
                                     .xsmall()
                                     .ghost()
                                     .label("断言类型")
-                                    .tooltip(format!("expect.body：{}（值每次会变时用，如 id / 时间 / token）", f2.type_expect().snippet()))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.emit_add(f2.type_expect(), cx))),
+                                    .tooltip(format!(
+                                        "expect.body：{}（值每次会变时用，如 id / 时间 / token）",
+                                        f2.type_expect().snippet()
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_add(f2.type_expect(), cx)
+                                    })),
                             )
                             .child(
                                 Button::new(("field-capture", ix))
                                     .xsmall()
                                     .ghost()
                                     .label("捕获…")
-                                    .tooltip("写入 capture：<名称> ← 该字段，供后续用例 {{名称}} 引用")
-                                    .on_click(cx.listener(move |this, _, window, cx| this.capture(f3.clone(), window, cx))),
+                                    .tooltip(
+                                        "写入 capture：<名称> ← 该字段，供后续用例 {{名称}} 引用",
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.capture(f3.clone(), window, cx)
+                                    })),
                             ),
                     )
             });
@@ -590,10 +762,25 @@ impl ResponsePanel {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().w(px(240.)).child(Input::new(&self.field_filter).xsmall().cleanable(true)))
-                    .child(div().text_xs().text_color(muted).child(format!("{} · 悬停一行：断言值 / 断言类型 / 捕获为变量，写入 {}", self.fields.len(), s.file))),
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .child(Input::new(&self.field_filter).xsmall().cleanable(true)),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} · 悬停一行：断言值 / 断言类型 / 捕获为变量，写入 {}",
+                        self.fields.len(),
+                        s.file
+                    ))),
             )
-            .child(v_flex().id("resp-fields").flex_1().min_h_0().overflow_y_scroll().children(rows))
+            .child(
+                v_flex()
+                    .id("resp-fields")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -615,7 +802,11 @@ impl ResponsePanel {
                 .flex_shrink_0()
                 .invisible()
                 .group_hover(group, |s| s.visible())
-                .child(Icon::new(IconName::Copy).xsmall().text_color(cx.theme().muted_foreground))
+                .child(
+                    Icon::new(IconName::Copy)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                )
                 .into_any_element()
         }
     }
@@ -632,7 +823,11 @@ impl ResponsePanel {
         Button::new(id)
             .xsmall()
             .ghost()
-            .icon(if copied { IconName::Check } else { IconName::Copy })
+            .icon(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
             .label(if copied { "已复制" } else { label })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(text) = get(this) {
@@ -642,7 +837,12 @@ impl ResponsePanel {
     }
 
     fn toolbar(&self, hint: impl IntoElement, cx: &Context<Self>) -> gpui_kit::Div {
-        h_flex().gap_2().text_xs().text_color(cx.theme().muted_foreground).child(hint).child(div().flex_1())
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(hint)
+            .child(div().flex_1())
     }
 
     // ------------------------------------------------------------ 摘要
@@ -676,8 +876,12 @@ impl ResponsePanel {
             meta.push_str(&format!(" · {}", human_size(size)));
         }
         let view = cx.entity().downgrade();
-        let (method, url, curl, protocol) = (s.method.clone(), s.url.clone(), s.curl.clone(), s.protocol);
-        let tip = format!("{url}\n点击复制地址 · 右键：路径 / 带方法 / {}", command_name(protocol));
+        let (method, url, curl, protocol) =
+            (s.method.clone(), s.url.clone(), s.curl.clone(), s.protocol);
+        let tip = format!(
+            "{url}\n点击复制地址 · 右键：路径 / 带方法 / {}",
+            command_name(protocol)
+        );
         let url_row = h_flex()
             .id("resp-url")
             .group("resp-url")
@@ -709,15 +913,32 @@ impl ResponsePanel {
             .context_menu(move |menu, _, _| {
                 let mut menu = menu
                     .item(copy_item(&view, "复制 URL", "url", url.clone()))
-                    .item(copy_item(&view, "复制路径（不含域名）", "url", path_and_query(&url)))
-                    .item(copy_item(&view, format!("复制「{method} URL」"), "url", format!("{method} {url}")));
+                    .item(copy_item(
+                        &view,
+                        "复制路径（不含域名）",
+                        "url",
+                        path_and_query(&url),
+                    ))
+                    .item(copy_item(
+                        &view,
+                        format!("复制「{method} URL」"),
+                        "url",
+                        format!("{method} {url}"),
+                    ));
                 if let Some(c) = &curl {
-                    menu = menu.item(copy_item(&view, format!("复制为 {} 命令", command_name(protocol)), "url", c.clone()));
+                    menu = menu.item(copy_item(
+                        &view,
+                        format!("复制为 {} 命令", command_name(protocol)),
+                        "url",
+                        c.clone(),
+                    ));
                 }
                 if protocol == Protocol::Http && method.eq_ignore_ascii_case("GET") {
                     let url = url.clone();
                     menu = menu.separator().item(
-                        PopupMenuItem::new("在浏览器中打开").icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&url)),
+                        PopupMenuItem::new("在浏览器中打开")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
                     );
                 }
                 menu
@@ -732,11 +953,26 @@ impl ResponsePanel {
                 h_flex()
                     .gap_2()
                     .child(Icon::new(verdict.0).small().text_color(verdict.1))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(verdict.2))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(verdict.2),
+                    )
                     .child(status_tag)
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(meta))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(meta),
+                    )
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(s.origin.clone())),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(s.origin.clone()),
+                    ),
             )
             .child(div().mx(px(-4.)).child(url_row))
             .when_some(s.error.clone(), |this, e| {
@@ -757,7 +993,9 @@ impl ResponsePanel {
                         .child(div().flex_1().min_w_0().child(e.clone()))
                         .child(self.copy_mark("error", "resp-error", cx))
                         .tooltip(|window, cx| Tooltip::new("点击复制错误信息").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| this.copy("error", e.clone(), cx))),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.copy("error", e.clone(), cx)),
+                        ),
                 )
             })
     }
@@ -771,10 +1009,26 @@ impl ResponsePanel {
         match self.tab {
             RespTab::Body if s.raw.is_some() => self.render_binary(s, cx).into_any_element(),
             // gRPC 非 OK 没有响应消息：直接给出状态与服务端说明
-            RespTab::Body if s.protocol == Protocol::Grpc && s.responded && s.status != 0 && s.body.as_deref().is_none_or(|b| b.trim() == "null") => {
+            RespTab::Body
+                if s.protocol == Protocol::Grpc
+                    && s.responded
+                    && s.status != 0
+                    && s.body.as_deref().is_none_or(|b| b.trim() == "null") =>
+            {
                 let text = codebaby_core::runner::status_text(s.protocol, s.status, true);
-                let msg = s.headers.iter().find(|(k, _)| k == "grpc-message").map(|(_, v)| format!("：{v}")).unwrap_or_default();
-                empty_hint(format!("服务端返回 {text}{msg}；没有响应消息（说明在「元数据」的 grpc-message）"), cx).into_any_element()
+                let msg = s
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "grpc-message")
+                    .map(|(_, v)| format!("：{v}"))
+                    .unwrap_or_default();
+                empty_hint(
+                    format!(
+                        "服务端返回 {text}{msg}；没有响应消息（说明在「元数据」的 grpc-message）"
+                    ),
+                    cx,
+                )
+                .into_any_element()
             }
             RespTab::Body => match &s.body {
                 Some(body) => {
@@ -787,32 +1041,65 @@ impl ResponsePanel {
                         .p_3()
                         .gap_2()
                         .child(
-                            self.toolbar(format!("{kind} · {} · 选中片段 ⌘C 复制", human_size(size)), cx)
-                                .when(is_json, |this| {
-                                    this.child(
-                                        ButtonGroup::new("body-mode")
-                                            .xsmall()
-                                            .outline()
-                                            .compact()
-                                            .child(Button::new("body-pretty").label("格式化").selected(!self.raw_body))
-                                            .child(Button::new("body-raw").label("原始").selected(self.raw_body))
-                                            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                            self.toolbar(
+                                format!("{kind} · {} · 选中片段 ⌘C 复制", human_size(size)),
+                                cx,
+                            )
+                            .when(is_json, |this| {
+                                this.child(
+                                    ButtonGroup::new("body-mode")
+                                        .xsmall()
+                                        .outline()
+                                        .compact()
+                                        .child(
+                                            Button::new("body-pretty")
+                                                .label("格式化")
+                                                .selected(!self.raw_body),
+                                        )
+                                        .child(
+                                            Button::new("body-raw")
+                                                .label("原始")
+                                                .selected(self.raw_body),
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, clicks: &Vec<usize>, window, cx| {
                                                 if let Some(ix) = clicks.first() {
                                                     this.set_raw_body(*ix == 1, window, cx);
                                                 }
-                                            })),
-                                    )
-                                })
-                                .child(self.copy_button("copy-body", "复制响应体", |this| this.body_text(), cx)),
+                                            },
+                                        )),
+                                )
+                            })
+                            .child(self.copy_button(
+                                "copy-body",
+                                "复制响应体",
+                                |this| this.body_text(),
+                                cx,
+                            )),
                         )
                         .when(s.body_truncated, |this| {
-                            this.child(div().text_xs().text_color(cx.theme().warning).child("历史快照只保留了响应的前一部分；点击「发送」获取完整响应"))
+                            this.child(
+                                div().text_xs().text_color(cx.theme().warning).child(
+                                    "历史快照只保留了响应的前一部分；点击「发送」获取完整响应",
+                                ),
+                            )
                         })
-                        .child(div().flex_1().min_h_0().child(Editor::new(&self.body).readonly(true).bordered(false).h_full()))
+                        .child(
+                            div().flex_1().min_h_0().child(
+                                Editor::new(&self.body)
+                                    .readonly(true)
+                                    .bordered(false)
+                                    .h_full(),
+                            ),
+                        )
                         .into_any_element()
                 }
                 None => empty_hint(
-                    if !s.responded { "请求没有拿到响应（见上方错误）" } else { "没有响应快照（较早版本的历史只为失败用例保存）；点击「发送」查看完整响应" },
+                    if !s.responded {
+                        "请求没有拿到响应（见上方错误）"
+                    } else {
+                        "没有响应快照（较早版本的历史只为失败用例保存）；点击「发送」查看完整响应"
+                    },
                     cx,
                 )
                 .into_any_element(),
@@ -822,7 +1109,15 @@ impl ResponsePanel {
             RespTab::Steps => self.render_steps(s, cx).into_any_element(),
             RespTab::Headers => {
                 if s.headers.is_empty() {
-                    return empty_hint(if s.protocol == Protocol::Grpc { "没有元数据" } else { "没有响应头" }, cx).into_any_element();
+                    return empty_hint(
+                        if s.protocol == Protocol::Grpc {
+                            "没有元数据"
+                        } else {
+                            "没有响应头"
+                        },
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 v_flex()
                     .flex_1()
@@ -830,16 +1125,35 @@ impl ResponsePanel {
                     .p_3()
                     .gap_2()
                     .child(
-                        self.toolbar(format!("{} 个响应头 · 点击复制值，右键复制名称或整行", s.headers.len()), cx).child(self.copy_button(
+                        self.toolbar(
+                            format!(
+                                "{} 个响应头 · 点击复制值，右键复制名称或整行",
+                                s.headers.len()
+                            ),
+                            cx,
+                        )
+                        .child(self.copy_button(
                             "copy-headers",
                             "复制全部",
-                            |this| this.shown.as_ref().map(|s| s.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")),
+                            |this| {
+                                this.shown.as_ref().map(|s| {
+                                    s.headers
+                                        .iter()
+                                        .map(|(k, v)| format!("{k}: {v}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                            },
                             cx,
                         )),
                     )
                     .child(
-                        v_flex().id("resp-headers").flex_1().min_h_0().overflow_y_scroll().children(s.headers.iter().enumerate().map(
-                            |(ix, (k, v))| {
+                        v_flex()
+                            .id("resp-headers")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(s.headers.iter().enumerate().map(|(ix, (k, v))| {
                                 let key = format!("header:{ix}");
                                 let (k, v, view) = (k.clone(), v.clone(), view.clone());
                                 h_flex()
@@ -854,8 +1168,21 @@ impl ResponsePanel {
                                     .border_color(cx.theme().border)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(cx.theme().muted))
-                                    .child(div().w(px(180.)).flex_shrink_0().font_weight(FontWeight::MEDIUM).child(k.clone()))
-                                    .child(div().flex_1().min_w_0().font_family(mono.clone()).text_color(muted).child(v.clone()))
+                                    .child(
+                                        div()
+                                            .w(px(180.))
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(k.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(mono.clone())
+                                            .text_color(muted)
+                                            .child(v.clone()),
+                                    )
                                     .child(self.copy_mark(&key, "resp-header", cx))
                                     .on_click(cx.listener({
                                         let (key, v) = (key.clone(), v.clone());
@@ -863,85 +1190,121 @@ impl ResponsePanel {
                                     }))
                                     .context_menu(move |menu, _, _| {
                                         menu.item(copy_item(&view, "复制值", &key, v.clone()))
-                                            .item(copy_item(&view, format!("复制「{k}: …」整行"), &key, format!("{k}: {v}")))
+                                            .item(copy_item(
+                                                &view,
+                                                format!("复制「{k}: …」整行"),
+                                                &key,
+                                                format!("{k}: {v}"),
+                                            ))
                                             .item(copy_item(&view, "复制名称", &key, k.clone()))
                                     })
-                            },
-                        )),
+                            })),
                     )
                     .into_any_element()
             }
             RespTab::Tests => {
                 if s.tests.is_empty() {
-                    return empty_hint("该用例没有断言 —— AI 生成的用例尤其要补上业务断言", cx).into_any_element();
+                    return empty_hint("该用例没有断言 —— AI 生成的用例尤其要补上业务断言", cx)
+                        .into_any_element();
                 }
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .p_3()
                     .gap_2()
-                    .child(self.toolbar("点击复制表达式，右键复制失败详情", cx).child(self.copy_button(
-                        "copy-tests",
-                        "复制结果",
-                        |this| {
-                            this.shown.as_ref().map(|s| {
-                                s.tests
-                                    .iter()
-                                    .map(|t| {
-                                        let mark = if t.pass { "✔" } else { "✘" };
-                                        match &t.detail {
-                                            Some(d) if !t.pass => format!("{mark} {}\n    ↳ {d}", t.expr),
-                                            _ => format!("{mark} {}", t.expr),
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                        },
-                        cx,
-                    )))
-                    .child(v_flex().id("resp-tests").flex_1().min_h_0().overflow_y_scroll().gap_1().children(
-                        s.tests.iter().enumerate().map(|(ix, t)| {
-                            let (icon, color) = if t.pass {
-                                (IconName::CircleCheck, cx.theme().success)
-                            } else {
-                                (IconName::CircleX, cx.theme().danger)
-                            };
-                            let key = format!("test:{ix}");
-                            let (expr, detail, view) = (t.expr.clone(), t.detail.clone(), view.clone());
-                            v_flex()
-                                .id(("resp-test", ix))
-                                .group("resp-test")
-                                .px_1()
-                                .py_1()
-                                .gap_1()
-                                .rounded(cx.theme().radius)
-                                .cursor_pointer()
-                                .hover(|d| d.bg(cx.theme().muted))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .text_xs()
-                                        .child(Icon::new(icon).xsmall().text_color(color))
-                                        .child(div().flex_1().min_w_0().font_family(mono.clone()).child(expr.clone()))
-                                        .child(self.copy_mark(&key, "resp-test", cx)),
-                                )
-                                .when_some(detail.clone(), |this, d| this.child(div().pl_5().text_xs().text_color(muted).child(d)))
-                                .on_click(cx.listener({
-                                    let (key, expr) = (key.clone(), expr.clone());
-                                    move |this, _, _, cx| this.copy(&key, expr.clone(), cx)
-                                }))
-                                .context_menu(move |menu, _, _| {
-                                    let mut menu = menu.item(copy_item(&view, "复制表达式", &key, expr.clone()));
-                                    if let Some(d) = &detail {
-                                        menu = menu
-                                            .item(copy_item(&view, "复制详情", &key, d.clone()))
-                                            .item(copy_item(&view, "复制表达式 + 详情", &key, format!("{expr}\n{d}")));
-                                    }
-                                    menu
+                    .child(self.toolbar("点击复制表达式，右键复制失败详情", cx).child(
+                        self.copy_button(
+                            "copy-tests",
+                            "复制结果",
+                            |this| {
+                                this.shown.as_ref().map(|s| {
+                                    s.tests
+                                        .iter()
+                                        .map(|t| {
+                                            let mark = if t.pass { "✔" } else { "✘" };
+                                            match &t.detail {
+                                                Some(d) if !t.pass => {
+                                                    format!("{mark} {}\n    ↳ {d}", t.expr)
+                                                }
+                                                _ => format!("{mark} {}", t.expr),
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 })
-                        }),
+                            },
+                            cx,
+                        ),
                     ))
+                    .child(
+                        v_flex()
+                            .id("resp-tests")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .children(s.tests.iter().enumerate().map(|(ix, t)| {
+                                let (icon, color) = if t.pass {
+                                    (IconName::CircleCheck, cx.theme().success)
+                                } else {
+                                    (IconName::CircleX, cx.theme().danger)
+                                };
+                                let key = format!("test:{ix}");
+                                let (expr, detail, view) =
+                                    (t.expr.clone(), t.detail.clone(), view.clone());
+                                v_flex()
+                                    .id(("resp-test", ix))
+                                    .group("resp-test")
+                                    .px_1()
+                                    .py_1()
+                                    .gap_1()
+                                    .rounded(cx.theme().radius)
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(cx.theme().muted))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(Icon::new(icon).xsmall().text_color(color))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono.clone())
+                                                    .child(expr.clone()),
+                                            )
+                                            .child(self.copy_mark(&key, "resp-test", cx)),
+                                    )
+                                    .when_some(detail.clone(), |this, d| {
+                                        this.child(
+                                            div().pl_5().text_xs().text_color(muted).child(d),
+                                        )
+                                    })
+                                    .on_click(cx.listener({
+                                        let (key, expr) = (key.clone(), expr.clone());
+                                        move |this, _, _, cx| this.copy(&key, expr.clone(), cx)
+                                    }))
+                                    .context_menu(move |menu, _, _| {
+                                        let mut menu = menu.item(copy_item(
+                                            &view,
+                                            "复制表达式",
+                                            &key,
+                                            expr.clone(),
+                                        ));
+                                        if let Some(d) = &detail {
+                                            menu = menu
+                                                .item(copy_item(&view, "复制详情", &key, d.clone()))
+                                                .item(copy_item(
+                                                    &view,
+                                                    "复制表达式 + 详情",
+                                                    &key,
+                                                    format!("{expr}\n{d}"),
+                                                ));
+                                        }
+                                        menu
+                                    })
+                            })),
+                    )
                     .into_any_element()
             }
             RespTab::Curl => match &s.curl {
@@ -951,8 +1314,19 @@ impl ResponsePanel {
                     .p_3()
                     .gap_2()
                     .child(
-                        self.toolbar(format!("等价的 {} 命令（secret 已脱敏），可直接粘贴到终端复现", command_name(s.protocol)), cx)
-                            .child(self.copy_button("copy-curl", "复制命令", |this| this.shown.as_ref().and_then(|s| s.curl.clone()), cx)),
+                        self.toolbar(
+                            format!(
+                                "等价的 {} 命令（secret 已脱敏），可直接粘贴到终端复现",
+                                command_name(s.protocol)
+                            ),
+                            cx,
+                        )
+                        .child(self.copy_button(
+                            "copy-curl",
+                            "复制命令",
+                            |this| this.shown.as_ref().and_then(|s| s.curl.clone()),
+                            cx,
+                        )),
                     )
                     .child(
                         div()
@@ -979,17 +1353,25 @@ impl ResponsePanel {
             },
             RespTab::Logs => {
                 if s.logs.is_empty() {
-                    return empty_hint("脚本没有输出内容（在 pre / post 中调用 log(...) 才会有）", cx).into_any_element();
+                    return empty_hint(
+                        "脚本没有输出内容（在 pre / post 中调用 log(...) 才会有）",
+                        cx,
+                    )
+                    .into_any_element();
                 }
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .p_3()
                     .gap_2()
-                    .child(
-                        self.toolbar(format!("{} 行", s.logs.len()), cx)
-                            .child(self.copy_button("copy-logs", "复制全部", |this| this.shown.as_ref().map(|s| s.logs.join("\n")), cx)),
-                    )
+                    .child(self.toolbar(format!("{} 行", s.logs.len()), cx).child(
+                        self.copy_button(
+                            "copy-logs",
+                            "复制全部",
+                            |this| this.shown.as_ref().map(|s| s.logs.join("\n")),
+                            cx,
+                        ),
+                    ))
                     .child(
                         v_flex()
                             .id("resp-logs")
@@ -1008,11 +1390,18 @@ impl ResponsePanel {
 }
 
 /// 右键菜单项：复制 text，并在 key 对应的位置显示「已复制」
-fn copy_item(view: &WeakEntity<ResponsePanel>, label: impl Into<SharedString>, key: &str, text: String) -> PopupMenuItem {
+fn copy_item(
+    view: &WeakEntity<ResponsePanel>,
+    label: impl Into<SharedString>,
+    key: &str,
+    text: String,
+) -> PopupMenuItem {
     let (view, key) = (view.clone(), key.to_string());
-    PopupMenuItem::new(label).icon(IconName::Copy).on_click(move |_, _, cx| {
-        let _ = view.update(cx, |p, cx| p.copy(&key, text.clone(), cx));
-    })
+    PopupMenuItem::new(label)
+        .icon(IconName::Copy)
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |p, cx| p.copy(&key, text.clone(), cx));
+        })
 }
 
 /// 等价命令的工具名
@@ -1033,25 +1422,48 @@ impl ResponsePanel {
 
     /// 大图查看器：全部截图在一个接近窗口大小的弹窗里，左侧步骤列表，右侧大图（可放大到原始大小）
     fn open_viewer(&mut self, step_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ev) = self.shown.as_ref().and_then(|s| s.evidence.clone()) else { return };
+        let Some(ev) = self.shown.as_ref().and_then(|s| s.evidence.clone()) else {
+            return;
+        };
         let dir = ev.abs_dir(self.root.as_deref());
         let steps: Vec<ViewerStep> = ev
             .steps
             .iter()
             .filter_map(|s| {
                 let file = dir.join(s.screenshot.as_ref()?);
-                Some(ViewerStep { index: s.index, title: s.title.clone(), status: s.status, detail: s.detail.clone(), at_ms: s.at_ms, duration_ms: s.duration_ms, size: codebaby_core::engine::ui::image_size(&file), file })
+                Some(ViewerStep {
+                    index: s.index,
+                    title: s.title.clone(),
+                    status: s.status,
+                    detail: s.detail.clone(),
+                    at_ms: s.at_ms,
+                    duration_ms: s.duration_ms,
+                    size: codebaby_core::engine::ui::image_size(&file),
+                    file,
+                })
             })
             .collect();
         if steps.is_empty() {
             return;
         }
-        let start = ev.steps.get(step_ix).and_then(|s| steps.iter().position(|v| v.index == s.index)).unwrap_or(0);
+        let start = ev
+            .steps
+            .get(step_ix)
+            .and_then(|s| steps.iter().position(|v| v.index == s.index))
+            .unwrap_or(0);
         let vp = window.viewport_size();
-        let (w, h) = (px((f32::from(vp.width) - 80.).max(900.)), px((f32::from(vp.height) - 240.).max(420.)));
+        let (w, h) = (
+            px((f32::from(vp.width) - 80.).max(900.)),
+            px((f32::from(vp.height) - 240.).max(420.)),
+        );
         let viewer = cx.new(|cx| StepViewer::new(steps, start, (w, h), cx));
         let focus = viewer.clone();
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("步骤截图").w(w + px(48.)).child(div().h(h).child(viewer.clone())));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("步骤截图")
+                .w(w + px(48.))
+                .child(div().h(h).child(viewer.clone()))
+        });
         window.defer(cx, move |window, cx| {
             let handle = focus.read(cx).focus_handle(cx);
             handle.focus(window, cx);
@@ -1061,14 +1473,29 @@ impl ResponsePanel {
     /// 步骤：每一步一行（状态 · 描述 · 耗时 · 说明），左侧截图缩略图，点击放大；上方运行环境，下方失败现场
     fn render_steps(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
         use codebaby_core::engine::ui::UiStepStatus;
-        let Some(ev) = s.evidence.clone() else { return empty_hint("没有步骤记录", cx).into_any_element() };
+        let Some(ev) = s.evidence.clone() else {
+            return empty_hint("没有步骤记录", cx).into_any_element();
+        };
         let theme = cx.theme();
-        let (muted, success, danger, warning, border, radius) = (theme.muted_foreground, theme.success, theme.danger, theme.warning, theme.border, theme.radius);
+        let (muted, success, danger, warning, border, radius) = (
+            theme.muted_foreground,
+            theme.success,
+            theme.danger,
+            theme.warning,
+            theme.border,
+            theme.radius,
+        );
         let mono = theme.mono_font_family.clone();
         let root = self.root.clone();
         let dir = ev.abs_dir(root.as_deref());
         let shots = ev.steps.iter().filter(|st| st.screenshot.is_some()).count();
-        let env_line = ev.environment.iter().filter(|(k, _)| k != "User-Agent").map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(" · ");
+        let env_line = ev
+            .environment
+            .iter()
+            .filter(|(k, _)| k != "User-Agent")
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let rows = ev.steps.iter().enumerate().map(|(ix, st)| {
             let (mark, color) = match st.status {
                 UiStepStatus::Passed => ("✔", success),
@@ -1083,14 +1510,33 @@ impl ResponsePanel {
                     .flex_shrink_0()
                     .rounded(radius)
                     .border_1()
-                    .border_color(if st.status == UiStepStatus::Failed { danger } else { border })
+                    .border_color(if st.status == UiStepStatus::Failed {
+                        danger
+                    } else {
+                        border
+                    })
                     .overflow_hidden()
                     .cursor_pointer()
-                    .child({ use gpui_kit::StyledImage as _; gpui_kit::img(dir.join(f)).w(px(166.)).h(px(103.)).object_fit(gpui_kit::ObjectFit::Contain) })
+                    .child({
+                        use gpui_kit::StyledImage as _;
+                        gpui_kit::img(dir.join(f))
+                            .w(px(166.))
+                            .h(px(103.))
+                            .object_fit(gpui_kit::ObjectFit::Contain)
+                    })
                     .tooltip(|window, cx| Tooltip::new("点击查看大图").build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_viewer(ix, window, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_viewer(ix, window, cx)),
+                    )
                     .into_any_element(),
-                None => div().w(px(168.)).h(px(24.)).flex_shrink_0().text_xs().text_color(muted).child("（无截图）").into_any_element(),
+                None => div()
+                    .w(px(168.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("（无截图）")
+                    .into_any_element(),
             };
             h_flex()
                 .id(("ui-step-row", ix))
@@ -1109,11 +1555,32 @@ impl ResponsePanel {
                             h_flex()
                                 .gap_2()
                                 .child(div().text_color(color).child(mark))
-                                .child(div().text_xs().font_family(mono.clone()).text_color(muted).child(format!("#{}", st.index)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(format!("#{}", st.index)),
+                                )
                                 .child(div().text_sm().min_w_0().child(st.title.clone())),
                         )
-                        .child(div().text_xs().text_color(muted).child(format!("{:.1}s · {}ms", st.at_ms as f64 / 1000.0, st.duration_ms)))
-                        .when_some(st.detail.clone(), |this, d| this.child(div().text_xs().text_color(if st.status == UiStepStatus::Failed { danger } else { muted }).child(d))),
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "{:.1}s · {}ms",
+                            st.at_ms as f64 / 1000.0,
+                            st.duration_ms
+                        )))
+                        .when_some(st.detail.clone(), |this, d| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if st.status == UiStepStatus::Failed {
+                                        danger
+                                    } else {
+                                        muted
+                                    })
+                                    .child(d),
+                            )
+                        }),
                 )
         });
         let open_dir = dir.clone();
@@ -1173,53 +1640,126 @@ impl ResponsePanel {
     /// 对话：按时间列出发出（→）与收到（←）的每条消息；点击复制内容
     fn render_dialog(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, primary, success, border) = (theme.muted_foreground, theme.primary, theme.success, theme.border);
+        let (muted, primary, success, border) = (
+            theme.muted_foreground,
+            theme.primary,
+            theme.success,
+            theme.border,
+        );
         let mono = theme.mono_font_family.clone();
-        let sent = s.frames.iter().filter(|f| f.sent && f.kind != "close").count();
-        let received = s.frames.iter().filter(|f| !f.sent && f.kind != "close").count();
+        let sent = s
+            .frames
+            .iter()
+            .filter(|f| f.sent && f.kind != "close")
+            .count();
+        let received = s
+            .frames
+            .iter()
+            .filter(|f| !f.sent && f.kind != "close")
+            .count();
         v_flex()
             .flex_1()
             .min_h_0()
             .p_3()
             .gap_2()
-            .child(self.toolbar(format!("发出 {sent} 条 · 收到 {received} 条 · 点击一条复制内容"), cx).child(self.copy_button(
-                "copy-dialog",
-                "复制全部",
-                |this| {
-                    this.shown.as_ref().map(|s| {
-                        s.frames.iter().map(|f| format!("{} {:>6}ms {}{}", if f.sent { "→" } else { "←" }, f.at_ms, if f.kind == "text" || f.kind == "message" { String::new() } else { format!("[{}] ", f.kind) }, f.data)).collect::<Vec<_>>().join("\n")
-                    })
-                },
-                cx,
-            )))
-            .child(v_flex().id("resp-dialog").flex_1().min_h_0().overflow_y_scroll().children(s.frames.iter().enumerate().map(|(ix, f)| {
-                let key = format!("frame:{ix}");
-                let data = f.data.clone();
-                let (arrow, color) = if f.sent { ("→", primary) } else { ("←", success) };
-                let kind = match f.kind.as_str() {
-                    "close" => Some("关闭"),
-                    "binary" => Some("二进制 base64"),
-                    _ => None,
-                };
-                h_flex()
-                    .id(("resp-frame", ix))
-                    .group("resp-frame")
-                    .gap_3()
-                    .px_1()
-                    .py_1()
-                    .items_start()
-                    .text_xs()
-                    .border_b_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(cx.theme().muted))
-                    .child(div().w(px(14.)).flex_shrink_0().text_color(color).font_weight(FontWeight::SEMIBOLD).child(arrow))
-                    .child(div().w(px(56.)).flex_shrink_0().text_color(muted).font_family(mono.clone()).child(format!("{} ms", f.at_ms)))
-                    .when_some(kind, |this, k| this.child(Tag::secondary().xsmall().child(k)))
-                    .child(div().flex_1().min_w_0().font_family(mono.clone()).when(f.kind == "close", |d| d.text_color(muted)).child(f.data.clone()))
-                    .child(self.copy_mark(&key, "resp-frame", cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.copy(&key, data.clone(), cx)))
-            })))
+            .child(
+                self.toolbar(
+                    format!("发出 {sent} 条 · 收到 {received} 条 · 点击一条复制内容"),
+                    cx,
+                )
+                .child(self.copy_button(
+                    "copy-dialog",
+                    "复制全部",
+                    |this| {
+                        this.shown.as_ref().map(|s| {
+                            s.frames
+                                .iter()
+                                .map(|f| {
+                                    format!(
+                                        "{} {:>6}ms {}{}",
+                                        if f.sent { "→" } else { "←" },
+                                        f.at_ms,
+                                        if f.kind == "text" || f.kind == "message" {
+                                            String::new()
+                                        } else {
+                                            format!("[{}] ", f.kind)
+                                        },
+                                        f.data
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                    },
+                    cx,
+                )),
+            )
+            .child(
+                v_flex()
+                    .id("resp-dialog")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(s.frames.iter().enumerate().map(|(ix, f)| {
+                        let key = format!("frame:{ix}");
+                        let data = f.data.clone();
+                        let (arrow, color) = if f.sent {
+                            ("→", primary)
+                        } else {
+                            ("←", success)
+                        };
+                        let kind = match f.kind.as_str() {
+                            "close" => Some("关闭"),
+                            "binary" => Some("二进制 base64"),
+                            _ => None,
+                        };
+                        h_flex()
+                            .id(("resp-frame", ix))
+                            .group("resp-frame")
+                            .gap_3()
+                            .px_1()
+                            .py_1()
+                            .items_start()
+                            .text_xs()
+                            .border_b_1()
+                            .border_color(border)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(cx.theme().muted))
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(color)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(arrow),
+                            )
+                            .child(
+                                div()
+                                    .w(px(56.))
+                                    .flex_shrink_0()
+                                    .text_color(muted)
+                                    .font_family(mono.clone())
+                                    .child(format!("{} ms", f.at_ms)),
+                            )
+                            .when_some(kind, |this, k| {
+                                this.child(Tag::secondary().xsmall().child(k))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono.clone())
+                                    .when(f.kind == "close", |d| d.text_color(muted))
+                                    .child(f.data.clone()),
+                            )
+                            .child(self.copy_mark(&key, "resp-frame", cx))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy(&key, data.clone(), cx)
+                                }),
+                            )
+                    })),
+            )
     }
 }
 
@@ -1256,7 +1796,11 @@ impl Render for ResponsePanel {
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::Inbox).large())
                 .child(div().text_sm().child("还没有响应"))
-                .child(div().text_xs().child("点击「发送」，或在底部结果中选择一次运行"))
+                .child(
+                    div()
+                        .text_xs()
+                        .child("点击「发送」，或在底部结果中选择一次运行"),
+                )
                 .into_any_element();
         };
         let tabs = self.visible_tabs();
@@ -1291,9 +1835,15 @@ pub(crate) fn downloads_dir() -> std::path::PathBuf {
 }
 
 fn dirs_download() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ".".into());
     let dl = home.join("Downloads");
-    if dl.is_dir() { dl } else { home }
+    if dl.is_dir() {
+        dl
+    } else {
+        home
+    }
 }
 
 #[cfg(test)]
@@ -1302,8 +1852,14 @@ mod tests {
 
     #[test]
     fn path_and_query_strips_scheme_and_host() {
-        assert_eq!(path_and_query("http://127.0.0.1:18087/api/v1/items?id=11&page=0"), "/api/v1/items?id=11&page=0");
+        assert_eq!(
+            path_and_query("http://127.0.0.1:18087/api/v1/items?id=11&page=0"),
+            "/api/v1/items?id=11&page=0"
+        );
         assert_eq!(path_and_query("https://api.example.com"), "/");
-        assert_eq!(path_and_query("/already/relative?x=1"), "/already/relative?x=1");
+        assert_eq!(
+            path_and_query("/already/relative?x=1"),
+            "/already/relative?x=1"
+        );
     }
 }

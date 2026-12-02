@@ -12,7 +12,15 @@ pub struct DiscoveredCase {
     pub chain: Vec<Collection>,
 }
 
-const IGNORED_DIRS: &[&str] = &["envs", "node_modules", ".git", crate::history::STATE_DIR, "target", ".idea", ".vscode"];
+const IGNORED_DIRS: &[&str] = &[
+    "envs",
+    "node_modules",
+    ".git",
+    crate::history::STATE_DIR,
+    "target",
+    ".idea",
+    ".vscode",
+];
 
 /// 项目根配置文件名
 pub const PROJECT_FILE: &str = "codebaby.json";
@@ -99,7 +107,11 @@ pub fn discover(paths: &[PathBuf]) -> Result<Vec<DiscoveredCase>> {
             .entry(parent)
             .or_insert_with(|| collection_chain(&root, f.parent().unwrap_or(&root)))
             .clone();
-        cases.push(DiscoveredCase { path: f, rel, chain });
+        cases.push(DiscoveredCase {
+            path: f,
+            rel,
+            chain,
+        });
     }
     cases.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(cases)

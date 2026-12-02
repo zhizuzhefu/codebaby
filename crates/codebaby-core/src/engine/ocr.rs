@@ -60,7 +60,13 @@ pub const DEFAULT_LANGUAGES: [&str; 2] = ["zh-Hans", "en-US"];
 pub trait Engine: Sync {
     fn name(&self) -> &'static str;
     /// `region` 是要识别的像素范围（None = 整张图）；返回的坐标是整张图上的像素
-    fn recognize(&self, image: &[u8], size: (u32, u32), region: Option<(u32, u32, u32, u32)>, languages: &[String]) -> Result<Vec<Line>>;
+    fn recognize(
+        &self,
+        image: &[u8],
+        size: (u32, u32),
+        region: Option<(u32, u32, u32, u32)>,
+        languages: &[String],
+    ) -> Result<Vec<Line>>;
     /// 引擎支持的识别语言（`doctor` 用）
     fn languages(&self) -> Result<Vec<String>>;
 }
@@ -73,7 +79,9 @@ fn platform_engine() -> Result<&'static dyn Engine> {
 
 #[cfg(not(target_os = "macos"))]
 fn platform_engine() -> Result<&'static dyn Engine> {
-    anyhow::bail!("本平台暂不支持文字识别（OCR）：目前只有 macOS 提供（使用系统自带的 Vision 框架）")
+    anyhow::bail!(
+        "本平台暂不支持文字识别（OCR）：目前只有 macOS 提供（使用系统自带的 Vision 框架）"
+    )
 }
 
 /// 当前平台的识别引擎
@@ -123,25 +131,48 @@ fn key_of(image: &[u8], region: Option<(u32, u32, u32, u32)>, languages: &[Strin
 
 /// 图片的像素尺寸（只读文件头）
 pub fn image_dimensions(image: &[u8]) -> Result<(u32, u32)> {
-    image::ImageReader::new(Cursor::new(image)).with_guessed_format().context("无法识别截图格式")?.into_dimensions().context("读取截图尺寸失败")
+    image::ImageReader::new(Cursor::new(image))
+        .with_guessed_format()
+        .context("无法识别截图格式")?
+        .into_dimensions()
+        .context("读取截图尺寸失败")
 }
 
 /// 识别一张图。`region` 缩小识别范围（更快也更准）；结果按图片内容缓存。
-pub fn recognize(image: &[u8], region: Option<&Region>, languages: &[String]) -> Result<Arc<Frame>> {
+pub fn recognize(
+    image: &[u8],
+    region: Option<&Region>,
+    languages: &[String],
+) -> Result<Arc<Frame>> {
     let size = image_dimensions(image)?;
     let px = match region {
-        Some(r) => Some(r.to_pixels(size.0, size.1).context("区域 region 是空的（x / y / w / h 取 0~1，且宽高大于 0）")?),
+        Some(r) => Some(
+            r.to_pixels(size.0, size.1)
+                .context("区域 region 是空的（x / y / w / h 取 0~1，且宽高大于 0）")?,
+        ),
         None => None,
     };
     let key = key_of(image, px, languages);
-    if let Some(hit) = cache().lock().ok().and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, f)| f.clone())) {
+    if let Some(hit) = cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, f)| f.clone()))
+    {
         LAST.with(|l| *l.borrow_mut() = Some(hit.clone()));
         return Ok(hit);
     }
-    let langs: Vec<String> = if languages.is_empty() { DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect() } else { languages.to_vec() };
+    let langs: Vec<String> = if languages.is_empty() {
+        DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect()
+    } else {
+        languages.to_vec()
+    };
     let mut lines = engine()?.recognize(image, size, px, &langs)?;
     sort_reading_order(&mut lines);
-    let frame = Arc::new(Frame { width: size.0, height: size.1, lines });
+    let frame = Arc::new(Frame {
+        width: size.0,
+        height: size.1,
+        lines,
+    });
     if let Ok(mut c) = cache().lock() {
         c.push_back((key, frame.clone()));
         while c.len() > CACHE_SIZE {
@@ -154,21 +185,32 @@ pub fn recognize(image: &[u8], region: Option<&Region>, languages: &[String]) ->
 
 /// 阅读顺序：先按行（纵向重叠超过一半算同一行）自上而下，行内自左而右
 pub fn sort_reading_order(lines: &mut [Line]) {
-    lines.sort_by(|a, b| a.rect.y.partial_cmp(&b.rect.y).unwrap_or(std::cmp::Ordering::Equal));
+    lines.sort_by(|a, b| {
+        a.rect
+            .y
+            .partial_cmp(&b.rect.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     // 把纵向重叠的归到同一行，再行内按 x 排
     let mut i = 0;
     while i < lines.len() {
         let (top, bottom) = (lines[i].rect.y, lines[i].rect.y + lines[i].rect.h);
         let mut j = i + 1;
         while j < lines.len() {
-            let overlap = (lines[j].rect.y + lines[j].rect.h).min(bottom) - lines[j].rect.y.max(top);
+            let overlap =
+                (lines[j].rect.y + lines[j].rect.h).min(bottom) - lines[j].rect.y.max(top);
             if overlap > 0.5 * lines[j].rect.h.min(bottom - top) {
                 j += 1;
             } else {
                 break;
             }
         }
-        lines[i..j].sort_by(|a, b| a.rect.x.partial_cmp(&b.rect.x).unwrap_or(std::cmp::Ordering::Equal));
+        lines[i..j].sort_by(|a, b| {
+            a.rect
+                .x
+                .partial_cmp(&b.rect.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         i = j;
     }
 }
@@ -178,13 +220,22 @@ mod tests {
     use super::*;
 
     fn line(t: &str, x: f64, y: f64, w: f64, h: f64) -> Line {
-        Line { text: t.into(), rect: Rect { x, y, w, h }, confidence: 1.0, glyphs: vec![] }
+        Line {
+            text: t.into(),
+            rect: Rect { x, y, w, h },
+            confidence: 1.0,
+            glyphs: vec![],
+        }
     }
 
     #[test]
     fn reading_order_groups_rows_then_sorts_left_to_right() {
         // 同一行（y 相近）里的先后顺序被打乱，下面还有一行
-        let mut v = vec![line("右", 800.0, 102.0, 50.0, 40.0), line("下", 10.0, 300.0, 50.0, 40.0), line("左", 10.0, 100.0, 50.0, 40.0)];
+        let mut v = vec![
+            line("右", 800.0, 102.0, 50.0, 40.0),
+            line("下", 10.0, 300.0, 50.0, 40.0),
+            line("左", 10.0, 100.0, 50.0, 40.0),
+        ];
         sort_reading_order(&mut v);
         let t: Vec<&str> = v.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(t, ["左", "右", "下"]);

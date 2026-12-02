@@ -7,17 +7,18 @@
 //! - 只读行：继承自集合的请求头、自动生成的请求头（Content-Type 等），让最终发送的内容一目了然
 //! - 未改动的行原样写回（保留 filename / type 等表格不展示的字段）
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
-    v_flex,
+    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    Render, SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, SharedString, Styled as _, Subscription, Window,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +82,21 @@ impl EventEmitter<KvTableEvent> for KvTable {}
 
 fn decode(mode: KvMode, v: &Value) -> (bool, bool, String) {
     match (mode, v) {
-        (KvMode::Multipart, Value::Object(o)) => (true, true, o.get("file").and_then(Value::as_str).unwrap_or_default().to_string()),
+        (KvMode::Multipart, Value::Object(o)) => (
+            true,
+            true,
+            o.get("file")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
         (_, Value::Object(o)) => (
             !o.get("disabled").and_then(Value::as_bool).unwrap_or(false),
             false,
-            o.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+            o.get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         ),
         (_, Value::String(s)) => (true, false, s.clone()),
         (_, other) => (true, false, other.to_string()),
@@ -110,7 +121,17 @@ fn parse_bulk(text: &str) -> Vec<(String, String, bool)> {
 
 impl KvTable {
     pub fn new(mode: KvMode, key_label: &'static str) -> Self {
-        Self { mode, key_label, value_label: "值", rows: vec![], next_id: 0, bulk: None, readonly: vec![], base_dir: None, _subscriptions: vec![] }
+        Self {
+            mode,
+            key_label,
+            value_label: "值",
+            rows: vec![],
+            next_id: 0,
+            bulk: None,
+            readonly: vec![],
+            base_dir: None,
+            _subscriptions: vec![],
+        }
     }
 
     /// 自定义值列的表头与占位（捕获表：「来源」）
@@ -148,7 +169,11 @@ impl KvTable {
 
     /// 全部值文本（变量引用预览用）
     pub fn texts(&self, cx: &gpui_kit::App) -> String {
-        self.entries(cx).into_iter().map(|(_, v, _)| v).collect::<Vec<_>>().join("\n")
+        self.entries(cx)
+            .into_iter()
+            .map(|(_, v, _)| v)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// 当前内容 (名称, 值, 启用)：批量编辑模式下以文本为准
@@ -166,38 +191,92 @@ impl KvTable {
     }
 
     fn push_row(&mut self, init: RowInit, window: &mut Window, cx: &mut Context<Self>) {
-        let RowInit { key, enabled, file, text, original } = init;
+        let RowInit {
+            key,
+            enabled,
+            file,
+            text,
+            original,
+        } = init;
         let id = self.next_id;
         self.next_id += 1;
-        let key_state = cx.new(|cx| InputState::new(window, cx).placeholder(self.key_label).default_value(key.clone()));
-        let value_ph = if file { "文件路径（相对用例目录）" } else { self.value_label };
-        let value_state = cx.new(|cx| InputState::new(window, cx).placeholder(value_ph).default_value(text.clone()));
+        let key_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(self.key_label)
+                .default_value(key.clone())
+        });
+        let value_ph = if file {
+            "文件路径（相对用例目录）"
+        } else {
+            self.value_label
+        };
+        let value_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(value_ph)
+                .default_value(text.clone())
+        });
         for input in [&key_state, &value_state] {
-            self._subscriptions.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.ensure_blank_row(window, cx);
-                    cx.emit(KvTableEvent::Changed);
-                    cx.notify();
-                }
-            }));
+            self._subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.ensure_blank_row(window, cx);
+                        cx.emit(KvTableEvent::Changed);
+                        cx.notify();
+                    }
+                },
+            ));
         }
-        self.rows.push(Row { id, enabled, file, key: key_state, value: value_state, original: original.map(|o| (key, enabled, file, text, o)) });
+        self.rows.push(Row {
+            id,
+            enabled,
+            file,
+            key: key_state,
+            value: value_state,
+            original: original.map(|o| (key, enabled, file, text, o)),
+        });
     }
 
     /// 末尾始终保留一行空白行：在里面输入即新增一行（Postman 的交互）
     fn ensure_blank_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rows.last().is_none_or(|r| !Self::is_blank(r, cx)) {
-            self.push_row(RowInit { key: String::new(), enabled: true, file: false, text: String::new(), original: None }, window, cx);
+            self.push_row(
+                RowInit {
+                    key: String::new(),
+                    enabled: true,
+                    file: false,
+                    text: String::new(),
+                    original: None,
+                },
+                window,
+                cx,
+            );
         }
     }
 
-    pub fn load(&mut self, map: Option<&Map<String, Value>>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn load(
+        &mut self,
+        map: Option<&Map<String, Value>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rows.clear();
         self._subscriptions.clear();
         self.bulk = None;
         for (k, v) in map.into_iter().flatten() {
             let (enabled, file, text) = decode(self.mode, v);
-            self.push_row(RowInit { key: k.clone(), enabled, file, text, original: Some(v.clone()) }, window, cx);
+            self.push_row(
+                RowInit {
+                    key: k.clone(),
+                    enabled,
+                    file,
+                    text,
+                    original: Some(v.clone()),
+                },
+                window,
+                cx,
+            );
         }
         self.ensure_blank_row(window, cx);
         cx.notify();
@@ -207,7 +286,14 @@ impl KvTable {
         let mut out = Map::new();
         if self.bulk.is_some() {
             for (k, v, on) in self.entries(cx) {
-                out.insert(k, if self.mode == KvMode::Toggle && !on { json!({ "value": v, "disabled": true }) } else { Value::String(v) });
+                out.insert(
+                    k,
+                    if self.mode == KvMode::Toggle && !on {
+                        json!({ "value": v, "disabled": true })
+                    } else {
+                        Value::String(v)
+                    },
+                );
             }
             return out;
         }
@@ -260,8 +346,13 @@ impl KvTable {
     fn set_file(&mut self, id: usize, file: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
             r.file = file;
-            let ph = if file { "文件路径（相对用例目录）" } else { self.value_label };
-            r.value.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+            let ph = if file {
+                "文件路径（相对用例目录）"
+            } else {
+                self.value_label
+            };
+            r.value
+                .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
         }
         cx.emit(KvTableEvent::Changed);
         cx.notify();
@@ -274,7 +365,16 @@ impl KvTable {
                 let toggle = self.mode == KvMode::Toggle;
                 let map: Map<String, Value> = parse_bulk(&bulk.read(cx).value())
                     .into_iter()
-                    .map(|(k, v, on)| (k, if on || !toggle { Value::String(v) } else { json!({ "value": v, "disabled": true }) }))
+                    .map(|(k, v, on)| {
+                        (
+                            k,
+                            if on || !toggle {
+                                Value::String(v)
+                            } else {
+                                json!({ "value": v, "disabled": true })
+                            },
+                        )
+                    })
                     .collect();
                 self.load(Some(&map), window, cx);
             }
@@ -291,11 +391,12 @@ impl KvTable {
                         .placeholder("每行一个「名称: 值」，// 开头表示停用。可直接粘贴浏览器开发者工具里的请求头".to_string())
                 });
                 editor.update(cx, |s, cx| s.set_value(text, window, cx));
-                self._subscriptions.push(cx.subscribe(&editor, |_, _, ev: &InputEvent, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        cx.emit(KvTableEvent::Changed);
-                    }
-                }));
+                self._subscriptions
+                    .push(cx.subscribe(&editor, |_, _, ev: &InputEvent, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            cx.emit(KvTableEvent::Changed);
+                        }
+                    }));
                 self.bulk = Some(editor);
             }
         }
@@ -305,11 +406,20 @@ impl KvTable {
 
     /// 选择上传文件：用例目录内写相对路径，其余写绝对路径
     fn pick_file(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择上传文件".into()) });
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择上传文件".into()),
+        });
         let base = self.base_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(p) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(p) = paths.into_iter().next() else {
+                return;
+            };
             let text = relative_to(&p, base.as_deref());
             let _ = this.update_in(cx, |t, window, cx| {
                 if let Some(r) = t.rows.iter().find(|r| r.id == id) {
@@ -342,14 +452,24 @@ const ACTION_W: f32 = 76.;
 impl Render for KvTable {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, head_bg, radius) = (theme.border, theme.muted_foreground, theme.table_head, theme.radius);
+        let (border, muted, head_bg, radius) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.table_head,
+            theme.radius,
+        );
         let mono = theme.mono_font_family.clone();
         let toggle = self.mode == KvMode::Toggle;
         let multipart = self.mode == KvMode::Multipart;
         let in_bulk = self.bulk.is_some();
         let last = self.rows.len().saturating_sub(1);
         let filled: Vec<bool> = self.rows.iter().map(|r| !Self::is_blank(r, cx)).collect();
-        let all_on = self.rows.iter().zip(&filled).filter(|(_, f)| **f).all(|(r, _)| r.enabled);
+        let all_on = self
+            .rows
+            .iter()
+            .zip(&filled)
+            .filter(|(_, f)| **f)
+            .all(|(r, _)| r.enabled);
         // 被用例同名启用行覆盖的只读行（名称不区分大小写）
         let own_keys: Vec<String> = self
             .rows
@@ -360,7 +480,12 @@ impl Render for KvTable {
             .collect();
 
         let cell = move |w: Option<f32>| {
-            let d = div().h_full().flex().items_center().border_r_1().border_color(border);
+            let d = div()
+                .h_full()
+                .flex()
+                .items_center()
+                .border_r_1()
+                .border_color(border);
             match w {
                 Some(w) => d.w(px(w)).flex_shrink_0(),
                 None => d.flex_1().min_w_0(),
@@ -380,25 +505,49 @@ impl Render for KvTable {
                     cell(Some(CHECK_W)).justify_center().child(
                         Checkbox::new("kv-all")
                             .checked(all_on)
-                            .tooltip(if all_on { "全部停用" } else { "全部启用" })
+                            .tooltip(if all_on {
+                                "全部停用"
+                            } else {
+                                "全部启用"
+                            })
                             .on_click(cx.listener(|this, v: &bool, _, cx| this.toggle_all(*v, cx))),
                     ),
                 )
             })
-            .when(!in_bulk, |this| this.child(cell(Some(KEY_W)).px_2().child(self.key_label)).child(cell(None).px_2().child(self.value_label)))
-            .when(in_bulk, |this| this.child(cell(None).px_2().child("每行「名称: 值」，// 开头 = 停用")))
-            .child(h_flex().w(px(ACTION_W)).flex_shrink_0().justify_center().when(!multipart, |this| {
-                this.child(
-                    Button::new("kv-bulk")
-                        .ghost()
-                        .xsmall()
-                        .label(if in_bulk { "表格编辑" } else { "批量编辑" })
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_bulk(window, cx))),
-                )
-            }));
+            .when(!in_bulk, |this| {
+                this.child(cell(Some(KEY_W)).px_2().child(self.key_label))
+                    .child(cell(None).px_2().child(self.value_label))
+            })
+            .when(in_bulk, |this| {
+                this.child(cell(None).px_2().child("每行「名称: 值」，// 开头 = 停用"))
+            })
+            .child(
+                h_flex()
+                    .w(px(ACTION_W))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .when(!multipart, |this| {
+                        this.child(
+                            Button::new("kv-bulk")
+                                .ghost()
+                                .xsmall()
+                                .label(if in_bulk {
+                                    "表格编辑"
+                                } else {
+                                    "批量编辑"
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.toggle_bulk(window, cx)),
+                                ),
+                        )
+                    }),
+            );
 
         let body = match &self.bulk {
-            Some(editor) => div().h(px(200.)).child(Editor::new(editor).h_full()).into_any_element(),
+            Some(editor) => div()
+                .h(px(200.))
+                .child(Editor::new(editor).h_full())
+                .into_any_element(),
             None => v_flex()
                 .children(self.rows.iter().enumerate().map(|(ix, r)| {
                     let id = r.id;
@@ -411,19 +560,35 @@ impl Render for KvTable {
                         .border_b_1()
                         .border_color(border)
                         .when(toggle, |this| {
-                            this.child(cell(Some(CHECK_W)).justify_center().when(!blank_last, |c| {
-                                c.child(
-                                    Checkbox::new(("kv-on", id))
-                                        .checked(enabled)
-                                        .tooltip(if enabled { "已启用：取消勾选则保留但不发送" } else { "已停用：保留在用例里但不发送" })
-                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| this.toggle(id, *checked, cx))),
-                                )
-                            }))
+                            this.child(cell(Some(CHECK_W)).justify_center().when(
+                                !blank_last,
+                                |c| {
+                                    c.child(
+                                        Checkbox::new(("kv-on", id))
+                                            .checked(enabled)
+                                            .tooltip(if enabled {
+                                                "已启用：取消勾选则保留但不发送"
+                                            } else {
+                                                "已停用：保留在用例里但不发送"
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, checked: &bool, _, cx| {
+                                                    this.toggle(id, *checked, cx)
+                                                },
+                                            )),
+                                    )
+                                },
+                            ))
                         })
                         .child(
                             cell(Some(KEY_W))
                                 .when(!enabled, |d| d.opacity(0.45))
-                                .child(div().flex_1().min_w_0().child(Input::new(&r.key).small().appearance(false)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&r.key).small().appearance(false)),
+                                )
                                 .when(multipart && !blank_last, |this| {
                                     this.child(
                                         Button::new(("kv-kind", id))
@@ -432,14 +597,21 @@ impl Render for KvTable {
                                             .label(if file { "文件" } else { "文本" })
                                             .icon(IconName::ChevronDown)
                                             .tooltip("切换文本字段 / 文件字段")
-                                            .on_click(cx.listener(move |this, _, window, cx| this.set_file(id, !file, window, cx))),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_file(id, !file, window, cx)
+                                            })),
                                     )
                                 }),
                         )
                         .child(
                             cell(None)
                                 .when(!enabled, |d| d.opacity(0.45))
-                                .child(div().flex_1().min_w_0().child(Input::new(&r.value).small().appearance(false)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&r.value).small().appearance(false)),
+                                )
                                 .when(multipart && file, |this| {
                                     this.child(
                                         Button::new(("kv-pick", id))
@@ -447,22 +619,38 @@ impl Render for KvTable {
                                             .ghost()
                                             .icon(IconName::FolderOpen)
                                             .label("选择文件")
-                                            .on_click(cx.listener(move |this, _, window, cx| this.pick_file(id, window, cx))),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.pick_file(id, window, cx)
+                                            })),
                                     )
                                 }),
                         )
-                        .child(div().w(px(ACTION_W)).flex_shrink_0().flex().justify_center().when(!blank_last, |this| {
-                            this.child(
-                                div().invisible().group_hover("kv-row", |d| d.visible()).child(
-                                    Button::new(("kv-remove", id))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .tooltip("删除")
-                                        .on_click(cx.listener(move |this, _, window, cx| this.remove(id, window, cx))),
-                                ),
-                            )
-                        }))
+                        .child(
+                            div()
+                                .w(px(ACTION_W))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .when(!blank_last, |this| {
+                                    this.child(
+                                        div()
+                                            .invisible()
+                                            .group_hover("kv-row", |d| d.visible())
+                                            .child(
+                                                Button::new(("kv-remove", id))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Delete)
+                                                    .tooltip("删除")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.remove(id, window, cx)
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                }),
+                        )
                 }))
                 .into_any_element(),
         };
@@ -481,8 +669,20 @@ impl Render for KvTable {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .when(toggle, |this| this.child(cell(Some(CHECK_W)).justify_center().child(Icon::new(IconName::Info).xsmall())))
-                    .child(cell(Some(KEY_W)).px_2().font_family(mono.clone()).when(overridden, |d| d.line_through()).child(r.key.clone()))
+                    .when(toggle, |this| {
+                        this.child(
+                            cell(Some(CHECK_W))
+                                .justify_center()
+                                .child(Icon::new(IconName::Info).xsmall()),
+                        )
+                    })
+                    .child(
+                        cell(Some(KEY_W))
+                            .px_2()
+                            .font_family(mono.clone())
+                            .when(overridden, |d| d.line_through())
+                            .child(r.key.clone()),
+                    )
                     .child(
                         cell(None)
                             .px_2()
@@ -498,11 +698,13 @@ impl Render for KvTable {
                                     .when(overridden, |d| d.line_through())
                                     .child(r.value.clone()),
                             )
-                            .child(div().flex_shrink_0().child(SharedString::from(if overridden {
-                                format!("{} · 已被上方同名覆盖", r.source)
-                            } else {
-                                r.source.clone()
-                            }))),
+                            .child(div().flex_shrink_0().child(SharedString::from(
+                                if overridden {
+                                    format!("{} · 已被上方同名覆盖", r.source)
+                                } else {
+                                    r.source.clone()
+                                },
+                            ))),
                     )
                     .child(div().w(px(ACTION_W)).flex_shrink_0())
             })
@@ -515,7 +717,9 @@ impl Render for KvTable {
             .overflow_hidden()
             .child(header)
             .child(body)
-            .when(!readonly.is_empty() && !in_bulk, |this| this.children(readonly))
+            .when(!readonly.is_empty() && !in_bulk, |this| {
+                this.children(readonly)
+            })
     }
 }
 
@@ -525,7 +729,9 @@ mod tests {
 
     #[test]
     fn bulk_text_parses_like_postman() {
-        let rows = parse_bulk("Authorization: Bearer {{token}}\n// X-Debug: 1\n\nAccept:application/json\nbad-line");
+        let rows = parse_bulk(
+            "Authorization: Bearer {{token}}\n// X-Debug: 1\n\nAccept:application/json\nbad-line",
+        );
         assert_eq!(
             rows,
             vec![

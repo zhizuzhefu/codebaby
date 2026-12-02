@@ -13,7 +13,8 @@ pub struct ScaffoldEntry {
 const PROJECT: &str = "{\n  \"version\": 1,\n  \"defaultEnv\": \"dev\",\n  \"vars\": {},\n  \"timeoutMs\": 30000\n}\n";
 const ENV_DEV: &str = "{\n  \"vars\": {\n    \"baseUrl\": \"http://localhost:8080\"\n  }\n}\n";
 const ENV_PROD: &str = "{\n  \"vars\": {\n    \"baseUrl\": \"https://api.example.com\"\n  }\n}\n";
-const DEMO_COLLECTION: &str = "{\n  \"name\": \"demo\",\n  \"tags\": [\"smoke\"],\n  \"vars\": {}\n}\n";
+const DEMO_COLLECTION: &str =
+    "{\n  \"name\": \"demo\",\n  \"tags\": [\"smoke\"],\n  \"vars\": {}\n}\n";
 const DEMO_HEALTH: &str = r#"{
   "name": "health",
   "tags": ["smoke"],
@@ -68,12 +69,18 @@ fn any_gitignore_has(root: &Path, patterns: &[&str]) -> bool {
 
 /// 项目根（或所属 git 根）.gitignore 是否已忽略本机覆盖文件
 pub fn local_env_ignored(root: &Path) -> bool {
-    any_gitignore_has(root, &["envs/*.local.json", "*.local.json", "/envs/*.local.json"])
+    any_gitignore_has(
+        root,
+        &["envs/*.local.json", "*.local.json", "/envs/*.local.json"],
+    )
 }
 
 /// 项目根（或所属 git 根）.gitignore 是否已忽略运行历史目录 `.codebaby/`
 pub fn state_dir_ignored(root: &Path) -> bool {
-    any_gitignore_has(root, &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"])
+    any_gitignore_has(
+        root,
+        &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"],
+    )
 }
 
 /// 幂等确保 `dir/.gitignore` 忽略 `.codebaby/` 与 `envs/*.local.json`：不覆盖已有内容，仅追加缺失条目
@@ -82,8 +89,14 @@ pub fn ensure_gitignore(dir: &Path) -> Result<bool> {
     if !path.exists() {
         return write_new(&path, GITIGNORE);
     }
-    let has_state = gitignore_has(&path, &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"]);
-    let has_local = gitignore_has(&path, &["envs/*.local.json", "*.local.json", "/envs/*.local.json"]);
+    let has_state = gitignore_has(
+        &path,
+        &[".codebaby/", ".codebaby", "/.codebaby/", "/.codebaby"],
+    );
+    let has_local = gitignore_has(
+        &path,
+        &["envs/*.local.json", "*.local.json", "/envs/*.local.json"],
+    );
     if has_state && has_local {
         return Ok(false);
     }
@@ -134,7 +147,9 @@ pub fn init_project_with(dir: &Path, base_url: Option<&str>) -> Result<Vec<Scaff
             if !(u.starts_with("http://") || u.starts_with("https://")) {
                 anyhow::bail!("--base-url 要以 http:// 或 https:// 开头：{u}");
             }
-            serde_json::to_string_pretty(&serde_json::json!({ "vars": { "baseUrl": u.trim_end_matches('/') } }))? + "\n"
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "vars": { "baseUrl": u.trim_end_matches('/') } }),
+            )? + "\n"
         }
         None => ENV_DEV.to_string(),
     };
@@ -149,9 +164,15 @@ pub fn init_project_with(dir: &Path, base_url: Option<&str>) -> Result<Vec<Scaff
     let mut out = vec![];
     for (rel, content) in files {
         let path = dir.join(rel);
-        out.push(ScaffoldEntry { created: write_new(&path, content)?, path });
+        out.push(ScaffoldEntry {
+            created: write_new(&path, content)?,
+            path,
+        });
     }
-    out.push(ScaffoldEntry { created: ensure_gitignore(dir)?, path: dir.join(".gitignore") });
+    out.push(ScaffoldEntry {
+        created: ensure_gitignore(dir)?,
+        path: dir.join(".gitignore"),
+    });
     out.extend(crate::guide::write_agent_entry(dir)?);
     Ok(out)
 }
@@ -161,7 +182,8 @@ fn write_new(path: &Path, content: &str) -> Result<bool> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
     }
     crate::fsx::write(path, content).with_context(|| format!("写入失败: {}", path.display()))?;
     Ok(true)
@@ -176,7 +198,10 @@ pub fn check_name(name: &str) -> Result<()> {
     if n.contains(['/', '\\']) || n == "." || n == ".." || n.starts_with('.') {
         bail!("名称不能包含路径分隔符或以 . 开头: {n}");
     }
-    if matches!(n, crate::runner::discover::PROJECT_FILE | "collection.json" | "envs") {
+    if matches!(
+        n,
+        crate::runner::discover::PROJECT_FILE | "collection.json" | "envs"
+    ) {
         bail!("{n} 是保留名称");
     }
     Ok(())
@@ -187,7 +212,15 @@ pub fn slug(name: &str) -> String {
     let s: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .map(|c| {
+            if c.is_whitespace()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
     let s = s.trim_matches('-').to_string();
     if s.is_empty() {
@@ -240,7 +273,13 @@ pub fn new_case(dir: &Path, name: &str, method: &str, url: &str) -> Result<PathB
 }
 
 /// 新建 gRPC 用例：message 缺省用方法的请求骨架（调用方从 .proto / 反射取到时传入）
-pub fn new_grpc_case(dir: &Path, name: &str, target: &str, method: &str, message: Option<serde_json::Value>) -> Result<PathBuf> {
+pub fn new_grpc_case(
+    dir: &Path,
+    name: &str,
+    target: &str,
+    method: &str,
+    message: Option<serde_json::Value>,
+) -> Result<PathBuf> {
     let doc = serde_json::json!({
         "name": name.trim(),
         "grpc": {
@@ -331,15 +370,34 @@ fn write_case(dir: &Path, name: &str, doc: &serde_json::Value) -> Result<PathBuf
 /// - `base_url` 给定且 URL 以它开头 → 替换为 `{{baseUrl}}`，用例跨环境可用
 /// - 名称缺省取「方法 + 路径末段」
 /// - multipart 的 @文件 相对 `cwd` 存在时写成绝对路径（粘贴来源的工作目录与用例目录不同）
-pub fn new_case_from_curl(dir: &Path, name: Option<&str>, curl: &str, base_url: Option<&str>, cwd: Option<&Path>) -> Result<PathBuf> {
+pub fn new_case_from_curl(
+    dir: &Path,
+    name: Option<&str>,
+    curl: &str,
+    base_url: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
     let mut doc = crate::importer::import_curl(curl)?;
-    let url = doc["request"]["url"].as_str().unwrap_or_default().to_string();
-    if let Some(base) = base_url.map(|b| b.trim_end_matches('/')).filter(|b| !b.is_empty()) {
-        if let Some(rest) = url.strip_prefix(base).filter(|r| r.is_empty() || r.starts_with(['/', '?'])) {
+    let url = doc["request"]["url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if let Some(base) = base_url
+        .map(|b| b.trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+    {
+        if let Some(rest) = url
+            .strip_prefix(base)
+            .filter(|r| r.is_empty() || r.starts_with(['/', '?']))
+        {
             doc["request"]["url"] = serde_json::json!(format!("{{{{baseUrl}}}}{rest}"));
         }
     }
-    if let (Some(cwd), Some(parts)) = (cwd, doc.pointer_mut("/request/body/multipart").and_then(|m| m.as_object_mut())) {
+    if let (Some(cwd), Some(parts)) = (
+        cwd,
+        doc.pointer_mut("/request/body/multipart")
+            .and_then(|m| m.as_object_mut()),
+    ) {
         for v in parts.values_mut() {
             if let Some(f) = v.get("file").and_then(|f| f.as_str()).map(PathBuf::from) {
                 if f.is_relative() && cwd.join(&f).is_file() {
@@ -348,12 +406,26 @@ pub fn new_case_from_curl(dir: &Path, name: Option<&str>, curl: &str, base_url: 
             }
         }
     }
-    let method = doc["request"]["method"].as_str().unwrap_or("GET").to_string();
+    let method = doc["request"]["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .to_string();
     let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => n.to_string(),
         None => {
-            let path = url.split(['?', '#']).next().unwrap_or("").split("://").last().unwrap_or("");
-            let seg = path.split('/').skip(1).filter(|s| !s.is_empty() && !s.contains("{{")).last().unwrap_or("request");
+            let path = url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .split("://")
+                .last()
+                .unwrap_or("");
+            let seg = path
+                .split('/')
+                .skip(1)
+                .filter(|s| !s.is_empty() && !s.contains("{{"))
+                .last()
+                .unwrap_or("request");
             format!("{} {seg}", method.to_lowercase())
         }
     };
@@ -374,7 +446,10 @@ pub fn new_collection(parent: &Path, name: &str) -> Result<PathBuf> {
         bail!("目录已存在: {}", dir.display());
     }
     let doc = serde_json::json!({ "name": name.trim() });
-    write_new(&dir.join("collection.json"), &crate::fmt::canonical_collection_text(&doc))?;
+    write_new(
+        &dir.join("collection.json"),
+        &crate::fmt::canonical_collection_text(&doc),
+    )?;
     Ok(dir)
 }
 
@@ -428,7 +503,11 @@ pub fn duplicate(path: &Path, new_name: &str) -> Result<PathBuf> {
     }
     if is_case {
         std::fs::copy(path, &target).with_context(|| format!("复制失败: {}", path.display()))?;
-        retitle(&target, name.trim_end_matches(".json"), crate::fmt::canonical_case_text)?;
+        retitle(
+            &target,
+            name.trim_end_matches(".json"),
+            crate::fmt::canonical_case_text,
+        )?;
     } else {
         copy_dir(path, &target)?;
         let cfg = target.join("collection.json");
@@ -441,9 +520,13 @@ pub fn duplicate(path: &Path, new_name: &str) -> Result<PathBuf> {
 
 /// 已有 name 字段的文件：改为新名称（用例去掉 NN- 编号前缀）
 fn retitle(file: &Path, name: &str, canonical: fn(&serde_json::Value) -> String) -> Result<()> {
-    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?).with_context(|| format!("解析失败: {}", file.display()))?;
+    let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?)
+        .with_context(|| format!("解析失败: {}", file.display()))?;
     if let Some(obj) = doc.as_object_mut().filter(|o| o.contains_key("name")) {
-        let title = name.split_once('-').filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())).map_or(name, |(_, t)| t);
+        let title = name
+            .split_once('-')
+            .filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
+            .map_or(name, |(_, t)| t);
         obj.insert("name".into(), title.into());
         crate::fsx::write(file, canonical(&doc))?;
     }
@@ -457,7 +540,8 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &dest)?;
         } else {
-            std::fs::copy(entry.path(), &dest).with_context(|| format!("复制失败: {}", entry.path().display()))?;
+            std::fs::copy(entry.path(), &dest)
+                .with_context(|| format!("复制失败: {}", entry.path().display()))?;
         }
     }
     Ok(())
@@ -498,30 +582,44 @@ mod tests {
     fn new_case_from_browser_curl() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = "curl 'https://api.x.com/v1/orders?page=2' \\\n  -H 'accept: application/json' \\\n  -H 'content-type: application/json' \\\n  -b 'sid=abc; theme=dark' \\\n  --data-raw $'{\"note\":\"it\\'s\"}'";
-        let f = new_case_from_curl(dir.path(), None, cmd, Some("https://api.x.com/"), None).unwrap();
+        let f =
+            new_case_from_curl(dir.path(), None, cmd, Some("https://api.x.com/"), None).unwrap();
         assert_eq!(f.file_name().unwrap(), "01-post-orders.json");
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(v["request"]["method"], "POST");
         assert_eq!(v["request"]["url"], "{{baseUrl}}/v1/orders?page=2");
         assert_eq!(v["request"]["body"]["json"]["note"], "it's");
         assert_eq!(v["request"]["headers"]["Cookie"], "sid=abc; theme=dark");
-        assert!(v["request"]["headers"].get("content-type").is_none(), "json body 自动补 Content-Type");
+        assert!(
+            v["request"]["headers"].get("content-type").is_none(),
+            "json body 自动补 Content-Type"
+        );
         crate::config::load_strict::<crate::config::TestCase>(&f).unwrap();
     }
 
     #[test]
     fn curl_form_multipart_get_and_auth() {
-        let v = crate::importer::import_curl("curl -u admin:pw -F title=报告 -F 'f=@./a.png;type=image/png' http://h/up").unwrap();
+        let v = crate::importer::import_curl(
+            "curl -u admin:pw -F title=报告 -F 'f=@./a.png;type=image/png' http://h/up",
+        )
+        .unwrap();
         assert_eq!(v["request"]["method"], "POST");
-        assert_eq!(v["request"]["headers"]["Authorization"], "Basic YWRtaW46cHc=");
+        assert_eq!(
+            v["request"]["headers"]["Authorization"],
+            "Basic YWRtaW46cHc="
+        );
         assert_eq!(v["request"]["body"]["multipart"]["title"], "报告");
         assert_eq!(v["request"]["body"]["multipart"]["f"]["file"], "./a.png");
         assert_eq!(v["request"]["body"]["multipart"]["f"]["type"], "image/png");
-        let v = crate::importer::import_curl("curl -G http://h/s -d q=1 --data-urlencode 'w=a b'").unwrap();
+        let v = crate::importer::import_curl("curl -G http://h/s -d q=1 --data-urlencode 'w=a b'")
+            .unwrap();
         assert_eq!(v["request"]["method"], "GET");
         assert_eq!(v["request"]["query"]["q"], "1");
         assert_eq!(v["request"]["query"]["w"], "a b");
-        let v = crate::importer::import_curl("curl -X PUT --data-urlencode 'w=a b' --url=http://h/s").unwrap();
+        let v =
+            crate::importer::import_curl("curl -X PUT --data-urlencode 'w=a b' --url=http://h/s")
+                .unwrap();
         assert_eq!(v["request"]["method"], "PUT");
         assert_eq!(v["request"]["body"]["form"]["w"], "a b");
         // 自己的 dry-run 输出能原样导回
@@ -537,9 +635,14 @@ mod tests {
         std::fs::write(dir.path().join("07-b.json"), "{}").unwrap();
         let f = new_case(dir.path(), "Create Order", "post", "").unwrap();
         assert_eq!(f.file_name().unwrap(), "08-create-order.json");
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(v["request"]["method"], "POST");
-        assert_eq!(v["expect"], serde_json::json!({"status": 200}), "新用例默认断言状态码（声明式 expect）");
+        assert_eq!(
+            v["expect"],
+            serde_json::json!({"status": 200}),
+            "新用例默认断言状态码（声明式 expect）"
+        );
         assert!(v.get("tests").is_none());
     }
 
@@ -560,12 +663,18 @@ mod tests {
         let demo = dir.path().join("collections/demo");
         let copy = duplicate(&demo.join("01-health.json"), "03-health-v2").unwrap();
         assert_eq!(copy.file_name().unwrap(), "03-health-v2.json");
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
         assert_eq!(v["name"], "health-v2");
-        assert!(duplicate(&demo.join("01-health.json"), "03-health-v2").unwrap_err().to_string().contains("已存在"));
+        assert!(duplicate(&demo.join("01-health.json"), "03-health-v2")
+            .unwrap_err()
+            .to_string()
+            .contains("已存在"));
         let col = duplicate(&demo, "demo-copy").unwrap();
         assert!(col.join("01-health.json").exists() && col.join("03-health-v2.json").exists());
-        let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(col.join("collection.json")).unwrap()).unwrap();
+        let c: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(col.join("collection.json")).unwrap())
+                .unwrap();
         assert_eq!(c["name"], "demo-copy");
     }
 }

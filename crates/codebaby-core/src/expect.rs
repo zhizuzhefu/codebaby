@@ -46,11 +46,28 @@ impl Expect {
 }
 
 /// 运算符（期望值是对象且所有键都在此列表中时按运算符解释）
-pub const OPERATORS: &[&str] =
-    &["eq", "ne", "gt", "gte", "lt", "lte", "type", "exists", "contains", "startsWith", "endsWith", "matches", "len", "oneOf", "values"];
+pub const OPERATORS: &[&str] = &[
+    "eq",
+    "ne",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "type",
+    "exists",
+    "contains",
+    "startsWith",
+    "endsWith",
+    "matches",
+    "len",
+    "oneOf",
+    "values",
+];
 
 /// `type` 运算符可选值
-pub const TYPES: &[&str] = &["string", "number", "integer", "boolean", "null", "array", "object"];
+pub const TYPES: &[&str] = &[
+    "string", "number", "integer", "boolean", "null", "array", "object",
+];
 
 /// 期望值是否为运算符对象
 pub fn is_operator_object(v: &Value) -> bool {
@@ -70,32 +87,63 @@ pub struct Actual<'a> {
 pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOutcome> {
     let mut out = vec![];
     if let Some(st) = &expect.status {
-        let show = |c: &u16| if actual.protocol == Protocol::Grpc { crate::config::protocols::grpc_code_name(*c) } else { c.to_string() };
+        let show = |c: &u16| {
+            if actual.protocol == Protocol::Grpc {
+                crate::config::protocols::grpc_code_name(*c)
+            } else {
+                c.to_string()
+            }
+        };
         match st.resolve_for(actual.protocol, vars) {
             Ok(list) => {
                 let expr = match list.as_slice() {
                     [one] => format!("status = {}", show(one)),
-                    many => format!("status ∈ [{}]", many.iter().map(show).collect::<Vec<_>>().join(", ")),
+                    many => format!(
+                        "status ∈ [{}]",
+                        many.iter().map(show).collect::<Vec<_>>().join(", ")
+                    ),
                 };
                 let pass = list.contains(&actual.status);
                 // gRPC 错误状态带上服务端给的说明（grpc-message），不用再去翻元数据
-                let why = actual.headers.iter().find(|(k, _)| actual.protocol == Protocol::Grpc && k == "grpc-message").map(|(_, v)| format!("：{v}")).unwrap_or_default();
-                out.push(outcome(expr, (!pass).then(|| format!("实际 {}{why}", show(&actual.status)))));
+                let why = actual
+                    .headers
+                    .iter()
+                    .find(|(k, _)| actual.protocol == Protocol::Grpc && k == "grpc-message")
+                    .map(|(_, v)| format!("：{v}"))
+                    .unwrap_or_default();
+                out.push(outcome(
+                    expr,
+                    (!pass).then(|| format!("实际 {}{why}", show(&actual.status))),
+                ));
             }
-            Err(e) => out.push(outcome(format!("status = {}", match st {
-                ExpectStatus::Var(t) => t.clone(),
-                ExpectStatus::Names(n) => n.join(", "),
-                ExpectStatus::One(c) => c.to_string(),
-                ExpectStatus::Many(v) => format!("{v:?}"),
-            }), Some(e))),
+            Err(e) => out.push(outcome(
+                format!(
+                    "status = {}",
+                    match st {
+                        ExpectStatus::Var(t) => t.clone(),
+                        ExpectStatus::Names(n) => n.join(", "),
+                        ExpectStatus::One(c) => c.to_string(),
+                        ExpectStatus::Many(v) => format!("{v:?}"),
+                    }
+                ),
+                Some(e),
+            )),
         }
     }
     for (name, want) in &expect.headers {
         let want = render(want, vars);
-        let values: Vec<&str> = actual.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect();
+        let values: Vec<&str> = actual
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect();
         let got = (!values.is_empty()).then(|| Value::String(values.join(", ")));
         let detail = check(got.as_ref(), &want, false).err();
-        out.push(outcome(format!("header {name} {}", describe(&want)), detail));
+        out.push(outcome(
+            format!("header {name} {}", describe(&want)),
+            detail,
+        ));
     }
     if expect.body.is_empty() {
         return out;
@@ -109,7 +157,10 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
             Some(v) => v.clone(),
             None if is_root(path) => Value::String(actual.body.to_string()),
             None => {
-                out.push(outcome(expr, Some(format!("响应体不是 JSON：{}", clip(actual.body, 80)))));
+                out.push(outcome(
+                    expr,
+                    Some(format!("响应体不是 JSON：{}", clip(actual.body, 80))),
+                ));
                 continue;
             }
         };
@@ -138,30 +189,52 @@ pub struct Captured {
 
 /// 按声明从响应中取值写入运行时变量。来源：响应体路径（缺省）或 `header:名称`
 pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
-    let mut res = Captured { vars: vec![], failures: vec![] };
+    let mut res = Captured {
+        vars: vec![],
+        failures: vec![],
+    };
     let parsed: Option<Value> = serde_json::from_str(actual.body).ok();
     for (name, from) in spec {
         let Some(from) = from.as_str() else {
-            res.failures.push(outcome(format!("capture {name}"), Some("来源必须是字符串：响应体路径或 header:名称".into())));
+            res.failures.push(outcome(
+                format!("capture {name}"),
+                Some("来源必须是字符串：响应体路径或 header:名称".into()),
+            ));
             continue;
         };
         let expr = format!("capture {name} ← {from}");
         if let Some(h) = from.strip_prefix("header:") {
-            match actual.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(h.trim())) {
+            match actual
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(h.trim()))
+            {
                 Some((_, v)) => res.vars.push((name.clone(), VarVal::Str(v.clone()))),
-                None => res.failures.push(outcome(expr, Some(format!("响应中没有响应头 {}", h.trim())))),
+                None => res.failures.push(outcome(
+                    expr,
+                    Some(format!("响应中没有响应头 {}", h.trim())),
+                )),
             }
             continue;
         }
         let Some(root) = &parsed else {
-            res.failures.push(outcome(expr, Some(format!("响应体不是 JSON：{}", clip(actual.body, 80)))));
+            res.failures.push(outcome(
+                expr,
+                Some(format!("响应体不是 JSON：{}", clip(actual.body, 80))),
+            ));
             continue;
         };
         match select(root, from) {
-            Ok(sel) if sel.wildcard => res.failures.push(outcome(expr, Some("捕获路径不能包含 [*]：请写出具体下标".into()))),
+            Ok(sel) if sel.wildcard => res.failures.push(outcome(
+                expr,
+                Some("捕获路径不能包含 [*]：请写出具体下标".into()),
+            )),
             Ok(sel) => match sel.items.first().and_then(|(_, v)| *v) {
                 Some(v) => res.vars.push((name.clone(), to_var(v))),
-                None => res.failures.push(outcome(expr, Some(format!("响应中没有 {}", trim_root(from))))),
+                None => res.failures.push(outcome(
+                    expr,
+                    Some(format!("响应中没有 {}", trim_root(from))),
+                )),
             },
             Err(e) => res.failures.push(outcome(expr, Some(e))),
         }
@@ -171,21 +244,43 @@ pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
 
 /// 校验期望值本身的写法（validate 用）：返回问题描述
 pub fn lint_matcher(want: &Value) -> Vec<String> {
-    let Value::Object(m) = want else { return vec![] };
+    let Value::Object(m) = want else {
+        return vec![];
+    };
     if !is_operator_object(want) {
         // 混了运算符名和普通字段：多半是拼错了运算符
-        let unknown: Vec<&String> = m.keys().filter(|k| !OPERATORS.contains(&k.as_str())).collect();
+        let unknown: Vec<&String> = m
+            .keys()
+            .filter(|k| !OPERATORS.contains(&k.as_str()))
+            .collect();
         if unknown.len() < m.len() {
             return vec![format!(
                 "运算符对象里有未知运算符 {}（可用：{}）",
-                unknown.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("、"),
+                unknown
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、"),
                 OPERATORS.join(" / ")
             )];
         }
         // 只有一个拼错的运算符（{"lenn": 1}、{"startswith": "x"}）：会被当成整体比较对象，运行时才失败
-        let near: Vec<String> = m.keys().filter_map(|k| near_operator(k).map(|op| format!("{k} → {op}"))).collect();
+        let near: Vec<String> = m
+            .keys()
+            .filter_map(|k| near_operator(k).map(|op| format!("{k} → {op}")))
+            .collect();
         if !near.is_empty() {
-            return vec![format!("{} 不是运算符，是不是想写 {}？要整体比较对象请写 {{\"eq\": {{…}}}}", near.iter().map(|n| n.split(" → ").next().unwrap_or_default()).collect::<Vec<_>>().join("、"), near.iter().map(|n| n.split(" → ").nth(1).unwrap_or_default()).collect::<Vec<_>>().join("、"))];
+            return vec![format!(
+                "{} 不是运算符，是不是想写 {}？要整体比较对象请写 {{\"eq\": {{…}}}}",
+                near.iter()
+                    .map(|n| n.split(" → ").next().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                near.iter()
+                    .map(|n| n.split(" → ").nth(1).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            )];
         }
         return vec![];
     }
@@ -221,7 +316,11 @@ fn near_operator(key: &str) -> Option<&'static str> {
         for (i, ca) in a.iter().enumerate() {
             let mut cur = vec![i + 1];
             for (j, cb) in b.iter().enumerate() {
-                cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+                cur.push(
+                    (prev[j] + usize::from(ca != cb))
+                        .min(prev[j + 1] + 1)
+                        .min(cur[j] + 1),
+                );
             }
             prev = cur;
         }
@@ -229,12 +328,19 @@ fn near_operator(key: &str) -> Option<&'static str> {
     }
     let k = key.to_lowercase();
     // 常见的普通字段名，不当成拼写错误
-    if matches!(k.as_str(), "value" | "values_" | "name" | "names" | "types" | "id" | "ids" | "length" | "size") && !OPERATORS.contains(&key) {
+    if matches!(
+        k.as_str(),
+        "value" | "values_" | "name" | "names" | "types" | "id" | "ids" | "length" | "size"
+    ) && !OPERATORS.contains(&key)
+    {
         return None;
     }
     OPERATORS.iter().copied().find(|op| {
         let o = op.to_lowercase();
-        k == o || (o.len() >= 3 && k.len() >= 3 && distance(&k, &o) <= if o.len() >= 6 { 2 } else { 1 })
+        k == o
+            || (o.len() >= 3
+                && k.len() >= 3
+                && distance(&k, &o) <= if o.len() >= 6 { 2 } else { 1 })
     })
 }
 
@@ -264,7 +370,9 @@ fn is_root(path: &str) -> bool {
 
 fn trim_root(path: &str) -> &str {
     let p = path.trim();
-    p.strip_prefix("$.").or_else(|| p.strip_prefix('$')).unwrap_or(p)
+    p.strip_prefix("$.")
+        .or_else(|| p.strip_prefix('$'))
+        .unwrap_or(p)
 }
 
 fn display_path(path: &str) -> String {
@@ -298,11 +406,16 @@ fn parse_path(path: &str) -> Result<Vec<Seg>, String> {
             }),
         }
         while !rest.is_empty() {
-            let close = rest.find(']').ok_or_else(|| format!("路径 {path} 的 [ 没有闭合"))?;
+            let close = rest
+                .find(']')
+                .ok_or_else(|| format!("路径 {path} 的 [ 没有闭合"))?;
             let inner = rest[1..close].trim();
             segs.push(match inner {
                 "*" => Seg::All,
-                n => Seg::Index(n.parse().map_err(|_| format!("路径 {path} 的 [{n}] 不是下标（用 [0] / [*]）"))?),
+                n => Seg::Index(
+                    n.parse()
+                        .map_err(|_| format!("路径 {path} 的 [{n}] 不是下标（用 [0] / [*]）"))?,
+                ),
             });
             rest = &rest[close + 1..];
             if !rest.is_empty() && !rest.starts_with('[') {
@@ -321,7 +434,10 @@ fn select<'a>(root: &'a Value, path: &str) -> Result<Selection<'a>, String> {
         let mut next = vec![];
         for (at, v) in cur {
             match (seg, v) {
-                (Seg::Key(k), v) => next.push((format!("{at}.{k}"), v.and_then(|v| v.as_object()).and_then(|m| m.get(k)))),
+                (Seg::Key(k), v) => next.push((
+                    format!("{at}.{k}"),
+                    v.and_then(|v| v.as_object()).and_then(|m| m.get(k)),
+                )),
                 (Seg::Index(i), v) => next.push((
                     format!("{at}[{i}]"),
                     v.and_then(|v| match v {
@@ -330,14 +446,23 @@ fn select<'a>(root: &'a Value, path: &str) -> Result<Selection<'a>, String> {
                         _ => None,
                     }),
                 )),
-                (Seg::All, Some(Value::Array(a))) => next.extend(a.iter().enumerate().map(|(i, x)| (format!("{at}[{i}]"), Some(x)))),
-                (Seg::All, Some(Value::Object(m))) => next.extend(m.iter().map(|(k, x)| (format!("{at}.{k}"), Some(x)))),
+                (Seg::All, Some(Value::Array(a))) => next.extend(
+                    a.iter()
+                        .enumerate()
+                        .map(|(i, x)| (format!("{at}[{i}]"), Some(x))),
+                ),
+                (Seg::All, Some(Value::Object(m))) => {
+                    next.extend(m.iter().map(|(k, x)| (format!("{at}.{k}"), Some(x))))
+                }
                 (Seg::All, _) => next.push((format!("{at}[*]"), None)),
             }
         }
         cur = next;
     }
-    Ok(Selection { items: cur, wildcard })
+    Ok(Selection {
+        items: cur,
+        wildcard,
+    })
 }
 
 fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(), String> {
@@ -346,7 +471,11 @@ fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(),
         return check(sel.items.first().and_then(|(_, v)| *v), want, loose);
     }
     // values：比较收集到的整列（按顺序）；同一对象里的其他运算符仍逐个元素检查
-    if let Some(expected) = want.as_object().filter(|_| is_operator_object(want)).and_then(|m| m.get("values")) {
+    if let Some(expected) = want
+        .as_object()
+        .filter(|_| is_operator_object(want))
+        .and_then(|m| m.get("values"))
+    {
         let got: Vec<Option<&Value>> = sel.items.iter().map(|(_, v)| *v).collect();
         values_eq(&got, expected)?;
         let mut rest = want.as_object().cloned().unwrap_or_default();
@@ -365,7 +494,11 @@ fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(),
     }
     for (at, v) in &sel.items {
         if let Err(e) = check(*v, want, loose) {
-            return Err(format!("{}：{e}（共 {} 个）", at.trim_start_matches('.'), sel.items.len()));
+            return Err(format!(
+                "{}：{e}（共 {} 个）",
+                at.trim_start_matches('.'),
+                sel.items.len()
+            ));
         }
     }
     Ok(())
@@ -378,23 +511,55 @@ fn values_eq(got: &[Option<&Value>], expected: &Value) -> Result<(), String> {
         other => other.to_string(),
     };
     let ok = match expected {
-        Value::Array(want) => want.len() == got.len() && want.iter().zip(got).all(|(w, g)| g.is_some_and(|g| json_eq(g, w))),
+        Value::Array(want) => {
+            want.len() == got.len()
+                && want
+                    .iter()
+                    .zip(got)
+                    .all(|(w, g)| g.is_some_and(|g| json_eq(g, w)))
+        }
         Value::String(s) => {
-            let want: Vec<&str> = if s.trim().is_empty() { vec![] } else { s.split(',').map(str::trim).collect() };
-            want.len() == got.len() && want.iter().zip(got).all(|(w, g)| g.is_some_and(|g| text(g) == *w))
+            let want: Vec<&str> = if s.trim().is_empty() {
+                vec![]
+            } else {
+                s.split(',').map(str::trim).collect()
+            };
+            want.len() == got.len()
+                && want
+                    .iter()
+                    .zip(got)
+                    .all(|(w, g)| g.is_some_and(|g| text(g) == *w))
         }
         _ => return Err("values 的参数是数组，或逗号分隔的文本".into()),
     };
     if ok {
         return Ok(());
     }
-    let shown: Vec<String> = got.iter().map(|g| g.map(|v| v.to_string()).unwrap_or_else(|| "（缺失）".into())).collect();
+    let shown: Vec<String> = got
+        .iter()
+        .map(|g| {
+            g.map(|v| v.to_string())
+                .unwrap_or_else(|| "（缺失）".into())
+        })
+        .collect();
     // 逗号文本按列表展示，与实际值同一格式，便于逐个对照
     let want = match expected {
-        Value::String(s) => format!("[{}]", s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")),
+        Value::String(s) => format!(
+            "[{}]",
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         other => show(other),
     };
-    Err(format!("期望依次为 {}，实际 [{}]（共 {} 个）", clip(&want, 160), clip(&shown.join(", "), 160), got.len()))
+    Err(format!(
+        "期望依次为 {}，实际 [{}]（共 {} 个）",
+        clip(&want, 160),
+        clip(&shown.join(", "), 160),
+        got.len()
+    ))
 }
 
 fn want_absent(want: &Value) -> bool {
@@ -411,7 +576,12 @@ fn from_text_var(raw: &Value, vars: &Vars) -> bool {
 
 fn text_eq(a: &Value, want: &Value) -> bool {
     match (a, want) {
-        (Value::Number(n), Value::String(s)) => s.trim().parse::<f64>().ok().zip(n.as_f64()).is_some_and(|(x, y)| x == y),
+        (Value::Number(n), Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .zip(n.as_f64())
+            .is_some_and(|(x, y)| x == y),
         (Value::Bool(b), Value::String(s)) => s.trim() == b.to_string(),
         _ => false,
     }
@@ -433,7 +603,10 @@ fn check(actual: Option<&Value>, want: &Value, loose: bool) -> Result<(), String
                 None => Ok(()),
             },
             (false, true) => Err("字段不存在".into()),
-            (true, false) => Err(format!("期望不存在，实际 {}", show(actual.unwrap_or(&Value::Null)))),
+            (true, false) => Err(format!(
+                "期望不存在，实际 {}",
+                show(actual.unwrap_or(&Value::Null))
+            )),
         };
     }
     match actual {
@@ -459,12 +632,27 @@ fn check_ops(a: &Value, ops: &Map<String, Value>) -> Result<(), String> {
 fn check_op(a: &Value, op: &str, arg: &Value) -> Result<(), String> {
     let num = |v: &Value| v.as_f64();
     // 参数来自文本变量（"{{min}}" → "3"）时按数字理解
-    let arg_num = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    let arg_num = |v: &Value| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    };
     let fail = |what: String| Err(format!("{what}，实际 {}", show(a)));
     match op {
         "exists" => Ok(()),
-        "eq" => if json_eq(a, arg) { Ok(()) } else { Err(mismatch(arg, a)) },
-        "ne" => if json_eq(a, arg) { fail(format!("期望不等于 {}", show(arg))) } else { Ok(()) },
+        "eq" => {
+            if json_eq(a, arg) {
+                Ok(())
+            } else {
+                Err(mismatch(arg, a))
+            }
+        }
+        "ne" => {
+            if json_eq(a, arg) {
+                fail(format!("期望不等于 {}", show(arg)))
+            } else {
+                Ok(())
+            }
+        }
         "gt" | "gte" | "lt" | "lte" => match (num(a), arg_num(arg)) {
             (Some(x), Some(y)) => {
                 let ok = match op {
@@ -473,7 +661,11 @@ fn check_op(a: &Value, op: &str, arg: &Value) -> Result<(), String> {
                     "lt" => x < y,
                     _ => x <= y,
                 };
-                if ok { Ok(()) } else { fail(format!("期望 {} {}", op_symbol(op), show(arg))) }
+                if ok {
+                    Ok(())
+                } else {
+                    fail(format!("期望 {} {}", op_symbol(op), show(arg)))
+                }
             }
             (None, _) => fail(format!("期望数字 {} {}", op_symbol(op), show(arg))),
             (_, None) => Err(format!("{op} 的参数不是数字：{}", show(arg))),
@@ -490,29 +682,56 @@ fn check_op(a: &Value, op: &str, arg: &Value) -> Result<(), String> {
                 "object" => a.is_object(),
                 _ => return Err(format!("type 只能是 {}", TYPES.join(" / "))),
             };
-            if ok { Ok(()) } else { fail(format!("期望类型 {t}（实际类型 {}）", type_name(a))) }
+            if ok {
+                Ok(())
+            } else {
+                fail(format!("期望类型 {t}（实际类型 {}）", type_name(a)))
+            }
         }
         "contains" => {
             let ok = match (a, arg) {
                 (Value::String(s), Value::String(sub)) => s.contains(sub.as_str()),
                 // 文本里包含数字 / 布尔：按其文本比较（表单里写「包含 3」不必加引号）
-                (Value::String(s), x @ (Value::Number(_) | Value::Bool(_))) => s.contains(x.to_string().as_str()),
+                (Value::String(s), x @ (Value::Number(_) | Value::Bool(_))) => {
+                    s.contains(x.to_string().as_str())
+                }
                 (Value::Array(items), x) => items.iter().any(|i| json_eq(i, x)),
                 (Value::Object(m), Value::String(k)) => m.contains_key(k),
                 _ => false,
             };
-            if ok { Ok(()) } else { fail(format!("期望包含 {}", show(arg))) }
+            if ok {
+                Ok(())
+            } else {
+                fail(format!("期望包含 {}", show(arg)))
+            }
         }
         "startsWith" | "endsWith" => match (a.as_str(), arg.as_str()) {
             (Some(s), Some(p)) => {
-                let ok = if op == "startsWith" { s.starts_with(p) } else { s.ends_with(p) };
-                if ok { Ok(()) } else { fail(format!("期望{} {}", if op == "startsWith" { "以此开头" } else { "以此结尾" }, show(arg))) }
+                let ok = if op == "startsWith" {
+                    s.starts_with(p)
+                } else {
+                    s.ends_with(p)
+                };
+                if ok {
+                    Ok(())
+                } else {
+                    fail(format!(
+                        "期望{} {}",
+                        if op == "startsWith" {
+                            "以此开头"
+                        } else {
+                            "以此结尾"
+                        },
+                        show(arg)
+                    ))
+                }
             }
             _ => fail(format!("期望字符串 {op} {}", show(arg))),
         },
         "matches" => {
             let pattern = arg.as_str().unwrap_or_default();
-            let re = regex::Regex::new(pattern).map_err(|e| format!("matches 不是合法的正则：{e}"))?;
+            let re =
+                regex::Regex::new(pattern).map_err(|e| format!("matches 不是合法的正则：{e}"))?;
             match a.as_str() {
                 Some(s) if re.is_match(s) => Ok(()),
                 _ => fail(format!("期望匹配正则 {pattern}")),
@@ -527,8 +746,16 @@ fn check_op(a: &Value, op: &str, arg: &Value) -> Result<(), String> {
             };
             let n = Value::from(n);
             match arg {
-                x if is_operator_object(x) => check(Some(&n), x, false).map_err(|e| format!("长度不符：{e}")),
-                x => if json_eq(&n, x) || text_eq(&n, x) { Ok(()) } else { Err(format!("期望长度 {}，实际长度 {n}", show(x))) },
+                x if is_operator_object(x) => {
+                    check(Some(&n), x, false).map_err(|e| format!("长度不符：{e}"))
+                }
+                x => {
+                    if json_eq(&n, x) || text_eq(&n, x) {
+                        Ok(())
+                    } else {
+                        Err(format!("期望长度 {}，实际长度 {n}", show(x)))
+                    }
+                }
             }
         }
         "values" => {
@@ -559,13 +786,21 @@ fn op_symbol(op: &str) -> &'static str {
 /// 相等：数字按数值比较（1 与 1.0 相等），其余结构递归比较
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
-            (Some(i), Some(j), _, _) => i == j,
-            (_, _, Some(i), Some(j)) => i == j,
-            _ => x.as_f64() == y.as_f64(),
-        },
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(i, j)| json_eq(i, j)),
-        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w))),
+        (Value::Number(x), Value::Number(y)) => {
+            match (x.as_i64(), y.as_i64(), x.as_u64(), y.as_u64()) {
+                (Some(i), Some(j), _, _) => i == j,
+                (_, _, Some(i), Some(j)) => i == j,
+                _ => x.as_f64() == y.as_f64(),
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(i, j)| json_eq(i, j))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
         _ => a == b,
     }
 }
@@ -573,7 +808,13 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 fn mismatch(want: &Value, got: &Value) -> String {
     let same_text = matches!((want, got), (Value::String(s), Value::Number(_) | Value::Bool(_)) | (Value::Number(_) | Value::Bool(_), Value::String(s)) if *s == value_text(if want.is_string() { got } else { want }));
     if same_text {
-        format!("期望 {}（{}），实际 {}（{}）：类型不同", show(want), type_name(want), show(got), type_name(got))
+        format!(
+            "期望 {}（{}），实际 {}（{}）：类型不同",
+            show(want),
+            type_name(want),
+            show(got),
+            type_name(got)
+        )
     } else {
         format!("期望 {}，实际 {}", show(want), show(got))
     }
@@ -609,7 +850,13 @@ pub fn describe(want: &Value) -> String {
             "eq" => format!("= {}", show(arg)),
             "ne" => format!("≠ {}", show(arg)),
             "gt" | "gte" | "lt" | "lte" => format!("{} {}", op_symbol(op), show(arg)),
-            "exists" => if arg == &Value::Bool(false) { "不存在".into() } else { "存在".into() },
+            "exists" => {
+                if arg == &Value::Bool(false) {
+                    "不存在".into()
+                } else {
+                    "存在".into()
+                }
+            }
             "len" if is_operator_object(arg) => format!("len {}", describe(arg)),
             "values" => format!("依次为 {}", show(arg)),
             other => format!("{other} {}", show(arg)),
@@ -631,7 +878,11 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 fn outcome(expr: String, detail: Option<String>) -> TestOutcome {
-    TestOutcome { expr, pass: detail.is_none(), detail }
+    TestOutcome {
+        expr,
+        pass: detail.is_none(),
+        detail,
+    }
 }
 
 // ---------------------------------------------------------------- 变量
@@ -660,7 +911,12 @@ fn render(v: &Value, vars: &Vars) -> Value {
             if let Some((name, tag)) = single_placeholder(s) {
                 if let Some(val) = vars.get(name) {
                     return match (tag, val) {
-                        (Some("number"), x) => x.to_render().parse::<f64>().ok().map(num_value).unwrap_or_else(|| Value::String(x.to_render())),
+                        (Some("number"), x) => x
+                            .to_render()
+                            .parse::<f64>()
+                            .ok()
+                            .map(num_value)
+                            .unwrap_or_else(|| Value::String(x.to_render())),
                         (Some("bool"), x) => match x.to_render().as_str() {
                             "true" => Value::Bool(true),
                             "false" => Value::Bool(false),
@@ -675,7 +931,11 @@ fn render(v: &Value, vars: &Vars) -> Value {
             Value::String(vars.render(s))
         }
         Value::Array(a) => Value::Array(a.iter().map(|x| render(x, vars)).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), render(x, vars))).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), render(x, vars)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -684,7 +944,9 @@ fn num_value(n: f64) -> Value {
     if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
         Value::from(n as i64)
     } else {
-        serde_json::Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null)
+        serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -718,7 +980,11 @@ pub fn referenced_texts(expect: &Expect) -> Vec<String> {
     if let Some(ExpectStatus::Var(t)) = &expect.status {
         out.push(t.clone());
     }
-    expect.headers.values().chain(expect.body.values()).for_each(|v| walk(v, &mut out));
+    expect
+        .headers
+        .values()
+        .chain(expect.body.values())
+        .for_each(|v| walk(v, &mut out));
     out
 }
 
@@ -749,9 +1015,15 @@ pub fn inline_json(v: &Value) -> String {
     match v {
         Value::Object(m) => format!(
             "{{{}}}",
-            m.iter().map(|(k, x)| format!("{}: {}", Value::String(k.clone()), inline_json(x))).collect::<Vec<_>>().join(", ")
+            m.iter()
+                .map(|(k, x)| format!("{}: {}", Value::String(k.clone()), inline_json(x)))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
-        Value::Array(a) => format!("[{}]", a.iter().map(inline_json).collect::<Vec<_>>().join(", ")),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(inline_json).collect::<Vec<_>>().join(", ")
+        ),
         other => other.to_string(),
     }
 }
@@ -787,7 +1059,9 @@ pub fn split_matcher(want: &Value) -> (&'static str, String) {
                     return ("=", literal_text(arg));
                 }
                 match (op_of(k), arg) {
-                    (Some(op), Value::String(s)) if TEXT_OPS.contains(&op) => return (op, s.clone()),
+                    (Some(op), Value::String(s)) if TEXT_OPS.contains(&op) => {
+                        return (op, s.clone())
+                    }
                     (Some(op), _) if TEXT_OPS.contains(&op) => {}
                     (Some("exists"), Value::Bool(b)) => return ("exists", b.to_string()),
                     (Some("exists"), _) => {}
@@ -806,7 +1080,8 @@ pub fn join_matcher(op: &str, text: &str) -> Result<Value, String> {
     let one = |op: &str, v: Value| Value::Object(Map::from_iter([(op.to_string(), v)]));
     Ok(match op {
         "=" => parse_literal(text),
-        "json" => serde_json::from_str(text.trim()).map_err(|e| format!("「组合（JSON）」不是合法 JSON：{e}"))?,
+        "json" => serde_json::from_str(text.trim())
+            .map_err(|e| format!("「组合（JSON）」不是合法 JSON：{e}"))?,
         "exists" => match text.trim() {
             "" | "true" | "是" => one(op, Value::Bool(true)),
             "false" | "否" => one(op, Value::Bool(false)),
@@ -815,13 +1090,18 @@ pub fn join_matcher(op: &str, text: &str) -> Result<Value, String> {
         "type" => {
             let t = text.trim();
             if !TYPES.contains(&t) {
-                return Err(format!("「类型是」可选：{}（现在是 {t:?}）", TYPES.join(" / ")));
+                return Err(format!(
+                    "「类型是」可选：{}（现在是 {t:?}）",
+                    TYPES.join(" / ")
+                ));
             }
             one(op, Value::String(t.into()))
         }
         "oneOf" => match parse_literal(text) {
             v @ Value::Array(_) => one(op, v),
-            _ => return Err(r#"「属于其一」的值写成 JSON 数组，如 ["a", "b"] 或 [200, 201]"#.into()),
+            _ => {
+                return Err(r#"「属于其一」的值写成 JSON 数组，如 ["a", "b"] 或 [200, 201]"#.into())
+            }
         },
         op if TEXT_OPS.contains(&op) => one(op, Value::String(text.to_string())),
         op if OPERATORS.contains(&op) => one(op, parse_literal(text)),
@@ -835,17 +1115,38 @@ mod tests {
     use serde_json::json;
 
     fn resp(body: &str) -> (Vec<(String, String)>, String) {
-        (vec![("Content-Type".into(), "application/json; charset=utf-8".into()), ("X-Trace-Id".into(), "t-9".into())], body.into())
+        (
+            vec![
+                (
+                    "Content-Type".into(),
+                    "application/json; charset=utf-8".into(),
+                ),
+                ("X-Trace-Id".into(), "t-9".into()),
+            ],
+            body.into(),
+        )
     }
 
     fn run(expect: Value, body: &str, vars: &Vars) -> Vec<TestOutcome> {
         let e: Expect = serde_json::from_value(expect).unwrap();
         let (headers, body) = resp(body);
-        evaluate(&e, &Actual { status: 200, headers: &headers, body: &body, protocol: Protocol::Http }, vars)
+        evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &headers,
+                body: &body,
+                protocol: Protocol::Http,
+            },
+            vars,
+        )
     }
 
     fn failures(out: &[TestOutcome]) -> Vec<String> {
-        out.iter().filter(|t| !t.pass).map(|t| format!("{} → {}", t.expr, t.detail.clone().unwrap_or_default())).collect()
+        out.iter()
+            .filter(|t| !t.pass)
+            .map(|t| format!("{} → {}", t.expr, t.detail.clone().unwrap_or_default()))
+            .collect()
     }
 
     const BODY: &str = r#"{"code":0,"msg":"ok","data":{"total":2,"big":9223372036854775806,"url":"http://h/x?expires=3600",
@@ -880,7 +1181,10 @@ mod tests {
         let f = failures(&out);
         assert_eq!(f[0], "status = 404 → 实际 200");
         assert_eq!(f[1], "body.code = 4030001 → 期望 4030001，实际 0");
-        assert_eq!(f[2], "body.data.items[*].price > 0 → data.items[1].price：期望 > 0，实际 0（共 2 个）");
+        assert_eq!(
+            f[2],
+            "body.data.items[*].price > 0 → data.items[1].price：期望 > 0，实际 0（共 2 个）"
+        );
         assert_eq!(f[3], "body.data.nope = 1 → 字段不存在（期望 1）");
         assert!(f[4].contains("类型不同"), "{}", f[4]);
         assert_eq!(f[5], "body.data.items[*].missing = 1 → data.items[0].missing：字段不存在（期望 1）（共 2 个）");
@@ -888,9 +1192,20 @@ mod tests {
 
     #[test]
     fn wildcard_does_not_skip_elements_missing_the_field() {
-        let out = run(json!({"body": {"items[*].id": {"gt": 0}}}), r#"{"items":[{"id":1},{"name":"x"}]}"#, &Vars::new());
-        assert_eq!(failures(&out), ["body.items[*].id > 0 → items[1].id：字段不存在（期望 > 0）（共 2 个）"]);
-        let out = run(json!({"body": {"items[*].id": 1}}), r#"{"items":[]}"#, &Vars::new());
+        let out = run(
+            json!({"body": {"items[*].id": {"gt": 0}}}),
+            r#"{"items":[{"id":1},{"name":"x"}]}"#,
+            &Vars::new(),
+        );
+        assert_eq!(
+            failures(&out),
+            ["body.items[*].id > 0 → items[1].id：字段不存在（期望 > 0）（共 2 个）"]
+        );
+        let out = run(
+            json!({"body": {"items[*].id": 1}}),
+            r#"{"items":[]}"#,
+            &Vars::new(),
+        );
         assert!(failures(&out)[0].contains("数组为空"));
     }
 
@@ -912,18 +1227,33 @@ mod tests {
             &Vars::new(),
         );
         assert!(failures(&ok).is_empty(), "{:?}", failures(&ok));
-        let bad = run(json!({"body": {"msg": {"len": 3, "type": "number"}, "data.total": {"exists": false}}}), BODY, &Vars::new());
+        let bad = run(
+            json!({"body": {"msg": {"len": 3, "type": "number"}, "data.total": {"exists": false}}}),
+            BODY,
+            &Vars::new(),
+        );
         let f = failures(&bad);
-        assert!(f[0].contains("期望长度 3，实际长度 2") && f[0].contains("期望类型 number"), "{f:?}");
+        assert!(
+            f[0].contains("期望长度 3，实际长度 2") && f[0].contains("期望类型 number"),
+            "{f:?}"
+        );
         assert!(f[1].contains("期望不存在"), "{f:?}");
     }
 
     #[test]
     fn operator_like_response_objects_compare_literally() {
         // 普通对象里混有非运算符键 → 整体相等比较，而不是被当成运算符
-        let out = run(json!({"body": {"$": {"code": 0, "type": "x"}}}), r#"{"code":0,"type":"x"}"#, &Vars::new());
+        let out = run(
+            json!({"body": {"$": {"code": 0, "type": "x"}}}),
+            r#"{"code":0,"type":"x"}"#,
+            &Vars::new(),
+        );
         assert!(failures(&out).is_empty());
-        let out = run(json!({"body": {"$": {"eq": {"type": "x"}}}}), r#"{"type":"x"}"#, &Vars::new());
+        let out = run(
+            json!({"body": {"$": {"eq": {"type": "x"}}}}),
+            r#"{"type":"x"}"#,
+            &Vars::new(),
+        );
         assert!(failures(&out).is_empty(), "{:?}", failures(&out));
     }
 
@@ -931,9 +1261,13 @@ mod tests {
     fn variables_keep_native_types() {
         let mut vars = Vars::new();
         vars.push_layer(
-            [("total".to_string(), VarVal::Num(2.0)), ("csvTotal".to_string(), VarVal::Str("2".into())), ("base".to_string(), VarVal::Str("http://h".into()))]
-                .into_iter()
-                .collect(),
+            [
+                ("total".to_string(), VarVal::Num(2.0)),
+                ("csvTotal".to_string(), VarVal::Str("2".into())),
+                ("base".to_string(), VarVal::Str("http://h".into())),
+            ]
+            .into_iter()
+            .collect(),
         );
         let out = run(
             json!({"body": {"data.total": "{{total}}", "data.items": {"len": "{{csvTotal:number}}"}, "data.url": {"startsWith": "{{base}}/"}}}),
@@ -942,7 +1276,11 @@ mod tests {
         );
         assert!(failures(&out).is_empty(), "{:?}", failures(&out));
         // 文本变量（环境文件 / CSV）与数字按文本比较；运算符参数同样可用；直接写的 "2" 仍严格区分类型
-        let out = run(json!({"body": {"data.total": "{{csvTotal}}", "data.items": {"len": "{{csvTotal}}"}, "code": {"lt": "{{csvTotal}}"}}}), BODY, &vars);
+        let out = run(
+            json!({"body": {"data.total": "{{csvTotal}}", "data.items": {"len": "{{csvTotal}}"}, "code": {"lt": "{{csvTotal}}"}}}),
+            BODY,
+            &vars,
+        );
         assert!(failures(&out).is_empty(), "{:?}", failures(&out));
         let out = run(json!({"body": {"data.total": "2"}}), BODY, &vars);
         assert!(failures(&out)[0].contains("类型不同"));
@@ -953,33 +1291,80 @@ mod tests {
     #[test]
     fn status_from_row_variable() {
         let mut vars = Vars::new();
-        vars.push_layer([("st".to_string(), VarVal::Num(200.0)), ("many".to_string(), VarVal::Str("201, 200".into())), ("bad".to_string(), VarVal::Str("ok".into()))].into_iter().collect());
+        vars.push_layer(
+            [
+                ("st".to_string(), VarVal::Num(200.0)),
+                ("many".to_string(), VarVal::Str("201, 200".into())),
+                ("bad".to_string(), VarVal::Str("ok".into())),
+            ]
+            .into_iter()
+            .collect(),
+        );
         let out = run(json!({"status": "{{st}}"}), BODY, &vars);
         assert_eq!((out[0].expr.as_str(), out[0].pass), ("status = 200", true));
         let out = run(json!({"status": "{{many}}"}), BODY, &vars);
-        assert_eq!((out[0].expr.as_str(), out[0].pass), ("status ∈ [201, 200]", true));
-        assert_eq!(failures(&run(json!({"status": "{{bad}}"}), BODY, &vars)), ["status = {{bad}} → 状态码变量 {{bad}} 的值不是状态码：ok"]);
-        assert_eq!(failures(&run(json!({"status": "{{nope}}"}), BODY, &vars)), ["status = {{nope}} → 状态码变量 {{nope}} 未定义"]);
+        assert_eq!(
+            (out[0].expr.as_str(), out[0].pass),
+            ("status ∈ [201, 200]", true)
+        );
+        assert_eq!(
+            failures(&run(json!({"status": "{{bad}}"}), BODY, &vars)),
+            ["status = {{bad}} → 状态码变量 {{bad}} 的值不是状态码：ok"]
+        );
+        assert_eq!(
+            failures(&run(json!({"status": "{{nope}}"}), BODY, &vars)),
+            ["status = {{nope}} → 状态码变量 {{nope}} 未定义"]
+        );
     }
 
     /// gRPC：状态按名字或数字写，报告里显示名字；失败时带上服务端的 grpc-message
     #[test]
     fn grpc_status_by_name_or_number() {
-        let headers = vec![("grpc-status".to_string(), "5".to_string()), ("grpc-message".to_string(), "order 9 not found".to_string())];
+        let headers = vec![
+            ("grpc-status".to_string(), "5".to_string()),
+            ("grpc-message".to_string(), "order 9 not found".to_string()),
+        ];
         let eval = |status: Value, code: u16| {
             let e: Expect = serde_json::from_value(json!({ "status": status })).unwrap();
-            evaluate(&e, &Actual { status: code, headers: &headers, body: "{}", protocol: Protocol::Grpc }, &Vars::new())
+            evaluate(
+                &e,
+                &Actual {
+                    status: code,
+                    headers: &headers,
+                    body: "{}",
+                    protocol: Protocol::Grpc,
+                },
+                &Vars::new(),
+            )
         };
         let ok = eval(json!("NOT_FOUND"), 5);
-        assert_eq!((ok[0].expr.as_str(), ok[0].pass), ("status = NOT_FOUND", true));
+        assert_eq!(
+            (ok[0].expr.as_str(), ok[0].pass),
+            ("status = NOT_FOUND", true)
+        );
         assert!(eval(json!(5), 5)[0].pass);
         assert!(eval(json!(["OK", "NOT_FOUND"]), 5)[0].pass);
         let bad = eval(json!("OK"), 5);
-        assert_eq!(bad[0].detail.as_deref(), Some("实际 NOT_FOUND：order 9 not found"));
-        assert_eq!(eval(json!(200), 0)[0].detail.as_deref(), Some("200 不是gRPC 状态（OK、NOT_FOUND… 或 0–16）"));
+        assert_eq!(
+            bad[0].detail.as_deref(),
+            Some("实际 NOT_FOUND：order 9 not found")
+        );
+        assert_eq!(
+            eval(json!(200), 0)[0].detail.as_deref(),
+            Some("200 不是gRPC 状态（OK、NOT_FOUND… 或 0–16）")
+        );
         // HTTP 不接受状态名
         let e: Expect = serde_json::from_value(json!({ "status": "OK" })).unwrap();
-        let out = evaluate(&e, &Actual { status: 200, headers: &[], body: "", protocol: Protocol::Http }, &Vars::new());
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: "",
+                protocol: Protocol::Http,
+            },
+            &Vars::new(),
+        );
         assert_eq!(out[0].detail.as_deref(), Some("OK 不是状态码"));
     }
 
@@ -987,7 +1372,11 @@ mod tests {
     fn values_compares_the_collected_sequence() {
         let body = r#"{"data":{"files":[{"pages":[{"id":101},{"id":102}]},{"pages":[{"id":103}]}],"ids":[1,2],"empty":[]}}"#;
         let mut vars = Vars::new();
-        vars.push_layer([("ids".to_string(), VarVal::Str("101,102,103".into()))].into_iter().collect());
+        vars.push_layer(
+            [("ids".to_string(), VarVal::Str("101,102,103".into()))]
+                .into_iter()
+                .collect(),
+        );
         let ok = run(
             json!({"body": {
                 "data.files[*].pages[*].id": {"values": [101, 102, 103], "gt": 100},
@@ -999,22 +1388,41 @@ mod tests {
             &vars,
         );
         assert!(failures(&ok).is_empty(), "{:?}", failures(&ok));
-        let ok = run(json!({"body": {"data.files[*].pages[*].id": {"values": "{{ids}}"}}}), body, &vars);
+        let ok = run(
+            json!({"body": {"data.files[*].pages[*].id": {"values": "{{ids}}"}}}),
+            body,
+            &vars,
+        );
         assert!(failures(&ok).is_empty(), "{:?}", failures(&ok));
         assert_eq!(
             failures(&run(json!({"body": {"data.files[*].pages[*].id": {"values": [101, 103, 102]}}}), body, &vars)),
             ["body.data.files[*].pages[*].id 依次为 [101,103,102] → 期望依次为 [101,103,102]，实际 [101, 102, 103]（共 3 个）"]
         );
-        let f = failures(&run(json!({"body": {"data.files[*].pages[*].id": {"values": "101,103,102"}}}), body, &vars));
-        assert!(f[0].ends_with("期望依次为 [101, 103, 102]，实际 [101, 102, 103]（共 3 个）"), "{f:?}");
-        let f = failures(&run(json!({"body": {"data.files[*].pages[*].nope": {"values": "1,2,3"}}}), body, &vars));
+        let f = failures(&run(
+            json!({"body": {"data.files[*].pages[*].id": {"values": "101,103,102"}}}),
+            body,
+            &vars,
+        ));
+        assert!(
+            f[0].ends_with("期望依次为 [101, 103, 102]，实际 [101, 102, 103]（共 3 个）"),
+            "{f:?}"
+        );
+        let f = failures(&run(
+            json!({"body": {"data.files[*].pages[*].nope": {"values": "1,2,3"}}}),
+            body,
+            &vars,
+        ));
         assert!(f[0].contains("（缺失）"), "{f:?}");
         assert_eq!(lint_matcher(&json!({"values": 3})).len(), 1);
     }
 
     #[test]
     fn non_json_body() {
-        let out = run(json!({"body": {"$": {"contains": "hello"}, "code": 0}}), "hello world", &Vars::new());
+        let out = run(
+            json!({"body": {"$": {"contains": "hello"}, "code": 0}}),
+            "hello world",
+            &Vars::new(),
+        );
         let f = failures(&out);
         assert_eq!(f.len(), 1);
         assert!(f[0].contains("响应体不是 JSON"));
@@ -1028,38 +1436,84 @@ mod tests {
             "nope": "data.nope", "all": "data.items[*].id", "h": "header:X-None"
         }))
         .unwrap();
-        let c = capture(&spec, &Actual { status: 200, headers: &headers, body: &body, protocol: Protocol::Http });
+        let c = capture(
+            &spec,
+            &Actual {
+                status: 200,
+                headers: &headers,
+                body: &body,
+                protocol: Protocol::Http,
+            },
+        );
         let vars: std::collections::BTreeMap<_, _> = c.vars.into_iter().collect();
         assert_eq!(vars["total"], VarVal::Num(2.0));
         assert_eq!(vars["big"], VarVal::Str("9223372036854775806".into()));
-        assert_eq!(vars["first"], VarVal::Str(r#"{"id":1,"price":9.5,"tags":["a"]}"#.into()));
+        assert_eq!(
+            vars["first"],
+            VarVal::Str(r#"{"id":1,"price":9.5,"tags":["a"]}"#.into())
+        );
         assert_eq!(vars["trace"], VarVal::Str("t-9".into()));
-        let f: Vec<String> = c.failures.iter().map(|t| t.detail.clone().unwrap()).collect();
-        assert_eq!(f, ["响应中没有 data.nope", "捕获路径不能包含 [*]：请写出具体下标", "响应中没有响应头 X-None"]);
+        let f: Vec<String> = c
+            .failures
+            .iter()
+            .map(|t| t.detail.clone().unwrap())
+            .collect();
+        assert_eq!(
+            f,
+            [
+                "响应中没有 data.nope",
+                "捕获路径不能包含 [*]：请写出具体下标",
+                "响应中没有响应头 X-None"
+            ]
+        );
     }
 
     #[test]
     fn near_miss_operators_are_flagged() {
-        for (bad, hint) in [(json!({"lenn": 1}), "len"), (json!({"startswith": "x"}), "startsWith"), (json!({"Exists": true}), "exists"), (json!({"oneof": [1]}), "oneOf"), (json!({"type_": "string"}), "type"), (json!({"valuse": [1]}), "values")] {
+        for (bad, hint) in [
+            (json!({"lenn": 1}), "len"),
+            (json!({"startswith": "x"}), "startsWith"),
+            (json!({"Exists": true}), "exists"),
+            (json!({"oneof": [1]}), "oneOf"),
+            (json!({"type_": "string"}), "type"),
+            (json!({"valuse": [1]}), "values"),
+        ] {
             let issues = lint_matcher(&bad);
-            assert!(issues.len() == 1 && issues[0].contains(hint), "{bad}: {issues:?}");
+            assert!(
+                issues.len() == 1 && issues[0].contains(hint),
+                "{bad}: {issues:?}"
+            );
         }
         // 正常的对象字面量不误报
-        for ok in [json!({"name": "a", "id": 1}), json!({"length": 3}), json!({"value": 1}), json!({"items": []}), json!({"types": ["a"]})] {
+        for ok in [
+            json!({"name": "a", "id": 1}),
+            json!({"length": 3}),
+            json!({"value": 1}),
+            json!({"items": []}),
+            json!({"types": ["a"]}),
+        ] {
             assert!(lint_matcher(&ok).is_empty(), "{ok}");
         }
     }
 
     #[test]
     fn lints() {
-        assert!(lint_matcher(&json!({"gt": 1, "lenn": 2})).iter().any(|e| e.contains("lenn")));
+        assert!(lint_matcher(&json!({"gt": 1, "lenn": 2}))
+            .iter()
+            .any(|e| e.contains("lenn")));
         assert!(lint_matcher(&json!({"type": "str"}))[0].contains("type 只能是"));
         assert!(lint_matcher(&json!({"matches": "("}))[0].contains("正则"));
-        assert!(lint_matcher(&json!({"code": 0, "msg": "x"})).is_empty(), "普通对象不是运算符");
+        assert!(
+            lint_matcher(&json!({"code": 0, "msg": "x"})).is_empty(),
+            "普通对象不是运算符"
+        );
         assert!(lint_path("data.items[x]").is_some());
         assert!(lint_path("data..x").is_some());
         assert!(lint_path("data.items[*].id").is_none());
-        assert_eq!(describe(&json!({"gt": 0, "len": {"lte": 3}})), "> 0 · len ≤ 3");
+        assert_eq!(
+            describe(&json!({"gt": 0, "len": {"lte": 3}})),
+            "> 0 · len ≤ 3"
+        );
     }
 
     #[test]
@@ -1098,14 +1552,27 @@ mod tests {
         assert_eq!(split_matcher(&json!("0")), ("=", "\"0\"".into()));
         assert_eq!(split_matcher(&json!("ok")), ("=", "ok".into()));
         assert_eq!(split_matcher(&json!({"eq": 5})), ("=", "5".into()));
-        assert_eq!(split_matcher(&json!({"gt": 0, "lt": 10})), ("json", r#"{"gt": 0, "lt": 10}"#.into()));
+        assert_eq!(
+            split_matcher(&json!({"gt": 0, "lt": 10})),
+            ("json", r#"{"gt": 0, "lt": 10}"#.into())
+        );
         assert_eq!(join_matcher("=", "  ").unwrap(), json!(""));
-        assert_eq!(join_matcher("contains", "Bearer x").unwrap(), json!({"contains": "Bearer x"}));
+        assert_eq!(
+            join_matcher("contains", "Bearer x").unwrap(),
+            json!({"contains": "Bearer x"})
+        );
         assert!(join_matcher("type", "int").unwrap_err().contains("integer"));
-        assert!(join_matcher("oneOf", "a").unwrap_err().contains("JSON 数组"));
+        assert!(join_matcher("oneOf", "a")
+            .unwrap_err()
+            .contains("JSON 数组"));
         assert!(join_matcher("exists", "maybe").is_err());
         assert!(join_matcher("json", "{").is_err());
         // 文本包含数字：「包含 3」对字符串也成立
-        assert!(failures(&run(json!({"body": {"data.url": {"contains": 3600}}}), BODY, &Vars::default())).is_empty());
+        assert!(failures(&run(
+            json!({"body": {"data.url": {"contains": 3600}}}),
+            BODY,
+            &Vars::default()
+        ))
+        .is_empty());
     }
 }

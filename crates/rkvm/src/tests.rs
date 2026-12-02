@@ -79,7 +79,11 @@ where
                 }
                 5 => {
                     let b = read_n(&mut s, 5).unwrap();
-                    Got::Pointer(u16::from_be_bytes([b[1], b[2]]), u16::from_be_bytes([b[3], b[4]]), b[0])
+                    Got::Pointer(
+                        u16::from_be_bytes([b[1], b[2]]),
+                        u16::from_be_bytes([b[3], b[4]]),
+                        b[0],
+                    )
                 }
                 6 => {
                     read_n(&mut s, 3).unwrap();
@@ -133,9 +137,14 @@ fn handshake(s: &mut TcpStream, m: &Mock) -> Result<()> {
             let aes = aes::Aes128::new_from_slice(&key).unwrap();
             let mut c = resp[..128].to_vec();
             for chunk in c.chunks_mut(16) {
-                aes.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(chunk));
+                aes.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+                    chunk,
+                ));
             }
-            let cstr = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).to_string();
+            let cstr = |b: &[u8]| {
+                String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])
+                    .to_string()
+            };
             cstr(&c[..64]) == m.user && cstr(&c[64..]) == m.pass
         }
         _ => false,
@@ -189,11 +198,25 @@ fn update(rects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn mock(version: &'static str, types: Vec<u8>) -> Mock {
-    Mock { version, types, user: "tester", pass: "s3cret", width: 8, height: 4 }
+    Mock {
+        version,
+        types,
+        user: "tester",
+        pass: "s3cret",
+        width: 8,
+        height: 4,
+    }
 }
 
 fn opts(user: Option<&str>, pass: Option<&str>) -> Options {
-    Options { credentials: Credentials { username: user.map(String::from), password: pass.map(String::from) }, timeout: Duration::from_secs(3), ..Default::default() }
+    Options {
+        credentials: Credentials {
+            username: user.map(String::from),
+            password: pass.map(String::from),
+        },
+        timeout: Duration::from_secs(3),
+        ..Default::default()
+    }
 }
 
 fn pixel(f: &Frame, x: u32, y: u32) -> [u8; 3] {
@@ -206,8 +229,24 @@ fn ard_on_apple_3889_connects_and_receives_first_frame() {
     let (addr, _rx) = serve(mock("003.889", vec![30, 33, 36, 35]), |_| {});
     let c = Client::connect(&addr, &opts(Some("tester"), Some("s3cret"))).unwrap();
     let i = c.info();
-    assert_eq!((i.server_version.as_str(), i.protocol, i.security, i.name.as_str()), ("003.889", (3, 8), SecurityType::Ard, "mock"));
-    assert_eq!(i.offered, vec![SecurityType::Ard, SecurityType::Other(33), SecurityType::Other(36), SecurityType::Other(35)]);
+    assert_eq!(
+        (
+            i.server_version.as_str(),
+            i.protocol,
+            i.security,
+            i.name.as_str()
+        ),
+        ("003.889", (3, 8), SecurityType::Ard, "mock")
+    );
+    assert_eq!(
+        i.offered,
+        vec![
+            SecurityType::Ard,
+            SecurityType::Other(33),
+            SecurityType::Other(36),
+            SecurityType::Other(35)
+        ]
+    );
     let f = c.frame().unwrap();
     assert_eq!((f.width, f.height), (8, 4));
     assert_eq!(pixel(&f, 7, 3), [0x80, 0x80, 0x80]);
@@ -216,9 +255,14 @@ fn ard_on_apple_3889_connects_and_receives_first_frame() {
 #[test]
 fn ard_wrong_password_reports_reason() {
     let (addr, _rx) = serve(mock("003.889", vec![30]), |_| {});
-    let err = Client::connect(&addr, &opts(Some("tester"), Some("nope"))).err().unwrap();
+    let err = Client::connect(&addr, &opts(Some("tester"), Some("nope")))
+        .err()
+        .unwrap();
     let msg = format!("{err:#}");
-    assert!(msg.contains("认证失败") && msg.contains("Authentication failed"), "{msg}");
+    assert!(
+        msg.contains("认证失败") && msg.contains("Authentication failed"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -232,11 +276,17 @@ fn ard_without_credentials_explains_what_is_needed() {
 fn vnc_password_on_3_7_and_none_on_3_3() {
     let (addr, _rx) = serve(mock("003.007", vec![2]), |_| {});
     let c = Client::connect(&addr, &opts(None, Some("s3cret"))).unwrap();
-    assert_eq!((c.info().protocol, c.info().security), ((3, 7), SecurityType::Vnc));
+    assert_eq!(
+        (c.info().protocol, c.info().security),
+        ((3, 7), SecurityType::Vnc)
+    );
 
     let (addr, _rx) = serve(mock("003.003", vec![1]), |_| {});
     let c = Client::connect(&addr, &opts(None, None)).unwrap();
-    assert_eq!((c.info().protocol, c.info().security), ((3, 3), SecurityType::None));
+    assert_eq!(
+        (c.info().protocol, c.info().security),
+        ((3, 3), SecurityType::None)
+    );
 }
 
 #[test]
@@ -245,7 +295,8 @@ fn raw_copyrect_and_desktop_size_update_the_framebuffer() {
     let (addr, _rx) = serve(mock("003.008", vec![1]), move |s| {
         rx_go.recv().unwrap();
         // 左上 2x2 红色
-        s.write_all(&update(&[rect_raw(0, 0, 2, 2, [255, 0, 0])])).unwrap();
+        s.write_all(&update(&[rect_raw(0, 0, 2, 2, [255, 0, 0])]))
+            .unwrap();
         // CopyRect：把左上 2x2 复制到 (4, 2)
         let mut cr = vec![];
         for v in [4u16, 2, 2, 2] {
@@ -261,7 +312,8 @@ fn raw_copyrect_and_desktop_size_update_the_framebuffer() {
             ds.extend(v.to_be_bytes());
         }
         ds.extend((-223i32).to_be_bytes());
-        s.write_all(&update(&[ds, rect_raw(0, 0, 3, 3, [0, 0, 255])])).unwrap();
+        s.write_all(&update(&[ds, rect_raw(0, 0, 3, 3, [0, 0, 255])]))
+            .unwrap();
     });
     let c = Client::connect(&addr, &opts(None, None)).unwrap();
     let s0 = c.seq();
@@ -275,18 +327,24 @@ fn raw_copyrect_and_desktop_size_update_the_framebuffer() {
     let f = c.frame().unwrap();
     assert_eq!((f.width, f.height), (3, 3));
     assert_eq!(pixel(&f, 2, 2), [0, 0, 255]);
-    assert!(c.wait_quiet(Duration::from_millis(50), Duration::from_secs(2)).unwrap());
+    assert!(c
+        .wait_quiet(Duration::from_millis(50), Duration::from_secs(2))
+        .unwrap());
 }
 
 #[test]
 fn input_events_reach_the_server() {
     let (addr, rx) = serve(mock("003.008", vec![1]), |_| {});
     let c = Client::connect(&addr, &opts(None, None)).unwrap();
-    c.chord(&keysym::combo("Meta+s", keysym::Keyboard::Mac).unwrap()).unwrap();
-    c.type_text("A", keysym::Keyboard::Pc, Duration::ZERO).unwrap();
+    c.chord(&keysym::combo("Meta+s", keysym::Keyboard::Mac).unwrap())
+        .unwrap();
+    c.type_text("A", keysym::Keyboard::Pc, Duration::ZERO)
+        .unwrap();
     c.click(5, 3, button::LEFT, 1).unwrap();
     c.set_clipboard("hello").unwrap();
-    let got: Vec<Got> = (0..11).map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap()).collect();
+    let got: Vec<Got> = (0..11)
+        .map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap())
+        .collect();
     assert_eq!(
         got,
         vec![
@@ -303,7 +361,10 @@ fn input_events_reach_the_server() {
             Got::Pointer(5, 3, 0),
         ]
     );
-    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Got::Cut("hello".into()));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Got::Cut("hello".into())
+    );
     assert!(c.set_clipboard("你好").is_err());
 }
 
@@ -314,7 +375,10 @@ fn pointer_is_clamped_to_screen_and_disconnect_is_reported() {
     });
     let c = Client::connect(&addr, &opts(None, None)).unwrap();
     c.pointer(100, 100, 0).unwrap();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Got::Pointer(7, 3, 0));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Got::Pointer(7, 3, 0)
+    );
 }
 
 #[test]
@@ -324,8 +388,14 @@ fn quiet_window_starts_at_the_call_not_at_the_last_change() {
     // 画面早已静止：仍要从调用时刻起等满静默窗口（动作的反应可能还在路上）
     std::thread::sleep(Duration::from_millis(200));
     let t = Instant::now();
-    assert!(c.wait_quiet(Duration::from_millis(150), Duration::from_secs(2)).unwrap());
-    assert!(t.elapsed() >= Duration::from_millis(150), "{:?}", t.elapsed());
+    assert!(c
+        .wait_quiet(Duration::from_millis(150), Duration::from_secs(2))
+        .unwrap());
+    assert!(
+        t.elapsed() >= Duration::from_millis(150),
+        "{:?}",
+        t.elapsed()
+    );
 }
 
 #[test]
@@ -349,20 +419,35 @@ fn oversized_raw_rect_is_rejected_before_allocating() {
     while c.closed().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(c.closed().unwrap_or_default().contains("超出画面"), "{:?}", c.closed());
+    assert!(
+        c.closed().unwrap_or_default().contains("超出画面"),
+        "{:?}",
+        c.closed()
+    );
 }
 
 #[test]
 fn mac_typing_sends_no_shift_and_unicode_for_non_ascii() {
     let m = crate::mock::MockServer::start(Default::default());
     let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
-    c.type_text("Hi!\n中é", keysym::Keyboard::Mac, Duration::ZERO).unwrap();
+    c.type_text("Hi!\n中é", keysym::Keyboard::Mac, Duration::ZERO)
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while m.keys_down().len() < 6 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     // 不显式按 Shift（拼音输入法下单独按 Shift 会切换中英文）；中文与 é 走 Unicode keysym
-    assert_eq!(m.keys_down(), vec!['H' as u32, 'i' as u32, '!' as u32, keysym::RETURN, 0x0100_4e2d, 0x0100_00e9]);
+    assert_eq!(
+        m.keys_down(),
+        vec![
+            'H' as u32,
+            'i' as u32,
+            '!' as u32,
+            keysym::RETURN,
+            0x0100_4e2d,
+            0x0100_00e9
+        ]
+    );
 }
 
 #[test]
@@ -372,22 +457,46 @@ fn settle_returns_after_the_reaction_window_when_nothing_changes() {
     let t = Instant::now();
     let seq = c.seq();
     c.chord(&[keysym::RETURN]).unwrap();
-    assert!(c.wait_settled(seq, Duration::from_millis(200), Duration::from_millis(150), Duration::from_secs(3)).unwrap());
+    assert!(c
+        .wait_settled(
+            seq,
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+            Duration::from_secs(3)
+        )
+        .unwrap());
     let took = t.elapsed();
-    assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(800), "{took:?}");
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_millis(800),
+        "{took:?}"
+    );
 }
 
 #[test]
 fn quiet_window_catches_a_delayed_reaction() {
-    let m = crate::mock::MockServer::start(crate::mock::MockConfig { react_after: Some(Duration::from_millis(200)), ..Default::default() });
+    let m = crate::mock::MockServer::start(crate::mock::MockConfig {
+        react_after: Some(Duration::from_millis(200)),
+        ..Default::default()
+    });
     let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
     let t = Instant::now();
     let seq = c.seq();
     c.chord(&[keysym::RETURN]).unwrap();
-    assert!(c.wait_settled(seq, Duration::from_millis(600), Duration::from_millis(150), Duration::from_secs(3)).unwrap());
+    assert!(c
+        .wait_settled(
+            seq,
+            Duration::from_millis(600),
+            Duration::from_millis(150),
+            Duration::from_secs(3)
+        )
+        .unwrap());
     // 反应在 200ms 后才到（晚于静默窗口）：必须等到它之后再静默 150ms，而不是动作一发出就返回
     assert_eq!(m.reactions().len(), 1);
-    assert!(t.elapsed() >= Duration::from_millis(350), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() >= Duration::from_millis(350),
+        "{:?}",
+        t.elapsed()
+    );
     let f = c.frame().unwrap();
     assert_eq!(&f.rgb[..3], &[0xff, 0, 0], "截到的是反应之后的画面");
 }
@@ -410,7 +519,10 @@ fn addresses() {
     assert_eq!(parse_addr("mini:1").unwrap(), ("mini".into(), 5901));
     assert_eq!(parse_addr("mini:5905").unwrap(), ("mini".into(), 5905));
     assert_eq!(parse_addr("mini::22").unwrap(), ("mini".into(), 22));
-    assert_eq!(parse_addr("vnc://10.0.0.8:5900").unwrap(), ("10.0.0.8".into(), 5900));
+    assert_eq!(
+        parse_addr("vnc://10.0.0.8:5900").unwrap(),
+        ("10.0.0.8".into(), 5900)
+    );
     assert_eq!(parse_addr("[::1]:5901").unwrap(), ("::1".into(), 5901));
     assert!(parse_addr("mini:x").is_err());
 }

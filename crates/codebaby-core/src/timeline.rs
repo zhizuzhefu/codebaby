@@ -83,7 +83,10 @@ pub fn timeline(results: &[CaseReport]) -> Vec<TimelineEntry> {
     let mut spans: Vec<(u64, u64)> = Vec::with_capacity(results.len());
     for r in results {
         let (start, end) = if r.finished_at_ms > 0 {
-            (r.finished_at_ms.saturating_sub(r.duration_ms), r.finished_at_ms)
+            (
+                r.finished_at_ms.saturating_sub(r.duration_ms),
+                r.finished_at_ms,
+            )
         } else {
             (cursor, cursor + r.duration_ms)
         };
@@ -91,7 +94,13 @@ pub fn timeline(results: &[CaseReport]) -> Vec<TimelineEntry> {
         spans.push((start, end));
     }
     // 原点：第一个用例的开始（旧记录没有时刻，累加值本来就从 0 起）
-    let origin = results.iter().zip(&spans).filter(|(r, _)| r.finished_at_ms > 0).map(|(_, s)| s.0).min().unwrap_or(0);
+    let origin = results
+        .iter()
+        .zip(&spans)
+        .filter(|(r, _)| r.finished_at_ms > 0)
+        .map(|(_, s)| s.0)
+        .min()
+        .unwrap_or(0);
     let rel = |t: u64| t.saturating_sub(origin);
 
     let mut out: Vec<TimelineEntry> = vec![];
@@ -105,7 +114,11 @@ pub fn timeline(results: &[CaseReport]) -> Vec<TimelineEntry> {
             EntryStatus::Failed
         };
         let ev = r.response.as_ref().and_then(|x| x.evidence.as_ref());
-        let status_text = if r.status_text.is_empty() { r.status.to_string() } else { r.status_text.clone() };
+        let status_text = if r.status_text.is_empty() {
+            r.status.to_string()
+        } else {
+            r.status_text.clone()
+        };
         let mut detail = match (ev.is_some(), r.url.as_str()) {
             (false, "-") | (false, "") => String::new(),
             (false, url) => format!("{} {url} → {status_text}", r.method),
@@ -113,7 +126,11 @@ pub fn timeline(results: &[CaseReport]) -> Vec<TimelineEntry> {
             _ => String::new(),
         };
         if status == EntryStatus::Failed {
-            let why = r.error.clone().or_else(|| r.tests.iter().find(|t| !t.pass).map(|t| t.expr.clone())).unwrap_or_default();
+            let why = r
+                .error
+                .clone()
+                .or_else(|| r.tests.iter().find(|t| !t.pass).map(|t| t.expr.clone()))
+                .unwrap_or_default();
             if !why.is_empty() {
                 if !detail.is_empty() {
                     detail.push('\n');
@@ -147,7 +164,11 @@ pub fn timeline(results: &[CaseReport]) -> Vec<TimelineEntry> {
                         UiStepStatus::Skipped => EntryStatus::Skipped,
                     },
                     text: format!("#{} {}", s.index, s.title),
-                    detail: if s.status == UiStepStatus::Failed { s.detail.clone().unwrap_or_default() } else { String::new() },
+                    detail: if s.status == UiStepStatus::Failed {
+                        s.detail.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                     step: Some(s.index),
                 });
             }
@@ -184,10 +205,16 @@ pub fn render_text(results: &[CaseReport]) -> String {
         let indent = if e.kind == EntryKind::Case { "" } else { "  " };
         let body = match e.kind {
             EntryKind::Log => format!("输出 {}", e.detail),
-            EntryKind::Case if !e.detail.is_empty() && e.status != EntryStatus::Failed => format!("{}  {}", e.text, e.detail.lines().next().unwrap_or("")),
+            EntryKind::Case if !e.detail.is_empty() && e.status != EntryStatus::Failed => {
+                format!("{}  {}", e.text, e.detail.lines().next().unwrap_or(""))
+            }
             _ => e.text.clone(),
         };
-        lines.push(format!("+{:>6.1}s  {:<9} {indent}{mark} {body}", e.at_ms as f64 / 1000., format!("[{}]", side_label(e.protocol))));
+        lines.push(format!(
+            "+{:>6.1}s  {:<9} {indent}{mark} {body}",
+            e.at_ms as f64 / 1000.,
+            format!("[{}]", side_label(e.protocol))
+        ));
         if e.status == EntryStatus::Failed && !e.detail.is_empty() {
             for d in e.detail.lines() {
                 lines.push(format!("{:>20}{indent}    ↳ {d}", ""));
@@ -225,8 +252,19 @@ mod tests {
         }
     }
 
-    fn ui(name: &str, p: Protocol, finished: u64, dur: u64, steps: &[(usize, u64, UiStepStatus)]) -> CaseReport {
-        let mut c = api(name, finished, dur, steps.iter().all(|s| s.2 != UiStepStatus::Failed));
+    fn ui(
+        name: &str,
+        p: Protocol,
+        finished: u64,
+        dur: u64,
+        steps: &[(usize, u64, UiStepStatus)],
+    ) -> CaseReport {
+        let mut c = api(
+            name,
+            finished,
+            dur,
+            steps.iter().all(|s| s.2 != UiStepStatus::Failed),
+        );
         c.protocol = p;
         c.method = "-".into();
         c.response = Some(ResponseSnapshot {
@@ -241,7 +279,16 @@ mod tests {
                 dir: "d".into(),
                 steps: steps
                     .iter()
-                    .map(|(i, at, st)| StepRecord { index: *i, action: "click".into(), title: format!("步骤{i}"), status: *st, at_ms: *at, duration_ms: 10, screenshot: None, detail: None })
+                    .map(|(i, at, st)| StepRecord {
+                        index: *i,
+                        action: "click".into(),
+                        title: format!("步骤{i}"),
+                        status: *st,
+                        at_ms: *at,
+                        duration_ms: 10,
+                        screenshot: None,
+                        detail: None,
+                    })
                     .collect(),
                 environment: vec![],
                 artifacts: vec![],
@@ -254,13 +301,34 @@ mod tests {
     fn mixes_api_web_and_android_in_real_order() {
         let r = vec![
             api("下单", 11_000, 500, true),
-            ui("安卓支付", Protocol::Android, 18_000, 6_000, &[(1, 1000, UiStepStatus::Passed), (2, 4000, UiStepStatus::Passed)]),
-            ui("后台审核", Protocol::Web, 30_000, 8_000, &[(1, 500, UiStepStatus::Passed), (2, 6000, UiStepStatus::Failed)]),
+            ui(
+                "安卓支付",
+                Protocol::Android,
+                18_000,
+                6_000,
+                &[
+                    (1, 1000, UiStepStatus::Passed),
+                    (2, 4000, UiStepStatus::Passed),
+                ],
+            ),
+            ui(
+                "后台审核",
+                Protocol::Web,
+                30_000,
+                8_000,
+                &[
+                    (1, 500, UiStepStatus::Passed),
+                    (2, 6000, UiStepStatus::Failed),
+                ],
+            ),
         ];
         let t = timeline(&r);
         // 原点 = 第一个用例的开始（10.5s）
         assert_eq!(t[0].at_ms, 0);
-        assert_eq!((t[0].protocol, t[0].kind), (Protocol::Http, EntryKind::Case));
+        assert_eq!(
+            (t[0].protocol, t[0].kind),
+            (Protocol::Http, EntryKind::Case)
+        );
         let order: Vec<(Protocol, EntryKind)> = t.iter().map(|e| (e.protocol, e.kind)).collect();
         assert_eq!(
             order,
@@ -274,9 +342,19 @@ mod tests {
                 (Protocol::Web, EntryKind::Step),
             ]
         );
-        assert!(t.windows(2).all(|w| w[0].at_ms <= w[1].at_ms), "必须按时间排序");
-        assert_eq!(sides(&r), vec![Protocol::Http, Protocol::Android, Protocol::Web]);
-        let failed: Vec<_> = t.iter().filter(|e| e.status == EntryStatus::Failed).map(|e| e.case).collect();
+        assert!(
+            t.windows(2).all(|w| w[0].at_ms <= w[1].at_ms),
+            "必须按时间排序"
+        );
+        assert_eq!(
+            sides(&r),
+            vec![Protocol::Http, Protocol::Android, Protocol::Web]
+        );
+        let failed: Vec<_> = t
+            .iter()
+            .filter(|e| e.status == EntryStatus::Failed)
+            .map(|e| e.case)
+            .collect();
         assert_eq!(failed, vec![2, 2], "失败的用例行与失败的那一步都标红");
     }
 
@@ -286,7 +364,10 @@ mod tests {
         a.logs = vec!["token=****".into()];
         let b = api("下单", 0, 200, true);
         let t = timeline(&[a, b]);
-        assert_eq!(t.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![EntryKind::Case, EntryKind::Log, EntryKind::Case]);
+        assert_eq!(
+            t.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![EntryKind::Case, EntryKind::Log, EntryKind::Case]
+        );
         assert_eq!(t[2].at_ms, 300, "没有时刻的旧记录按耗时顺序累加");
         let text = render_text(&[api("登录", 5000, 300, false)]);
         assert!(text.contains("[API]") && text.contains("✘ 登录"), "{text}");

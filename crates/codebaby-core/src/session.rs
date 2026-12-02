@@ -5,7 +5,9 @@
 use crate::config::{load_strict, Project};
 use crate::history;
 use crate::report::{RunMeta, RunReport};
-use crate::runner::{self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions, Runner, SessionState};
+use crate::runner::{
+    self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions, Runner, SessionState,
+};
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
@@ -43,7 +45,11 @@ impl RunRequest {
     pub fn normalized_tags(&self) -> Vec<String> {
         self.tags
             .iter()
-            .flat_map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()))
+            .flat_map(|t| {
+                t.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+            })
             .collect()
     }
 
@@ -83,7 +89,13 @@ impl RunRequest {
     }
 
     /// 构造执行规格。`base`：相对路径的基准目录（CLI 为当前目录，Desktop 为项目根）
-    pub fn to_spec(&self, base: &Path, source: &str, send_mode: bool, cancel: Option<CancelToken>) -> SessionSpec {
+    pub fn to_spec(
+        &self,
+        base: &Path,
+        source: &str,
+        send_mode: bool,
+        cancel: Option<CancelToken>,
+    ) -> SessionSpec {
         let resolve = |p: &str| {
             let pb = PathBuf::from(p);
             if pb.is_absolute() {
@@ -101,7 +113,11 @@ impl RunRequest {
                 fail_fast: self.fail_fast,
                 dry_run: self.dry_run,
                 verbose: self.verbose,
-                output_dir: self.output.as_ref().filter(|o| !o.is_empty()).map(|o| resolve(o)),
+                output_dir: self
+                    .output
+                    .as_ref()
+                    .filter(|o| !o.is_empty())
+                    .map(|o| resolve(o)),
                 send_mode,
                 parallel: self.parallel,
                 cancel,
@@ -119,7 +135,13 @@ impl RunRequest {
 }
 
 /// 单发调试（`codebaby send` / Desktop「发送」）：保留完整响应，不写历史
-pub fn send_spec(case: PathBuf, display: &str, env: Option<String>, source: &str, cancel: Option<CancelToken>) -> SessionSpec {
+pub fn send_spec(
+    case: PathBuf,
+    display: &str,
+    env: Option<String>,
+    source: &str,
+    cancel: Option<CancelToken>,
+) -> SessionSpec {
     let mut command = format!("codebaby send {}", quote(display));
     if let Some(e) = &env {
         command.push_str(&format!(" -e {}", quote(e)));
@@ -127,7 +149,11 @@ pub fn send_spec(case: PathBuf, display: &str, env: Option<String>, source: &str
     SessionSpec {
         paths: vec![case],
         env,
-        opts: RunOptions { send_mode: true, cancel, ..Default::default() },
+        opts: RunOptions {
+            send_mode: true,
+            cancel,
+            ..Default::default()
+        },
         source: source.to_string(),
         command,
         record_history: false,
@@ -139,7 +165,10 @@ pub fn send_spec(case: PathBuf, display: &str, env: Option<String>, source: &str
 
 /// 命令行参数含空白时加引号
 pub fn quote(s: &str) -> String {
-    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+    {
         format!("'{}'", s.replace('\'', "'\\''"))
     } else {
         s.to_string()
@@ -188,11 +217,17 @@ pub fn default_env_of(paths: &[PathBuf]) -> Option<String> {
 }
 
 pub fn resolve_env(paths: &[PathBuf], env: Option<&str>) -> String {
-    env.map(String::from).or_else(|| default_env_of(paths)).unwrap_or_else(|| "dev".into())
+    env.map(String::from)
+        .or_else(|| default_env_of(paths))
+        .unwrap_or_else(|| "dev".into())
 }
 
 /// 执行一次运行。`on_start` 在执行前回调（CLI 打印表头用），`hook` 接收全部事件。
-pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&str, usize, u64)) -> Result<SessionOutcome> {
+pub fn run(
+    spec: &SessionSpec,
+    hook: Option<EventHook>,
+    on_start: impl FnOnce(&str, usize, u64),
+) -> Result<SessionOutcome> {
     if let Some(missing) = spec.paths.iter().find(|p| !p.exists()) {
         bail!("路径不存在: {}", missing.display());
     }
@@ -203,10 +238,14 @@ pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&s
     let env = resolve_env(&spec.paths, spec.env.as_deref());
     let root = discover::find_project_root(&spec.paths[0]);
     if spec.only_failed {
-        let Some(root) = &root else { bail!("--failed 需要在项目内运行（未找到 codebaby.json）") };
+        let Some(root) = &root else {
+            bail!("--failed 需要在项目内运行（未找到 codebaby.json）")
+        };
         let failed = history::failed_files(root, &env);
         if failed.is_empty() {
-            bail!("环境 {env} 没有最近失败的用例（运行历史 .codebaby/runs/ 中最近一次结论都是通过）");
+            bail!(
+                "环境 {env} 没有最近失败的用例（运行历史 .codebaby/runs/ 中最近一次结论都是通过）"
+            );
         }
         let keep = crate::inspect::with_prerequisites(root, &failed);
         cases.retain(|c| keep.contains(&c.rel));
@@ -217,14 +256,29 @@ pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&s
     // 单发：缺运行时变量（token / 前面用例捕获的 id）时先跑捕获它的用例，否则必然「占位符未替换」
     let mut prerequisites = vec![];
     let mut pre_notices = vec![];
-    if let (true, false, [target], Some(root)) = (spec.prerequisites, spec.opts.dry_run, cases.as_slice(), &root) {
-        let known = spec.seed.as_ref().map(|s| s.vars.keys().cloned().collect()).unwrap_or_default();
+    if let (true, false, [target], Some(root)) = (
+        spec.prerequisites,
+        spec.opts.dry_run,
+        cases.as_slice(),
+        &root,
+    ) {
+        let known = spec
+            .seed
+            .as_ref()
+            .map(|s| s.vars.keys().cloned().collect())
+            .unwrap_or_default();
         let pre = crate::inspect::send_prerequisites(root, &target.path, &env, &known);
         if !pre.is_empty() {
             let all = discover::discover(&[root.join("collections")])?;
-            let mut run_first: Vec<_> = pre.iter().filter_map(|(rel, _)| all.iter().find(|d| &d.rel == rel).cloned()).collect();
+            let mut run_first: Vec<_> = pre
+                .iter()
+                .filter_map(|(rel, _)| all.iter().find(|d| &d.rel == rel).cloned())
+                .collect();
             for (rel, vars) in &pre {
-                pre_notices.push(format!("先运行前置用例 {rel}：它捕获了本用例要用的 {}", vars.join("、")));
+                pre_notices.push(format!(
+                    "先运行前置用例 {rel}：它捕获了本用例要用的 {}",
+                    vars.join("、")
+                ));
             }
             prerequisites = run_first.iter().map(|d| d.rel.clone()).collect();
             run_first.append(&mut cases);
@@ -232,7 +286,10 @@ pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&s
         }
     }
     // 对比基准：执行前读取（本次结果写入历史之前）
-    let baseline = root.as_ref().filter(|_| !spec.opts.dry_run).map(|r| history::last_status(r, &env));
+    let baseline = root
+        .as_ref()
+        .filter(|_| !spec.opts.dry_run)
+        .map(|r| history::last_status(r, &env));
     let ctx = runner::load_project_ctx(&spec.paths[0], &env)?;
     let timeout_ms = ctx.project.timeout_ms;
     let emit = |ev: RunEvent| {
@@ -248,7 +305,12 @@ pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&s
     }
 
     on_start(&env, cases.len(), timeout_ms);
-    emit(RunEvent::RunStarted { id: id.clone(), env: env.clone(), source: spec.source.clone(), planned: cases.len() });
+    emit(RunEvent::RunStarted {
+        id: id.clone(),
+        env: env.clone(),
+        source: spec.source.clone(),
+        planned: cases.len(),
+    });
 
     for n in &pre_notices {
         emit(RunEvent::Notice { message: n.clone() });
@@ -276,19 +338,40 @@ pub fn run(spec: &SessionSpec, hook: Option<EventHook>, on_start: impl FnOnce(&s
         cancelled: spec.opts.cancel.as_ref().is_some_and(|c| c.is_cancelled()),
         workflow: None,
         verify: false,
-        git: root.as_deref().filter(|_| !spec.opts.dry_run).and_then(history::git_info),
+        git: root
+            .as_deref()
+            .filter(|_| !spec.opts.dry_run)
+            .and_then(history::git_info),
     };
     let mut report = RunReport::new(&results, true, Some(meta));
     report.compare = baseline.and_then(|b| history::compare(&b, &report));
     if let (Some(c), Some(root)) = (report.compare.as_mut(), &root) {
-        c.flaky = history::flaky(root, &env, &RunReport::new(&results, false, report.meta.clone()));
+        c.flaky = history::flaky(
+            root,
+            &env,
+            &RunReport::new(&results, false, report.meta.clone()),
+        );
     }
     let history_path = match &root {
-        Some(root) if spec.record_history && !spec.opts.dry_run => history::save(root, &report).ok(),
+        Some(root) if spec.record_history && !spec.opts.dry_run => {
+            history::save(root, &report).ok()
+        }
         _ => None,
     };
-    emit(RunEvent::RunFinished { report: report.clone() });
-    Ok(SessionOutcome { env, planned: cases.len(), timeout_ms, results, report, notices, history_path, state, prerequisites })
+    emit(RunEvent::RunFinished {
+        report: report.clone(),
+    });
+    Ok(SessionOutcome {
+        env,
+        planned: cases.len(),
+        timeout_ms,
+        results,
+        report,
+        notices,
+        history_path,
+        state,
+        prerequisites,
+    })
 }
 
 /// 项目根（路径向上查找 codebaby.json）
@@ -316,6 +399,9 @@ mod tests {
             r.command_line(),
             "codebaby run collections/core -e dev --tag smoke,auth --name login --fail-fast --parallel 4 -o 'out dir'"
         );
-        assert_eq!(RunRequest::default().command_line(), "codebaby run collections");
+        assert_eq!(
+            RunRequest::default().command_line(),
+            "codebaby run collections"
+        );
     }
 }
