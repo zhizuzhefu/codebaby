@@ -221,6 +221,8 @@ pub struct UiStepForm {
     pub optional: bool,
     /// launch 前清除数据
     pub clear_data: bool,
+    /// 这一步限定的 iframe（Web）。空 = 主文档
+    pub frame: String,
     /// 打开时的原样步骤：没改就原样写回
     pub raw: Option<Value>,
 }
@@ -239,6 +241,7 @@ pub fn ui_has_text(a: UiAction) -> bool {
             | UiAction::Press
             | UiAction::Swipe
             | UiAction::Scroll
+            | UiAction::Tab
             | UiAction::Screenshot
             | UiAction::Wait
             | UiAction::Repeat
@@ -278,6 +281,7 @@ impl UiStepForm {
             }
             UiAction::Swipe => "up".to_string(),
             UiAction::Scroll => "up".to_string(),
+            UiAction::Tab => "new".to_string(),
             UiAction::Press => "Enter".to_string(),
             _ => String::new(),
         };
@@ -289,6 +293,7 @@ impl UiStepForm {
             timeout: String::new(),
             optional: false,
             clear_data: false,
+            frame: String::new(),
             raw: None,
         }
     }
@@ -349,6 +354,11 @@ impl UiStepForm {
             },
             optional: o.get("optional").and_then(Value::as_bool).unwrap_or(false),
             clear_data: o.get("clearData").and_then(Value::as_bool).unwrap_or(false),
+            frame: o
+                .get("frame")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             raw: Some(v.clone()),
         }
     }
@@ -449,6 +459,10 @@ impl UiStepForm {
                 ));
             }
             o.insert("capture".into(), v);
+        }
+        let fr = self.frame.trim();
+        if !fr.is_empty() {
+            o.insert("frame".into(), Value::String(self.frame.clone()));
         }
         let tm = self.timeout.trim();
         if !tm.is_empty() {
@@ -1709,6 +1723,35 @@ mod tests {
         assert_eq!(v["scroll"]["untilMore"]["role"], "row");
         assert_eq!(v["scroll"]["direction"], "up");
         assert_eq!(v["capture"]["p"], "title");
+    }
+
+    /// 改了别的字段再写回，tab 和 frame 还在
+    #[test]
+    fn tab_and_frame_survive_editing_another_field() {
+        let raw = json!({
+            "tab": "new",
+            "frame": "{{panel}}",
+            "timeout": "15s"
+        });
+        let mut f = UiStepForm::from_value(&raw, UiKind::Web);
+        assert_eq!(f.action, UiAction::Tab);
+        f.timeout = "20s".into();
+        let v = f.to_value(1, UiKind::Web).unwrap();
+        assert_eq!(v["tab"], "new");
+        assert_eq!(v["frame"], "{{panel}}");
+        assert_eq!(v["timeout"], "20s");
+
+        let raw = json!({
+            "click": {"role": "button", "name": "支付"},
+            "frame": "收银台",
+            "optional": true
+        });
+        let mut f = UiStepForm::from_value(&raw, UiKind::Web);
+        f.optional = false;
+        let v = f.to_value(1, UiKind::Web).unwrap();
+        assert_eq!(v["frame"], "收银台");
+        assert_eq!(v["click"]["name"], "支付");
+        assert!(v.get("optional").is_none());
     }
 
     /// 对话步骤：没改的步骤原样写回，改过的按动作写；内容写错报第几步

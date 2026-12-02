@@ -9,6 +9,7 @@ use super::ui::{Actionable, Artifact, Element, PageInfo, Rect, ScrollTick, Shot,
 use crate::config::Locator;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,10 +17,55 @@ use std::time::{Duration, Instant};
 const CALL: Duration = Duration::from_secs(30);
 const GROUP: &str = "rb";
 
+struct PageTab {
+    id: String,
+    seq: u64,
+    alive: bool,
+    is_main: bool,
+    session: Option<String>,
+}
+
+struct ExecCtx {
+    id: i64,
+    session: String,
+}
+
+struct RawFrame {
+    id: String,
+    parent_id: Option<String>,
+    name: String,
+    url: String,
+}
+
+struct LiveFrame {
+    id: String,
+    parent_id: Option<String>,
+    name: String,
+    url: String,
+    title: String,
+    element_id: String,
+    /// iframe 元素在父视口里的左上角。主框架没有
+    origin: Option<(f64, f64)>,
+}
+
 pub struct WebPage<'b> {
     b: &'b mut Browser,
     context: String,
     session: String,
+    main_session: String,
+    main_target: String,
+    target: String,
+    tabs: Vec<PageTab>,
+    next_seq: u64,
+    contexts: HashMap<String, ExecCtx>,
+    /// 跨进程 iframe：在当前标签 session 上建的隔离世界（默认上下文不在这个 session 时）
+    isolated: HashMap<String, i64>,
+    /// 这一步要匹配的 iframe。None = 主文档
+    step_frame: Option<String>,
+    frame_wait: Option<String>,
+    active_frame: Option<String>,
+    frame_ctx: Option<i64>,
+    frame_origins: Vec<(f64, f64)>,
     frame: String,
     pub viewport: (u32, u32),
     /// 打开页面的超时（项目 timeoutMs）
@@ -68,7 +114,25 @@ impl<'b> WebPage<'b> {
         let mut page = WebPage {
             b,
             context,
-            session,
+            session: session.clone(),
+            main_session: session.clone(),
+            main_target: target.clone(),
+            target: target.clone(),
+            tabs: vec![PageTab {
+                id: target.clone(),
+                seq: 0,
+                alive: true,
+                is_main: true,
+                session: Some(session.clone()),
+            }],
+            next_seq: 1,
+            contexts: HashMap::new(),
+            isolated: HashMap::new(),
+            step_frame: None,
+            frame_wait: None,
+            active_frame: None,
+            frame_ctx: None,
+            frame_origins: vec![],
             frame: String::new(),
             viewport,
             nav_timeout,
@@ -103,6 +167,13 @@ impl<'b> WebPage<'b> {
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": viewport.0, "height": viewport.1, "deviceScaleFactor": 1, "mobile": false }),
         )?;
+        page.b.cdp.call(
+            None,
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+            CALL,
+        )?;
+        page.process();
         Ok(page)
     }
 
@@ -111,13 +182,387 @@ impl<'b> WebPage<'b> {
         self.b.cdp.call(Some(&s), method, params, CALL)
     }
 
+    /// 新标签页：和 open 一样打开协议并套上视口。鼠标事件仍发到这个标签的顶层 session
+    fn enable_current(&mut self) -> Result<()> {
+        for m in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "Log.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+        ] {
+            self.call(m, json!({}))?;
+        }
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
+        )?;
+        Ok(())
+    }
+
+    fn sync_root_frame(&mut self) -> Result<()> {
+        let tree = self.call("Page.getFrameTree", json!({}))?;
+        self.frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        Ok(())
+    }
+
+    fn use_session(&mut self, id: &str, session: &str, enable: bool) -> Result<()> {
+        let switched = self.session != session;
+        self.session = session.to_string();
+        self.target = id.to_string();
+        if switched {
+            self.loading = false;
+            self.nav_pending = false;
+            self.isolated.clear();
+        }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.session = Some(session.to_string());
+        }
+        if enable {
+            self.enable_current()?;
+        }
+        self.sync_root_frame()
+    }
+
+    fn attach_target(&mut self, id: &str) -> Result<()> {
+        if let Some(session) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.session.clone())
+        {
+            return self.use_session(id, &session, false);
+        }
+        let a = self.b.cdp.call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": id, "flatten": true }),
+            CALL,
+        )?;
+        let session = str_of(&a, "sessionId")?;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.session = Some(session.clone());
+        } else {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.tabs.push(PageTab {
+                id: id.to_string(),
+                seq,
+                alive: true,
+                is_main: false,
+                session: Some(session.clone()),
+            });
+        }
+        self.use_session(id, &session, true)
+    }
+
+    fn tab_cands(&self) -> Vec<TabCand> {
+        self.tabs
+            .iter()
+            .map(|t| TabCand {
+                id: t.id.clone(),
+                seq: t.seq,
+                alive: t.alive,
+                is_main: t.is_main,
+            })
+            .collect()
+    }
+
+    fn follow_tab(&mut self, which: &str, timeout: Duration) -> Result<String> {
+        match which {
+            "main" => {
+                if self.target == self.main_target {
+                    return Ok("仍在原标签页".into());
+                }
+                let session = self.main_session.clone();
+                let id = self.main_target.clone();
+                self.use_session(&id, &session, false)?;
+                Ok("回到原标签页".into())
+            }
+            "new" => {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    self.process();
+                    match select_new_tab(&self.tab_cands(), &self.target) {
+                        TabChoice::Switch(id) => {
+                            self.attach_target(&id)?;
+                            return Ok("切到新标签页".into());
+                        }
+                        TabChoice::Wait | TabChoice::AlreadyLatest => {
+                            if Instant::now() >= deadline {
+                                bail!("没有新标签页");
+                            }
+                            self.b.cdp.pump(Duration::from_millis(50))?;
+                        }
+                    }
+                }
+            }
+            other => bail!("tab 只接受 new / main，不认识 {other}"),
+        }
+    }
+
+    fn bind_frame_query(&mut self, frame: Option<&str>) {
+        self.step_frame = frame.map(str::to_string).filter(|s| !s.trim().is_empty());
+        self.frame_wait = None;
+        self.active_frame = None;
+        self.frame_ctx = None;
+        self.frame_origins.clear();
+    }
+
+    fn eval_params(&self, mut params: Value) -> Value {
+        if let Some(id) = self.frame_ctx {
+            if let Some(o) = params.as_object_mut() {
+                o.insert("executionContextId".into(), json!(id));
+            }
+        }
+        params
+    }
+
+    fn ax_params(&self) -> Value {
+        ax_query(self.active_frame.as_deref())
+    }
+
+    fn offset_point(&self, x: f64, y: f64) -> (f64, f64) {
+        viewport_point(&self.frame_origins, (x, y))
+    }
+
+    /// 默认上下文在当前标签 session 上就用它；否则在这个 session 里为该 frame 建隔离世界
+    fn ensure_frame_ctx(&mut self, frame_id: &str) -> Result<Option<i64>> {
+        if let Some(ctx) = self.contexts.get(frame_id) {
+            if ctx.session == self.session {
+                return Ok(Some(ctx.id));
+            }
+        }
+        if let Some(id) = self.isolated.get(frame_id).copied() {
+            return Ok(Some(id));
+        }
+        match self.call(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": "codebaby" }),
+        ) {
+            Ok(v) => {
+                let Some(id) = v["executionContextId"].as_i64() else {
+                    return Ok(None);
+                };
+                self.isolated.insert(frame_id.to_string(), id);
+                Ok(Some(id))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn frame_title(&mut self, frame_id: &str) -> String {
+        let Ok(Some(ctx)) = self.ensure_frame_ctx(frame_id) else {
+            return String::new();
+        };
+        self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.title",
+                "returnByValue": true,
+                "executionContextId": ctx,
+            }),
+        )
+        .ok()
+        .and_then(|r| r["result"]["value"].as_str().map(str::to_string))
+        .unwrap_or_default()
+    }
+
+    fn iframe_box(&mut self, frame_id: &str) -> Result<(String, Option<(f64, f64)>)> {
+        let owner = self.call("DOM.getFrameOwner", json!({ "frameId": frame_id }))?;
+        let backend = owner["backendNodeId"].as_i64().context("iframe 没有节点")?;
+        let node = self.call(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend, "objectGroup": "rb-frame" }),
+        )?;
+        let oid = node["object"]["objectId"]
+            .as_str()
+            .context("iframe 对不上页面元素")?
+            .to_string();
+        let r = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": oid,
+                "functionDeclaration": "function(){ const r = this.getBoundingClientRect(); return { id: this.id || '', x: r.x, y: r.y }; }",
+                "returnByValue": true,
+            }),
+        )?;
+        let v = &r["result"]["value"];
+        Ok((
+            v["id"].as_str().unwrap_or("").to_string(),
+            Some((
+                v["x"].as_f64().unwrap_or(0.0),
+                v["y"].as_f64().unwrap_or(0.0),
+            )),
+        ))
+    }
+
+    fn collect_frames(&mut self) -> Result<Vec<LiveFrame>> {
+        self.process();
+        let tree = self.call("Page.getFrameTree", json!({}))?;
+        let mut raw = vec![];
+        flatten_frame_tree(&tree["frameTree"], &mut raw);
+        let mut out = vec![];
+        for f in raw {
+            let (element_id, origin) = if f.parent_id.is_some() {
+                self.iframe_box(&f.id)
+                    .unwrap_or_else(|_| (String::new(), None))
+            } else {
+                (String::new(), None)
+            };
+            let title = if f.parent_id.is_some() {
+                self.frame_title(&f.id)
+            } else {
+                String::new()
+            };
+            out.push(LiveFrame {
+                id: f.id,
+                parent_id: f.parent_id,
+                name: f.name,
+                url: f.url,
+                title,
+                element_id,
+                origin,
+            });
+        }
+        let _ = self.call(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": "rb-frame" }),
+        );
+        Ok(out)
+    }
+
+    fn resolve_step_frame(&mut self) -> Result<()> {
+        self.frame_wait = None;
+        self.active_frame = None;
+        self.frame_ctx = None;
+        self.frame_origins.clear();
+        let Some(query) = self.step_frame.clone() else {
+            return Ok(());
+        };
+        let frames = self.collect_frames()?;
+        let cands: Vec<FrameCand> = frames
+            .iter()
+            .map(|f| FrameCand {
+                id: f.id.clone(),
+                parent_id: f.parent_id.clone(),
+                name: f.name.clone(),
+                url: f.url.clone(),
+                title: f.title.clone(),
+                element_id: f.element_id.clone(),
+            })
+            .collect();
+        match match_frames(&cands, &query)? {
+            None => {
+                self.frame_wait = Some(format!("没有找到 iframe「{query}」"));
+                Ok(())
+            }
+            Some(id) => {
+                let Some(ctx) = self.ensure_frame_ctx(&id)? else {
+                    self.frame_wait = Some(format!("没有找到 iframe「{query}」"));
+                    return Ok(());
+                };
+                match origins_of(&frames, &id) {
+                    Ok(origins) => {
+                        self.frame_origins = origins;
+                        self.active_frame = Some(id);
+                        self.frame_ctx = Some(ctx);
+                        Ok(())
+                    }
+                    Err(_) => {
+                        self.frame_wait = Some(format!("没有找到 iframe「{query}」"));
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
     /// 处理已到达的事件：主文档状态、加载进度、控制台、网络、对话框
     fn process(&mut self) {
         for ev in self.b.cdp.take_events() {
+            // 目标发现在浏览器级（没有 session），不能因为不是当前标签就丢掉
+            if ev.session.is_none() && ev.method.starts_with("Target.") {
+                self.on_target(&ev);
+                continue;
+            }
+            if ev.method == "Runtime.executionContextCreated"
+                || ev.method == "Runtime.executionContextDestroyed"
+            {
+                self.note_context(&ev);
+            }
             if ev.session.as_deref() != Some(self.session.as_str()) {
                 continue;
             }
             self.on_event(ev);
+        }
+    }
+
+    fn on_target(&mut self, ev: &Event) {
+        let info = &ev.params["targetInfo"];
+        let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        match ev.method.as_str() {
+            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                if info["type"].as_str() != Some("page") {
+                    return;
+                }
+                if info["browserContextId"].as_str() != Some(self.context.as_str()) {
+                    return;
+                }
+                let id = text(&info["targetId"]);
+                if id.is_empty() {
+                    return;
+                }
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.alive = true;
+                    return;
+                }
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.tabs.push(PageTab {
+                    is_main: id == self.main_target,
+                    id,
+                    seq,
+                    alive: true,
+                    session: None,
+                });
+            }
+            "Target.targetDestroyed" => {
+                let id = text(&ev.params["targetId"]);
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.alive = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn note_context(&mut self, ev: &Event) {
+        match ev.method.as_str() {
+            "Runtime.executionContextCreated" => {
+                let ctx = &ev.params["context"];
+                let aux = &ctx["auxData"];
+                if aux["isDefault"].as_bool() != Some(true) {
+                    return;
+                }
+                let (Some(id), Some(frame)) = (ctx["id"].as_i64(), aux["frameId"].as_str()) else {
+                    return;
+                };
+                let session = ev.session.clone().unwrap_or_else(|| self.session.clone());
+                self.contexts
+                    .insert(frame.to_string(), ExecCtx { id, session });
+            }
+            "Runtime.executionContextDestroyed" => {
+                if let Some(id) = ev.params["executionContextId"].as_i64() {
+                    self.contexts.retain(|_, c| c.id != id);
+                    self.isolated.retain(|_, c| *c != id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -484,7 +929,7 @@ impl<'b> WebPage<'b> {
 
     /// 无障碍树里按角色 / 名称（或表单标签）找节点。`limit` 只限制点击用的前若干个；计数传 None。
     fn find_ax(&mut self, loc: &Locator, limit: Option<usize>) -> Result<Vec<String>> {
-        let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let tree = self.call("Accessibility.getFullAXTree", self.ax_params())?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
         let ids = collect_ax_ids(&nodes, loc, limit).map_err(anyhow::Error::msg)?;
         self.backends_to_objects(&ids)
@@ -508,7 +953,7 @@ impl<'b> WebPage<'b> {
     /// text / placeholder / testId / css：在 within 选中的容器元素上查找。
     /// 目标是整页 `FIND_JS` 的命中，不是无障碍角色。
     fn find_dom_within(&mut self, loc: &Locator) -> Result<Option<String>> {
-        let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let tree = self.call("Accessibility.getFullAXTree", self.ax_params())?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
         let hits = self.find_js_hit_backends(loc)?;
         let Some(backend) = ax_scope_backend(&nodes, loc, &hits).map_err(anyhow::Error::msg)?
@@ -544,7 +989,9 @@ impl<'b> WebPage<'b> {
         let expr = find_js_expr(&find_js_arg(loc).to_string(), "document");
         let r = self.call(
             "Runtime.evaluate",
-            json!({ "expression": expr, "objectGroup": GROUP, "returnByValue": false }),
+            self.eval_params(
+                json!({ "expression": expr, "objectGroup": GROUP, "returnByValue": false }),
+            ),
         )?;
         let Some(arr) = self.find_js_array(&r, loc)? else {
             return Ok(vec![]);
@@ -602,13 +1049,18 @@ impl<'b> WebPage<'b> {
 
     /// 收集可滚容器、按方向滚一截（scrollBy + 容器中心的滚轮），返回这一下前后的轴刻度
     fn scroll_tick_inner(&mut self, direction: &str) -> Result<(ScrollTick, ScrollTick)> {
+        self.process();
+        self.resolve_step_frame()?;
+        if let Some(why) = self.frame_wait.clone() {
+            bail!("{why}");
+        }
         let listed = self.call(
             "Runtime.evaluate",
-            json!({
+            self.eval_params(json!({
                 "expression": SCROLL_LIST_EXPR,
                 "objectGroup": SCROLL_GROUP,
                 "returnByValue": false,
-            }),
+            })),
         )?;
         if let Some(e) = listed.get("exceptionDetails") {
             bail!("页面脚本出错：{}", exception_text(e));
@@ -644,10 +1096,11 @@ impl<'b> WebPage<'b> {
         };
         let placed = self.scroll_call(&list_id, SCROLL_PLACE_JS, vec![json!(ix), json!(axis)])?;
         let before = tick_of(&placed["before"])?;
-        let (x, y) = self.clamp_viewport(
+        let (x, y) = self.offset_point(
             placed["x"].as_f64().unwrap_or(1.0),
             placed["y"].as_f64().unwrap_or(1.0),
         );
+        let (x, y) = self.clamp_viewport(x, y);
         // 滚轮先发完整的一截，让虚拟列表收到 wheel。scrollBy 只补没吃掉的差值。
         self.call(
             "Input.dispatchMouseEvent",
@@ -706,6 +1159,10 @@ impl<'b> WebPage<'b> {
     /// `role_limit`：点击只解析前 200 个角色命中；untilMore 计数传 None，第 201 个也算。
     fn gather(&mut self, loc: &Locator, role_limit: Option<usize>) -> Result<Vec<Element>> {
         self.process();
+        self.resolve_step_frame()?;
+        if self.frame_wait.is_some() {
+            return Ok(vec![]);
+        }
         let _ = self.call(
             "Runtime.releaseObjectGroup",
             json!({ "objectGroup": GROUP }),
@@ -726,7 +1183,14 @@ impl<'b> WebPage<'b> {
             self.find_dom_within(loc)?
         } else {
             let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
-            let r = self.call("Runtime.evaluate", json!({ "expression": find_js_expr(&a.to_string(), "document"), "objectGroup": GROUP, "returnByValue": false }))?;
+            let r = self.call(
+                "Runtime.evaluate",
+                self.eval_params(json!({
+                    "expression": find_js_expr(&a.to_string(), "document"),
+                    "objectGroup": GROUP,
+                    "returnByValue": false,
+                })),
+            )?;
             if let Some(e) = r.get("exceptionDetails") {
                 let text = exception_text(e);
                 if loc.css.is_some() {
@@ -754,11 +1218,12 @@ impl<'b> WebPage<'b> {
                 continue;
             }
             let f = |k: &str| v[k].as_f64().unwrap_or(0.0);
+            let (x, y) = self.offset_point(f("x"), f("y"));
             out.push(Element {
                 handle: i,
                 rect: Rect {
-                    x: f("x"),
-                    y: f("y"),
+                    x,
+                    y,
                     w: f("w"),
                     h: f("h"),
                 },
@@ -1314,9 +1779,13 @@ impl UiDriver for WebPage<'_> {
             return Ok(Actionable::NotYet("元素已从页面移除".into()));
         }
         let mut el = el.clone();
+        let (x, y) = self.offset_point(
+            v["x"].as_f64().unwrap_or(0.0),
+            v["y"].as_f64().unwrap_or(0.0),
+        );
         el.rect = Rect {
-            x: v["x"].as_f64().unwrap_or(0.0),
-            y: v["y"].as_f64().unwrap_or(0.0),
+            x,
+            y,
             w: v["w"].as_f64().unwrap_or(0.0),
             h: v["h"].as_f64().unwrap_or(0.0),
         };
@@ -1437,6 +1906,18 @@ impl UiDriver for WebPage<'_> {
 
     fn swipe(&mut self, _direction: &str) -> Result<()> {
         bail!("Web 用例不支持 swipe（Android 专用）")
+    }
+
+    fn bind_frame(&mut self, frame: Option<&str>) {
+        self.bind_frame_query(frame);
+    }
+
+    fn frame_wait_reason(&self) -> Option<String> {
+        self.frame_wait.clone()
+    }
+
+    fn switch_tab(&mut self, which: &str, timeout: Duration) -> Result<String> {
+        self.follow_tab(which, timeout)
     }
 
     fn scroll_tick(&mut self, direction: &str) -> Result<(ScrollTick, ScrollTick)> {
@@ -1919,6 +2400,124 @@ fn scroller_cands(v: &Value) -> Vec<ScrollerCand> {
         .collect()
 }
 
+/// 本用例里的一个标签页候选。`seq` 是创建顺序，越大越新。主标签不是「新标签」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabCand {
+    pub id: String,
+    pub seq: u64,
+    pub alive: bool,
+    pub is_main: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabChoice {
+    Switch(String),
+    Wait,
+    AlreadyLatest,
+}
+
+/// 切到创建顺序最新、仍活着、且不是主标签的那个。没有则等；当前已是最新则继续等更新的。
+pub fn select_new_tab(tabs: &[TabCand], current: &str) -> TabChoice {
+    let mut newest: Option<&TabCand> = None;
+    for t in tabs {
+        if !t.alive || t.is_main {
+            continue;
+        }
+        if newest.map(|n| t.seq > n.seq).unwrap_or(true) {
+            newest = Some(t);
+        }
+    }
+    match newest {
+        None => TabChoice::Wait,
+        Some(t) if t.id == current => TabChoice::AlreadyLatest,
+        Some(t) => TabChoice::Switch(t.id.clone()),
+    }
+}
+
+/// iframe 的 name / 元素 id / 文档标题 / url。主框架（没有 parent）不参与。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameCand {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub url: String,
+    pub title: String,
+    pub element_id: String,
+}
+
+/// 命中一个返回 frame id；零个 `Ok(None)`；多个立即失败，文案含 `iframe`。
+pub fn match_frames(frames: &[FrameCand], query: &str) -> Result<Option<String>> {
+    let hits: Vec<&FrameCand> = frames
+        .iter()
+        .filter(|f| {
+            f.parent_id.is_some()
+                && (super::ui::text_matches(&f.name, query, false)
+                    || super::ui::text_matches(&f.element_id, query, false)
+                    || super::ui::text_matches(&f.title, query, false)
+                    || super::ui::text_matches(&f.url, query, false))
+        })
+        .collect();
+    match hits.len() {
+        0 => Ok(None),
+        1 => Ok(Some(hits[0].id.clone())),
+        n => bail!("找到 {n} 个 iframe 符合「{query}」：把 frame 写得更具体"),
+    }
+}
+
+/// 从外到内每一级 iframe 在父视口的左上角，再加上元素在所在框架视口里的点。
+pub fn viewport_point(origins: &[(f64, f64)], point: (f64, f64)) -> (f64, f64) {
+    let (ox, oy) = origins
+        .iter()
+        .fold((0.0, 0.0), |(x, y), (a, b)| (x + a, y + b));
+    (ox + point.0, oy + point.1)
+}
+
+/// 主文档不传 `frameId`；指定了 iframe 才带。
+pub fn ax_query(frame_id: Option<&str>) -> Value {
+    match frame_id {
+        Some(id) => json!({ "frameId": id }),
+        None => json!({}),
+    }
+}
+
+fn flatten_frame_tree(node: &Value, out: &mut Vec<RawFrame>) {
+    let frame = &node["frame"];
+    let id = frame["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() {
+        return;
+    }
+    out.push(RawFrame {
+        id: id.clone(),
+        parent_id: frame["parentId"].as_str().map(str::to_string),
+        name: frame["name"].as_str().unwrap_or("").to_string(),
+        url: frame["url"].as_str().unwrap_or("").to_string(),
+    });
+    for child in node["childFrames"].as_array().into_iter().flatten() {
+        flatten_frame_tree(child, out);
+    }
+}
+
+/// 从外到内。任何一级没有左上角就失败，调用方改成「没有找到 iframe」再等。
+fn origins_of(frames: &[LiveFrame], id: &str) -> Result<Vec<(f64, f64)>> {
+    let mut chain = vec![];
+    let mut cur = id.to_string();
+    for _ in 0..16 {
+        let Some(f) = frames.iter().find(|f| f.id == cur) else {
+            break;
+        };
+        if f.parent_id.is_none() {
+            break;
+        }
+        let Some(origin) = f.origin else {
+            bail!("iframe 的位置读不到");
+        };
+        chain.push(origin);
+        cur = f.parent_id.clone().unwrap_or_default();
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
 fn tick_of(v: &Value) -> Result<ScrollTick> {
     Ok(ScrollTick {
         offset: v["offset"].as_f64().context("滚动刻度没有 offset")?,
@@ -2366,6 +2965,117 @@ mod tests {
 
         let n = chase(false, || false, stuck_pair, 4).unwrap();
         assert_eq!(n, 1, "只写方向时卡在底部也成功");
+    }
+
+    #[test]
+    fn select_new_tab_skips_main_and_dead() {
+        let t = |id: &str, seq, alive, is_main| TabCand {
+            id: id.into(),
+            seq,
+            alive,
+            is_main,
+        };
+        assert_eq!(select_new_tab(&[], "m"), TabChoice::Wait);
+        assert_eq!(
+            select_new_tab(&[t("m", 0, true, true)], "m"),
+            TabChoice::Wait,
+            "主标签不是候选"
+        );
+        let two = [
+            t("m", 0, true, true),
+            t("a", 1, true, false),
+            t("b", 2, true, false),
+        ];
+        assert_eq!(
+            select_new_tab(&two, "m"),
+            TabChoice::Switch("b".into()),
+            "有两个时取最新"
+        );
+        assert_eq!(select_new_tab(&two, "b"), TabChoice::AlreadyLatest);
+        let dead_latest = [
+            t("m", 0, true, true),
+            t("a", 1, true, false),
+            t("b", 2, false, false),
+        ];
+        assert_eq!(
+            select_new_tab(&dead_latest, "m"),
+            TabChoice::Switch("a".into()),
+            "dead 目标跳过"
+        );
+        assert_eq!(
+            select_new_tab(&[t("m", 0, true, true), t("a", 1, false, false)], "m"),
+            TabChoice::Wait
+        );
+    }
+
+    #[test]
+    fn match_frames_name_id_title_url() {
+        let fr = |id: &str, parent: Option<&str>, name: &str, url: &str, title: &str, eid: &str| {
+            FrameCand {
+                id: id.into(),
+                parent_id: parent.map(str::to_string),
+                name: name.into(),
+                url: url.into(),
+                title: title.into(),
+                element_id: eid.into(),
+            }
+        };
+        let frames = vec![
+            fr("main", None, "", "https://shop.example/", "商店", ""),
+            fr(
+                "f1",
+                Some("main"),
+                "pay",
+                "https://pay.example/checkout",
+                "收银台",
+                "pay-box",
+            ),
+            fr(
+                "f2",
+                Some("main"),
+                "ad",
+                "https://cdn.example/banner",
+                "广告",
+                "slot",
+            ),
+        ];
+        assert_eq!(match_frames(&frames, "PAY").unwrap().as_deref(), Some("f1"));
+        assert_eq!(
+            match_frames(&frames, "pay-box").unwrap().as_deref(),
+            Some("f1")
+        );
+        assert_eq!(
+            match_frames(&frames, "收银台").unwrap().as_deref(),
+            Some("f1")
+        );
+        assert_eq!(
+            match_frames(&frames, "cdn.example").unwrap().as_deref(),
+            Some("f2")
+        );
+        assert_eq!(match_frames(&frames, "商店").unwrap(), None, "主框架不参与");
+        assert_eq!(match_frames(&frames, "没有这个").unwrap(), None);
+        let dup = vec![
+            fr("main", None, "", "https://a/", "A", ""),
+            fr("a", Some("main"), "box", "https://a/1", "一", "x"),
+            fr("b", Some("main"), "box", "https://b/2", "二", "y"),
+        ];
+        let err = match_frames(&dup, "box").unwrap_err().to_string();
+        assert!(err.contains("iframe"), "{err}");
+    }
+
+    #[test]
+    fn viewport_point_adds_nested_origins() {
+        assert_eq!(
+            viewport_point(&[(10.0, 20.0), (3.0, 4.0)], (5.0, 6.0)),
+            (18.0, 30.0)
+        );
+        assert_eq!(viewport_point(&[], (5.0, 6.0)), (5.0, 6.0));
+    }
+
+    #[test]
+    fn ax_query_omits_frame_id_on_main_document() {
+        assert!(ax_query(None).get("frameId").is_none());
+        assert_eq!(ax_query(Some("abc"))["frameId"], "abc");
     }
 
     #[test]

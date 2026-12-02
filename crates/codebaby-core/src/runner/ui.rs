@@ -190,6 +190,12 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
             }
         }
         UiAction::Back => "返回".into(),
+        UiAction::Tab => match s.tab.as_deref() {
+            Some("main") => "回到原标签页".into(),
+            Some("new") => "切到最新的新标签页".into(),
+            Some(other) => format!("标签页 {other}"),
+            None => "标签页".into(),
+        },
         UiAction::Launch => match (kind, s.clear_data == Some(true)) {
             (UiKind::Desktop, _) => "重新启动应用".into(),
             (_, true) => "清除数据后启动应用".into(),
@@ -314,6 +320,13 @@ fn wait_element(
     let mut prev_visual: Option<eui::Rect> = None;
     loop {
         let els = find_all(d, loc).map_err(|e| WaitErr::Fatal(format!("{e:#}"), vec![]))?;
+        if let Some(why) = d.frame_wait_reason() {
+            if Instant::now() >= deadline || cancelled() {
+                return Err(WaitErr::Timeout(why, None));
+            }
+            std::thread::sleep(poll);
+            continue;
+        }
         let total = els.len();
         let mut vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
         if let Some(t) = &loc.has_text {
@@ -445,78 +458,82 @@ fn check_once(
         let mut find = loc.clone();
         find.has_text = None;
         let els = find_all(d, &find)?;
-        let total = els.len();
-        let vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
-        let matching: Vec<Element> = match &loc.has_text {
-            Some(t) => vis
-                .iter()
-                .filter(|e| eui::text_matches(&e.text, t, false))
-                .cloned()
-                .collect(),
-            None => vis.clone(),
-        };
-        if let Some(n) = loc.count {
-            if !n.matches(matching.len()) {
-                problems.push(format!("实际有 {} 个", matching.len()));
-            }
-            rects.extend(matching.iter().take(20).map(|e| e.rect));
-        } else if loc.state == Some(UiState::Hidden) {
-            if let Some(e) = matching.first() {
-                problems.push(format!("{desc}仍然可见"));
-                rects.push(e.rect);
-            }
+        if let Some(why) = d.frame_wait_reason() {
+            problems.push(why);
         } else {
-            let target = match loc.nth {
-                Some(n) => matching.get(n).cloned(),
-                None => matching.first().cloned(),
+            let total = els.len();
+            let vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
+            let matching: Vec<Element> = match &loc.has_text {
+                Some(t) => vis
+                    .iter()
+                    .filter(|e| eui::text_matches(&e.text, t, false))
+                    .cloned()
+                    .collect(),
+                None => vis.clone(),
             };
-            match target {
-                None => problems.push(match (&loc.has_text, vis.first()) {
-                    (Some(_), Some(e)) => format!(
-                        "{desc}的文字是「{}」",
-                        e.text.chars().take(80).collect::<String>()
-                    ),
-                    _ if total > 0 => format!("找到了{desc}，但不可见"),
-                    _ if loc.nth.is_some() && !matching.is_empty() => {
-                        format!("只找到 {} 个{desc}", matching.len())
-                    }
-                    _ => format!("没有找到{desc}"),
-                }),
-                Some(el) => {
-                    let state_ok = match loc.state {
-                        Some(UiState::Enabled) => el.enabled,
-                        Some(UiState::Disabled) => !el.enabled,
-                        Some(UiState::Checked) => el.checked == Some(true),
-                        Some(UiState::Unchecked) => el.checked == Some(false),
-                        _ => true,
-                    };
-                    if !state_ok {
-                        let actual = match loc.state {
-                            Some(UiState::Enabled | UiState::Disabled) => {
-                                if el.enabled { "可用" } else { "禁用" }.to_string()
-                            }
-                            _ => match el.checked {
-                                Some(true) => "已勾选".into(),
-                                Some(false) => "未勾选".into(),
-                                None => "不是可勾选的元素".into(),
-                            },
-                        };
-                        problems.push(format!("{desc}实际{actual}"));
-                    }
-                    if let Some(want) = &loc.value {
-                        let actual = el.value.clone().unwrap_or_else(|| el.text.clone());
-                        if !(if exact {
-                            actual == *want
-                        } else {
-                            actual.contains(want.as_str())
-                        }) {
-                            problems.push(format!("{desc}的值是「{actual}」"));
+            if let Some(n) = loc.count {
+                if !n.matches(matching.len()) {
+                    problems.push(format!("实际有 {} 个", matching.len()));
+                }
+                rects.extend(matching.iter().take(20).map(|e| e.rect));
+            } else if loc.state == Some(UiState::Hidden) {
+                if let Some(e) = matching.first() {
+                    problems.push(format!("{desc}仍然可见"));
+                    rects.push(e.rect);
+                }
+            } else {
+                let target = match loc.nth {
+                    Some(n) => matching.get(n).cloned(),
+                    None => matching.first().cloned(),
+                };
+                match target {
+                    None => problems.push(match (&loc.has_text, vis.first()) {
+                        (Some(_), Some(e)) => format!(
+                            "{desc}的文字是「{}」",
+                            e.text.chars().take(80).collect::<String>()
+                        ),
+                        _ if total > 0 => format!("找到了{desc}，但不可见"),
+                        _ if loc.nth.is_some() && !matching.is_empty() => {
+                            format!("只找到 {} 个{desc}", matching.len())
                         }
-                    }
-                    if loc.nth.is_none() && loc.state.is_none() && loc.value.is_none() {
-                        rects.extend(matching.iter().take(20).map(|e| e.rect));
-                    } else {
-                        rects.push(el.rect);
+                        _ => format!("没有找到{desc}"),
+                    }),
+                    Some(el) => {
+                        let state_ok = match loc.state {
+                            Some(UiState::Enabled) => el.enabled,
+                            Some(UiState::Disabled) => !el.enabled,
+                            Some(UiState::Checked) => el.checked == Some(true),
+                            Some(UiState::Unchecked) => el.checked == Some(false),
+                            _ => true,
+                        };
+                        if !state_ok {
+                            let actual = match loc.state {
+                                Some(UiState::Enabled | UiState::Disabled) => {
+                                    if el.enabled { "可用" } else { "禁用" }.to_string()
+                                }
+                                _ => match el.checked {
+                                    Some(true) => "已勾选".into(),
+                                    Some(false) => "未勾选".into(),
+                                    None => "不是可勾选的元素".into(),
+                                },
+                            };
+                            problems.push(format!("{desc}实际{actual}"));
+                        }
+                        if let Some(want) = &loc.value {
+                            let actual = el.value.clone().unwrap_or_else(|| el.text.clone());
+                            if !(if exact {
+                                actual == *want
+                            } else {
+                                actual.contains(want.as_str())
+                            }) {
+                                problems.push(format!("{desc}的值是「{actual}」"));
+                            }
+                        }
+                        if loc.nth.is_none() && loc.state.is_none() && loc.value.is_none() {
+                            rects.extend(matching.iter().take(20).map(|e| e.rect));
+                        } else {
+                            rects.push(el.rect);
+                        }
                     }
                 }
             }
@@ -1205,6 +1222,7 @@ impl Runner {
                 let mut stop: Option<String> = lp.broke.then(|| "遇到 break 提前结束".to_string());
                 let mut until_err: Option<String> = None;
                 if let (None, Some(u)) = (&stop, &lp.spec.until) {
+                    d.bind_frame(None);
                     match check_once(d, &render_locator(u, &v)) {
                         Ok((true, _, _)) => stop = Some("满足 until 条件".into()),
                         Ok(_) => {}
@@ -1319,6 +1337,7 @@ impl Runner {
             if step_ocr {
                 let _ = crate::engine::ocr_match::take_note();
             }
+            d.bind_frame(step.frame.as_deref());
             let title = describe_ui_step(&step, kind);
             let at = started.elapsed().as_millis() as u64;
             let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(default_timeout).max(1));
@@ -1692,6 +1711,21 @@ impl Runner {
                         asserted: false,
                         title: None,
                     }),
+                    UiAction::Tab => {
+                        let which = step.tab.clone().unwrap_or_default();
+                        let detail = d
+                            .switch_tab(&which, timeout)
+                            .map_err(|e| Failed::new(format!("{e:#}")))?;
+                        d.settle(timeout);
+                        Ok(Done {
+                            marks: Some(vec![]),
+                            shot: None,
+                            detail: Some(detail),
+                            skipped: false,
+                            asserted: false,
+                            title: None,
+                        })
+                    }
                     UiAction::Scroll => {
                         let scroll = step
                             .scroll
@@ -1719,15 +1753,33 @@ impl Runner {
                                 title: None,
                             })
                         };
+                        let iframe_miss = |e: anyhow::Error| -> Result<String, Failed> {
+                            let msg = format!("{e:#}");
+                            if msg.contains("没有找到 iframe") {
+                                Ok(msg)
+                            } else {
+                                Err(Failed::new(msg))
+                            }
+                        };
                         if !watch {
-                            let (before, after) = d
-                                .scroll_tick(&dir)
-                                .map_err(|e| Failed::new(format!("{e:#}")))?;
-                            chase
-                                .note(before, after)
-                                .map_err(|e| Failed::new(format!("{e:#}")))?;
-                            d.settle(timeout);
-                            return done();
+                            loop {
+                                match d.scroll_tick(&dir) {
+                                    Ok((before, after)) => {
+                                        chase
+                                            .note(before, after)
+                                            .map_err(|e| Failed::new(format!("{e:#}")))?;
+                                        d.settle(timeout);
+                                        return done();
+                                    }
+                                    Err(e) => {
+                                        let why = iframe_miss(e)?;
+                                        if Instant::now() >= deadline || cancelled() {
+                                            return wait_err(WaitErr::Timeout(why, None));
+                                        }
+                                        std::thread::sleep(kind.poll());
+                                    }
+                                }
+                            }
                         }
                         let start = match &until_more {
                             Some(loc) => Some(
@@ -1765,9 +1817,17 @@ impl Runner {
                                 };
                                 return wait_err(WaitErr::Timeout(why, None));
                             }
-                            let (before, after) = d
-                                .scroll_tick(&dir)
-                                .map_err(|e| Failed::new(format!("{e:#}")))?;
+                            let (before, after) = match d.scroll_tick(&dir) {
+                                Ok(ticks) => ticks,
+                                Err(e) => {
+                                    let why = iframe_miss(e)?;
+                                    if Instant::now() >= deadline || cancelled() {
+                                        return wait_err(WaitErr::Timeout(why, None));
+                                    }
+                                    std::thread::sleep(kind.poll());
+                                    continue;
+                                }
+                            };
                             if let Err(e) = chase.note(before, after) {
                                 return wait_err(WaitErr::Fatal(format!("{e:#}"), vec![]));
                             }
@@ -2162,6 +2222,7 @@ impl Runner {
         let mut got = vec![];
         for (name, src) in &step.capture {
             let raw = match src {
+                    .map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?,
                 CaptureSource::Builtin(b) => {
                     let p = d
                         .page()
@@ -2169,7 +2230,6 @@ impl Runner {
                     match b.as_str() {
                         "url" | "package" | "app" | "host" => p.location,
                         "title" | "activity" | "window" | "desktop" => p.title,
-                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title，Android 写 activity，Mac 桌面写 window，远程桌面写 desktop / host，或写一个元素定位）"))),
                     }
                 }
                 CaptureSource::Element(loc) => {
@@ -2275,6 +2335,7 @@ fn render_step(s: &UiStep, v: &Vars) -> UiStep {
                 )
             })
             .collect(),
+        frame: r(&s.frame),
         ..s.clone()
     }
 }
@@ -2416,6 +2477,18 @@ mod tests {
         assert_eq!(out.within.as_deref(), Some("任务 数学周练"));
         assert_eq!(out.name.as_deref(), Some("催收"));
         assert!(l.texts().iter().any(|t| t.contains("{{task}}")));
+    }
+
+    #[test]
+    fn render_step_substitutes_frame() {
+        let mut v = Vars::new();
+        v.push_str_layer([("panel".into(), "收银台".into())]);
+        let s: UiStep =
+            serde_json::from_str(r#"{"click":{"text":"支付"},"frame":"{{panel}}"}"#).unwrap();
+        assert!(s.texts().iter().any(|t| t.contains("{{panel}}")));
+        let out = render_step(&s, &v);
+        assert_eq!(out.frame.as_deref(), Some("收银台"));
+        assert_eq!(out.tab, None);
     }
 
     #[test]

@@ -616,6 +616,10 @@
           }
         },
         "break": { "const": true, "description": "跳出最近的一层 repeat（通常写在 if 的 then 里：发现目标、通知完就结束监控）" },
+        "tab": {
+          "enum": ["new", "main"],
+          "description": "切标签页（Web）。new：跟上 window.open 或 target=_blank 打开的、创建顺序最新且还活着的标签页。main：回到本用例最初的标签页，不关闭其它标签。不是浏览器后退（后退写 back）"
+        },
         "notify": {
           "description": "发一条通知（监控发现目标、失败时告警）：弹本机通知、追加到 .codebaby/alerts.log，配了 webhook 就以 {\"text\": \"…\"} POST 过去。写通知文字，或 {\"message\": \"…\", \"webhook\": \"https://…\"}；不写 webhook 用 codebaby.json 的 notify.webhook。不运行任何命令；optional: true 则发送失败时跳过",
           "oneOf": [
@@ -633,9 +637,12 @@
         },
         "value": { "type": "string", "description": "fill / select 的值；支持 {{var}}" },
         "clearData": { "type": "boolean", "description": "launch 前清除应用数据" },
+        "frame": {
+          "type": "string",
+          "description": "只在这个 iframe 里查和操作（Web，只作用于这一步）。和 iframe 的 name、元素 id、文档标题、url 任一包含匹配（忽略大小写）。不写就是当前标签的主文档。可用于 click / hover / fill / select / waitFor / expect / scroll；截图仍是整页视口"
+        },
         "capture": {
           "type": "object",
-          "description": "本步完成后取值存为变量：变量名 → \"url\" / \"title\"（Web）/ \"activity\"（Android）/ \"window\" / \"app\"（Mac 桌面）或元素定位（可加 attr / regex）",
           "additionalProperties": {
             "oneOf": [{ "type": "string" }, { "$ref": "#/definitions/locator" }]
           }

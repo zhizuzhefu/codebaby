@@ -830,6 +830,9 @@ pub struct UiStep {
     /// 返回上一页（Web 浏览器后退 / Android 返回键）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<bool>,
+    /// 切标签页（Web）：`new` 跟上最新的新标签，`main` 回到本用例最初的标签。不是浏览器后退
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// （重新）启动应用（Android / Mac 桌面）；配合 `clearData`（仅 Android）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<bool>,
@@ -867,7 +870,6 @@ pub struct UiStep {
     /// launch 前清除应用数据
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_data: Option<bool>,
-    /// 本步完成后取值存为变量：变量名 → "url" / "title" / "activity" 或元素
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capture: BTreeMap<String, CaptureSource>,
     /// 本步等待超时毫秒
@@ -881,6 +883,9 @@ pub struct UiStep {
     /// 找不到目标时跳过本步而不失败（如可能出现的弹窗）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional: Option<bool>,
+    /// 只在这个 iframe 里查和点（Web）。不写就是当前标签的主文档，只作用于这一步
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -896,6 +901,7 @@ pub enum UiAction {
     Swipe,
     Scroll,
     Back,
+    Tab,
     Launch,
     Stop,
     WaitFor,
@@ -910,7 +916,7 @@ pub enum UiAction {
 
 impl UiAction {
     /// 界面上可选的动作（Web / Android 各自适用的）
-    pub const WEB: [UiAction; 16] = [
+    pub const WEB: [UiAction; 17] = [
         UiAction::Click,
         UiAction::Fill,
         UiAction::Select,
@@ -919,6 +925,7 @@ impl UiAction {
         UiAction::Scroll,
         UiAction::Goto,
         UiAction::Back,
+        UiAction::Tab,
         UiAction::WaitFor,
         UiAction::Expect,
         UiAction::Screenshot,
@@ -999,6 +1006,7 @@ impl UiAction {
             UiAction::Swipe => "swipe",
             UiAction::Scroll => "scroll",
             UiAction::Back => "back",
+            UiAction::Tab => "tab",
             UiAction::Launch => "launch",
             UiAction::Stop => "stop",
             UiAction::WaitFor => "waitFor",
@@ -1025,6 +1033,7 @@ impl UiAction {
             UiAction::Swipe => "滑动",
             UiAction::Scroll => "滚动",
             UiAction::Back => "返回",
+            UiAction::Tab => "标签页",
             UiAction::Launch => "启动",
             UiAction::Stop => "关闭应用",
             UiAction::WaitFor => "等待",
@@ -1075,6 +1084,7 @@ impl UiStep {
         add(self.swipe.is_some(), UiAction::Swipe);
         add(self.scroll.is_some(), UiAction::Scroll);
         add(self.back.is_some(), UiAction::Back);
+        add(self.tab.is_some(), UiAction::Tab);
         add(self.launch.is_some(), UiAction::Launch);
         add(self.stop.is_some(), UiAction::Stop);
         add(self.wait_for.is_some(), UiAction::WaitFor);
@@ -1147,6 +1157,9 @@ impl UiStep {
             if let Some(l) = sc.until_more() {
                 t.extend(l.texts());
             }
+        }
+        if let Some(f) = &self.frame {
+            t.push(f.clone());
         }
         t
     }

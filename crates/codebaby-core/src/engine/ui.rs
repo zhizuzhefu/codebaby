@@ -108,6 +108,16 @@ pub trait UiDriver {
     fn scroll_tick(&mut self, _direction: &str) -> Result<(ScrollTick, ScrollTick)> {
         anyhow::bail!("这类界面不支持 scroll（用 swipe）")
     }
+    /// 这一步要在哪个 iframe 里查（Web）。不写就是当前标签的主文档，不跨步粘住
+    fn bind_frame(&mut self, _frame: Option<&str>) {}
+    /// 这一轮没匹配到 iframe 时的等待文案（含「没有找到 iframe」）。多个命中是 `find` 的 Err
+    fn frame_wait_reason(&self) -> Option<String> {
+        None
+    }
+    /// `new` 跟上新标签，`main` 回到本用例最初的标签。只有 Web 覆盖
+    fn switch_tab(&mut self, _which: &str, _timeout: Duration) -> Result<String> {
+        anyhow::bail!("tab 只有 Web 用例能用")
+    }
     fn back(&mut self) -> Result<()>;
     fn goto(&mut self, url: &str) -> Result<()>;
     fn launch(&mut self, clear_data: bool) -> Result<()>;
@@ -125,6 +135,7 @@ pub trait UiDriver {
     }
     /// 元素属性（Web：DOM 属性；Android / Mac 桌面：节点属性）
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>>;
+    }
     /// 失败现场：页面结构 / 控制台 / 网络 / logcat 等，写进 dir，返回附件清单
     fn failure_scene(&mut self, dir: &Path) -> Vec<Artifact>;
     /// 运行环境：浏览器版本 / 视口 / 设备型号 / 系统版本 / 应用版本…

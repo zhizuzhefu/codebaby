@@ -1114,6 +1114,9 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                     a.key(kind)
                 ),
             );
+            if a == UiAction::Tab {
+                push("ui-step", format!("{at}：tab 只有 Web 用例能用"));
+            }
             continue;
         }
         if let Some(l) = step.locator() {
@@ -1265,6 +1268,38 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 );
             }
         }
+        if let Some(tab) = step.tab.as_deref() {
+            if kind != UiKind::Web {
+                push("ui-step", format!("{at}：tab 只有 Web 用例能用"));
+            }
+            if !matches!(tab, "new" | "main") {
+                push("ui-step", format!("{at}：tab 只接受 new / main"));
+            }
+        }
+        if let Some(frame) = &step.frame {
+            if frame.trim().is_empty() {
+                push("ui-step", format!("{at}：frame 不能是空的"));
+            } else if kind != UiKind::Web {
+                push("ui-step", format!("{at}：frame 只有 Web 用例能用"));
+            } else if !matches!(
+                a,
+                UiAction::Click
+                    | UiAction::Hover
+                    | UiAction::Fill
+                    | UiAction::Select
+                    | UiAction::WaitFor
+                    | UiAction::Expect
+                    | UiAction::Scroll
+            ) {
+                push(
+                    "ui-step",
+                    format!(
+                        "{at}：frame 不能写在 {} 上（只用于 click / hover / fill / select / waitFor / expect / scroll）",
+                        a.key(kind)
+                    ),
+                );
+            }
+        }
         if let Some(sc) = &step.scroll {
             let dir = sc.direction();
             if !matches!(dir, "up" | "down" | "left" | "right") {
@@ -1309,14 +1344,12 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                         UiKind::Android => b == "activity",
                         UiKind::Web => b == "url" || b == "title",
                         UiKind::Desktop => b == "window" || b == "title" || b == "app",
-                        UiKind::Vnc => b == "desktop" || b == "host",
                     };
                     if !ok {
                         push("capture-source", format!("{at} capture.{name}：{}", match kind {
                             UiKind::Android => "写 \"activity\" 或一个元素定位（{\"id\": \"order_no\"}）",
                             UiKind::Web => "写 \"url\" / \"title\" 或一个元素定位（{\"testId\": \"order-no\"}）",
                             UiKind::Desktop => "写 \"window\" / \"app\" 或一个元素定位（{\"role\": \"statictext\", \"text\": \"订单号\"}）",
-                            UiKind::Vnc => "写 \"desktop\"（桌面名称）/ \"host\" 或一个屏幕文字定位（{\"ocr\": \"*\", \"row\": \"订单号\"}）",
                         }));
                     }
                 }
@@ -1673,6 +1706,72 @@ mod tests {
         assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
         let r = check(r#"{"vnc":{"host":"lab","steps":[{"scroll":"up"}]}}"#);
         assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
+    }
+
+    #[test]
+    fn tab_and_frame_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let check = |body: &str| -> Vec<String> {
+            let case = dir.path().join("collections/demo/12-tab.json");
+            std::fs::write(&case, body).unwrap();
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
+        };
+        for body in [
+            r#"{"web":{"url":"https://example.com","steps":[{"tab":"new"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"tab":"main"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"click":{"role":"button","name":"支付"},"frame":"收银台"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":"down","frame":"列表"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"hover":{"text":"菜单"},"frame":"nav"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"fill":{"label":"金额"},"value":"1","frame":"pay"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"select":{"label":"城市"},"value":"上海","frame":"pay"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"waitFor":{"text":"成功"},"frame":"pay"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"expect":{"text":"成功"},"frame":"pay"}]}}"#,
+        ] {
+            let ok = check(body);
+            assert!(ok.is_empty(), "{body} → {ok:?}");
+        }
+        let r = check(r#"{"web":{"url":"https://example.com","steps":[{"tab":"sideways"}]}}"#);
+        assert!(!r.is_empty(), "{r:?}");
+        let r =
+            check(r#"{"web":{"url":"https://example.com","steps":[{"tab":"new","back":true}]}}"#);
+        assert!(!r.is_empty(), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"tab":"new","click":{"text":"a"}}]}}"#,
+        );
+        assert!(!r.is_empty(), "{r:?}");
+        for body in [
+            r#"{"web":{"url":"https://example.com","steps":[{"goto":"/x","frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"back":true,"frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"tab":"new","frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"screenshot":"x","frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"press":"Enter","frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"wait":"1s","frame":"a"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"frame":"a"}]}}"#,
+        ] {
+            let r = check(body);
+            assert!(!r.is_empty(), "{body} → {r:?}");
+        }
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"click":{"text":"a"},"frame":"  "}]}}"#,
+        );
+        assert!(!r.is_empty(), "{r:?}");
+        let r = check(r#"{"android":{"app":"com.example.shop","steps":[{"tab":"new"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("Web")), "{r:?}");
+        let r = check(
+            r#"{"android":{"app":"com.example.shop","steps":[{"tap":{"text":"a"},"frame":"pay"}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("Web")), "{r:?}");
+        let r = check(r#"{"desktop":{"app":"TextEdit","steps":[{"tab":"main"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("Web")), "{r:?}");
+        let r = check(
+            r#"{"desktop":{"app":"TextEdit","steps":[{"click":{"text":"a"},"frame":"pay"}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("Web")), "{r:?}");
     }
 
     /// 项目不在进程工作目录下时，单文件校验仍能拿到该文件的问题（Desktop 从任意目录启动）

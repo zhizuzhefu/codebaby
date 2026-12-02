@@ -41,7 +41,9 @@ AI 改完前端，「接口都通过」不等于「用户能用」。Web 用例�
 | `{"hover": 定位}` | 鼠标悬停（展开菜单等） |
 | `{"goto": "/settings"}` | 打开地址：完整地址，或相对当前页面的路径 |
 | `{"back": true}` | 浏览器后退 |
-| `{"scroll": "up"}` | 滚动页面。方向是手指移动的方向：`up` 看更下面的内容，`down` 相反，`left` / `right` 管横向。滚到条件出现：`{"scroll": {"direction": "down", "until": {"text": "七年级数学"}}}`（判断和 `expect` 一样，含 `count`）。滚到这类元素变多：把 `until` 换成 `untilMore`（可见个数要比本步开始时多；不能和 `until` 同时写）。只写方向时，已经在底部也算这一步成功 |
+| `{"scroll": "up"}` | 滚动页面。方向是手指移动的方向：`up` 看更下面的内容，`down` 相反，`left` / `right` 管横向。滚到条件出现：`{"scroll": {"direction": "down", "until": {"text": "七年级数学"}}}`（判断和 `expect` 一样，含 `count`）。滚到这类元素变多：把 `until` 换成 `untilMore`（可见个数要比本步开始时多；不能和 `until` 同时写）。只写方向时，已经在底部也算这一步成功。写了 `frame` 就滚那个 iframe 里面 |
+| `{"tab": "new"}` | 跟上新标签页（`window.open` 或 `<a target="_blank">`），切到创建顺序最新、还活着的那个。`{"tab": "main"}` 回到本用例最初的标签页，不关闭其它标签。这不是浏览器后退，后退仍写 `back` |
+| `{"click": 定位, "frame": "收银台"}` | 这一步只在匹配的 iframe 里查和点（`name`、元素 `id`、文档标题、地址，包含且忽略大小写）。不写 `frame` 就是当前标签的主文档。`hover` / `fill` / `select` / `waitFor` / `expect` / `scroll` 也可以写 `frame`；同一步的 `capture` 也在这个 iframe 里找。截图仍是当前标签的整页视口，不裁成 iframe。`frame` 只对这一步有效 |
 | `{"waitFor": 条件}` | 一直等到条件满足，超时则失败 |
 | `{"expect": 条件}` | 断言：超时内满足即通过，计入断言结果 |
 | `{"screenshot": "名字"}` | 额外截一张图并命名（每一步本来就会截图） |
