@@ -79,6 +79,8 @@
 
 循环、条件、随机等待、通知（做监控、告警）与 Web 相同：`{"repeat": …}` / `{"if": …}` / `{"wait": "3s-8s"}` / `{"notify": "…"}`，见 `codebaby guide control`。
 
+滚动仍用 `swipe`，不要写 `scroll`（`scroll` 是 Web 的）。
+
 输入中文需要设备装 [ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard) 输入法（装好即可，codebaby 输入时临时切换，用完切回）。
 
 ## 定位

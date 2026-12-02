@@ -13,8 +13,8 @@ pub use project::{GrpcConfig, NotifyConfig, Project, ProxyConfig, Workflow, Work
 pub use protocols::{GrpcSpec, Protocol, WsAction, WsClose, WsSpec, WsStep};
 pub use ui::{
     flatten_steps, with_regions, AndroidSpec, CaptureSource, Count, DesktopSpec, IfBlock, Locator,
-    Notify, NotifySpec, OcrConfig, Region, RegionRef, Repeat, UiAction, UiKind, UiState, UiStep,
-    VncSpec, Wait, WebSpec,
+    Notify, NotifySpec, OcrConfig, Region, RegionRef, Repeat, Scroll, ScrollBy, UiAction, UiKind,
+    UiState, UiStep, VncSpec, Wait, WebSpec,
 };
 pub use vars_map::StringVars;
 

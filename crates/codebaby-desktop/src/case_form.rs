@@ -238,6 +238,7 @@ pub fn ui_has_text(a: UiAction) -> bool {
             | UiAction::Type
             | UiAction::Press
             | UiAction::Swipe
+            | UiAction::Scroll
             | UiAction::Screenshot
             | UiAction::Wait
             | UiAction::Repeat
@@ -276,6 +277,7 @@ impl UiStepForm {
                 r#"{"when": {"text": "要判断的文字"}, "then": [{"wait": 1000}]}"#.to_string()
             }
             UiAction::Swipe => "up".to_string(),
+            UiAction::Scroll => "up".to_string(),
             UiAction::Press => "Enter".to_string(),
             _ => String::new(),
         };
@@ -317,13 +319,15 @@ impl UiStepForm {
         } else {
             match action {
                 // 毫秒数或 {"min", "max"}；repeat / if 是整个对象；notify 是文字，带 webhook 时是对象
-                UiAction::Wait | UiAction::Repeat | UiAction::If | UiAction::Notify => {
-                    match o.get(action.key(kind)) {
-                        Some(Value::String(t)) => t.clone(),
-                        Some(x) => compact(x),
-                        None => String::new(),
-                    }
-                }
+                UiAction::Wait
+                | UiAction::Repeat
+                | UiAction::If
+                | UiAction::Notify
+                | UiAction::Scroll => match o.get(action.key(kind)) {
+                    Some(Value::String(t)) => t.clone(),
+                    Some(x) => compact(x),
+                    None => String::new(),
+                },
                 a => o
                     .get(a.key(kind))
                     .and_then(Value::as_str)
@@ -397,6 +401,19 @@ impl UiStepForm {
             };
             ok.map_err(|e| format!("第 {n} 步（{}）写法不对：{e}", a.label()))?;
             o.insert(a.key(kind).into(), v);
+        } else if a == UiAction::Scroll {
+            if t.is_empty() {
+                return Err(format!("第 {n} 步（滚动）没有写方向"));
+            }
+            if t.starts_with('{') {
+                let v: Value = serde_json::from_str(t)
+                    .map_err(|e| format!("第 {n} 步的滚动不是合法 JSON：{e}"))?;
+                serde_json::from_value::<codebaby_core::config::Scroll>(v.clone())
+                    .map_err(|e| format!("第 {n} 步的滚动写法不对：{e}"))?;
+                o.insert("scroll".into(), v);
+            } else {
+                o.insert("scroll".into(), Value::String(t.into()));
+            }
         } else if a == UiAction::Notify {
             if t.is_empty() {
                 return Err(format!("第 {n} 步（通知）没有写内容"));
@@ -1658,6 +1675,40 @@ mod tests {
         assert!(bad(UiAction::Notify, r#"{"cmd": "x"}"#).contains("写法不对"));
         assert!(bad(UiAction::Wait, r#"{"min": 9, "max": 1}"#).contains("不能大于"));
         assert!(bad(UiAction::Wait, "abc").contains("看不懂时长"));
+    }
+
+    /// 改了别的字段再写回，scroll（方向或 until）还在
+    #[test]
+    fn scroll_survives_editing_another_field() {
+        let raw = json!({
+            "scroll": {"direction": "down", "until": {"text": "七年级数学"}},
+            "timeout": "15s"
+        });
+        let mut f = UiStepForm::from_value(&raw, UiKind::Web);
+        assert_eq!(f.action, UiAction::Scroll);
+        f.timeout = "20s".into();
+        let v = f.to_value(1, UiKind::Web).unwrap();
+        assert_eq!(v["scroll"]["direction"], "down");
+        assert_eq!(v["scroll"]["until"]["text"], "七年级数学");
+        assert_eq!(v["timeout"], "20s");
+
+        let raw = json!({"scroll": "down", "optional": true});
+        let mut f = UiStepForm::from_value(&raw, UiKind::Web);
+        f.optional = false;
+        let v = f.to_value(1, UiKind::Web).unwrap();
+        assert_eq!(v["scroll"], "down");
+        assert!(v.get("optional").is_none());
+
+        let raw = json!({
+            "scroll": {"direction": "up", "untilMore": {"role": "row"}},
+            "capture": {"p": "url"}
+        });
+        let mut f = UiStepForm::from_value(&raw, UiKind::Web);
+        f.capture = r#"{"p":"title"}"#.into();
+        let v = f.to_value(1, UiKind::Web).unwrap();
+        assert_eq!(v["scroll"]["untilMore"]["role"], "row");
+        assert_eq!(v["scroll"]["direction"], "up");
+        assert_eq!(v["capture"]["p"], "title");
     }
 
     /// 对话步骤：没改的步骤原样写回，改过的按动作写；内容写错报第几步

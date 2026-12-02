@@ -544,6 +544,22 @@
           "description": "按键：Enter / Tab / Escape / Backspace / ArrowDown / Control+a …；Android 还有 Back / Home / KEYCODE_*；Mac 桌面写 Meta+s / cmd+s"
         },
         "swipe": { "enum": ["up", "down", "left", "right"], "description": "滑动屏幕，手指移动的方向（Android；Mac 桌面滚动窗口里最大的滚动区域，方向含义相同）" },
+        "scroll": {
+          "description": "滚动（Web）。方向是手指移动的方向：up / down / left / right（up 看更下面的内容）。对象可加 until（滚到条件出现）或 untilMore（滚到这种元素变多），两者不能同时写",
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["direction"],
+              "properties": {
+                "direction": { "type": "string", "description": "up / down / left / right（手指移动的方向）" },
+                "until": { "$ref": "#/definitions/locator", "description": "滚到这个条件出现（与 expect 同一套判断）" },
+                "untilMore": { "$ref": "#/definitions/locator", "description": "滚到这个定位的可见命中比本步开始时多" }
+              }
+            }
+          ]
+        },
         "back": { "const": true, "description": "返回上一页（浏览器后退 / Android 返回键）" },
         "launch": { "const": true, "description": "（重新）启动应用（Android / Mac 桌面）；配合 clearData（仅 Android）" },
         "stop": { "const": true, "description": "关闭应用（Android / Mac 桌面）" },

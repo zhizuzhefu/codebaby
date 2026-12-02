@@ -1265,6 +1265,35 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 );
             }
         }
+        if let Some(sc) = &step.scroll {
+            let dir = sc.direction();
+            if !matches!(dir, "up" | "down" | "left" | "right") {
+                push(
+                    "ui-step",
+                    format!("{at}：scroll 写 up / down / left / right（手指移动的方向）"),
+                );
+            }
+            let until = sc.until();
+            let more = sc.until_more();
+            if until.is_some() && more.is_some() {
+                push(
+                    "ui-step",
+                    format!("{at}：scroll 的 until 和 untilMore 不能同时写"),
+                );
+            }
+            if let Some(l) = until {
+                lint_locator(l, &format!("{at} scroll.until"), true, push);
+            }
+            if let Some(l) = more {
+                lint_locator(l, &format!("{at} scroll.untilMore"), true, push);
+                if !l.has_target() {
+                    push(
+                        "ui-step",
+                        format!("{at}：untilMore 要写元素定位（滚到这种元素变多）"),
+                    );
+                }
+            }
+        }
         if let Some(name) = &step.screenshot {
             if name.trim().is_empty() {
                 push(
@@ -1595,6 +1624,55 @@ mod tests {
             r#"{"web":{"url":"https://example.com/tasks","steps":[{"expect":{"text":"预约","region":{"x":0,"y":0,"w":1,"h":1}}}]}}"#,
         );
         assert!(r.iter().any(|m| m.contains("只能和 ocr 一起写")), "{r:?}");
+    }
+
+    #[test]
+    fn scroll_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let check = |body: &str| -> Vec<String> {
+            let case = dir.path().join("collections/demo/11-scroll.json");
+            std::fs::write(&case, body).unwrap();
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
+        };
+        for body in [
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":"down"}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"down","until":{"text":"七年级数学"}}}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"up","untilMore":{"role":"row"}}}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"down","until":{"url":"/list"}}}]}}"#,
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"down","until":{"text":"行","count":{"gt":3}}}}]}}"#,
+        ] {
+            let ok = check(body);
+            assert!(ok.is_empty(), "{body} → {ok:?}");
+        }
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"down","until":{"text":"a"},"untilMore":{"text":"b"}}}]}}"#,
+        );
+        assert!(
+            r.iter()
+                .any(|m| m.contains("until") && m.contains("untilMore")),
+            "{r:?}"
+        );
+        let r = check(r#"{"web":{"url":"https://example.com","steps":[{"scroll":"sideways"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("手指移动的方向")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"nope"}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("手指移动的方向")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com","steps":[{"scroll":{"direction":"up","untilMore":{"url":"/x"}}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("untilMore")), "{r:?}");
+        let r = check(r#"{"android":{"app":"com.example.shop","steps":[{"scroll":"down"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
+        let r = check(r#"{"desktop":{"app":"TextEdit","steps":[{"scroll":"up"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
+        let r = check(r#"{"vnc":{"host":"lab","steps":[{"scroll":"up"}]}}"#);
+        assert!(r.iter().any(|m| m.contains("swipe")), "{r:?}");
     }
 
     /// 项目不在进程工作目录下时，单文件校验仍能拿到该文件的问题（Desktop 从任意目录启动）

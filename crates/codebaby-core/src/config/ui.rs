@@ -748,6 +748,48 @@ impl Notify {
     }
 }
 
+/// Web 滚动：方向字符串，或带停止条件的对象
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Scroll {
+    Direction(String),
+    By(ScrollBy),
+}
+
+/// `{"direction","until","untilMore"}`：滚到条件出现，或滚到这类元素变多
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ScrollBy {
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Locator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_more: Option<Locator>,
+}
+
+impl Scroll {
+    pub fn direction(&self) -> &str {
+        match self {
+            Scroll::Direction(d) => d,
+            Scroll::By(b) => &b.direction,
+        }
+    }
+
+    pub fn until(&self) -> Option<&Locator> {
+        match self {
+            Scroll::By(b) => b.until.as_ref(),
+            Scroll::Direction(_) => None,
+        }
+    }
+
+    pub fn until_more(&self) -> Option<&Locator> {
+        match self {
+            Scroll::By(b) => b.until_more.as_ref(),
+            Scroll::Direction(_) => None,
+        }
+    }
+}
+
 /// 一个步骤：下面的动作恰好写一个；`value` / `clearData` 是动作的参数
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -782,6 +824,9 @@ pub struct UiStep {
     /// 滑动屏幕：up / down / left / right（手指移动的方向，Android；Mac 桌面滚动窗口里最大的滚动区域，方向含义相同）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swipe: Option<String>,
+    /// 滚动（Web）：up / down / left / right（手指移动的方向），或带 until / untilMore 的对象
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<Scroll>,
     /// 返回上一页（Web 浏览器后退 / Android 返回键）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<bool>,
@@ -849,6 +894,7 @@ pub enum UiAction {
     Type,
     Press,
     Swipe,
+    Scroll,
     Back,
     Launch,
     Stop,
@@ -864,12 +910,13 @@ pub enum UiAction {
 
 impl UiAction {
     /// 界面上可选的动作（Web / Android 各自适用的）
-    pub const WEB: [UiAction; 15] = [
+    pub const WEB: [UiAction; 16] = [
         UiAction::Click,
         UiAction::Fill,
         UiAction::Select,
         UiAction::Press,
         UiAction::Hover,
+        UiAction::Scroll,
         UiAction::Goto,
         UiAction::Back,
         UiAction::WaitFor,
@@ -950,6 +997,7 @@ impl UiAction {
             UiAction::Type => "type",
             UiAction::Press => "press",
             UiAction::Swipe => "swipe",
+            UiAction::Scroll => "scroll",
             UiAction::Back => "back",
             UiAction::Launch => "launch",
             UiAction::Stop => "stop",
@@ -975,6 +1023,7 @@ impl UiAction {
             UiAction::Type => "输入",
             UiAction::Press => "按键",
             UiAction::Swipe => "滑动",
+            UiAction::Scroll => "滚动",
             UiAction::Back => "返回",
             UiAction::Launch => "启动",
             UiAction::Stop => "关闭应用",
@@ -1024,6 +1073,7 @@ impl UiStep {
         add(self.type_text.is_some(), UiAction::Type);
         add(self.press.is_some(), UiAction::Press);
         add(self.swipe.is_some(), UiAction::Swipe);
+        add(self.scroll.is_some(), UiAction::Scroll);
         add(self.back.is_some(), UiAction::Back);
         add(self.launch.is_some(), UiAction::Launch);
         add(self.stop.is_some(), UiAction::Stop);
@@ -1089,6 +1139,15 @@ impl UiStep {
             t.push(n.message().to_string());
             t.extend(n.webhook().map(str::to_string));
         }
+        if let Some(sc) = &self.scroll {
+            t.push(sc.direction().to_string());
+            if let Some(l) = sc.until() {
+                t.extend(l.texts());
+            }
+            if let Some(l) = sc.until_more() {
+                t.extend(l.texts());
+            }
+        }
         t
     }
 
@@ -1096,6 +1155,10 @@ impl UiStep {
     pub fn all_locators(&self) -> Vec<&Locator> {
         let mut out: Vec<&Locator> = self.locator().into_iter().collect();
         out.extend(self.repeat.as_ref().and_then(|r| r.until.as_ref()));
+        if let Some(sc) = &self.scroll {
+            out.extend(sc.until());
+            out.extend(sc.until_more());
+        }
         for c in self.capture.values() {
             if let CaptureSource::Element(l) = c {
                 out.push(l);
@@ -1131,6 +1194,14 @@ impl UiStep {
         for c in self.capture.values_mut() {
             if let CaptureSource::Element(l) = c {
                 fix(l);
+            }
+        }
+        if let Some(Scroll::By(b)) = &mut self.scroll {
+            if let Some(u) = b.until.as_mut() {
+                fix(u);
+            }
+            if let Some(u) = b.until_more.as_mut() {
+                fix(u);
             }
         }
         if let Some(r) = &mut self.repeat {

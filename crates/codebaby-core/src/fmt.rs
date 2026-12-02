@@ -185,7 +185,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
 }
 
 /// 界面步骤的字段顺序
-const UI_STEP: [&str; 25] = [
+const UI_STEP: [&str; 26] = [
     "goto",
     "click",
     "tap",
@@ -196,6 +196,7 @@ const UI_STEP: [&str; 25] = [
     "type",
     "press",
     "swipe",
+    "scroll",
     "back",
     "launch",
     "stop",

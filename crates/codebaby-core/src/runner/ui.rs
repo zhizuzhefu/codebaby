@@ -6,7 +6,8 @@
 use super::{discover, leftover_error, CaseResult, Exchanged, RunEvent, RunOptions, Runner};
 use crate::config::ui::ScreenshotPolicy;
 use crate::config::{
-    CaptureSource, IfBlock, Locator, Protocol, Repeat, TestCase, UiAction, UiKind, UiState, UiStep,
+    CaptureSource, IfBlock, Locator, Protocol, Repeat, Scroll, ScrollBy, TestCase, UiAction,
+    UiKind, UiState, UiStep,
 };
 use crate::engine::cdp::{self, Browser};
 use crate::engine::ui::{
@@ -161,6 +162,33 @@ pub fn describe_ui_step(s: &UiStep, kind: UiKind) -> String {
                 other => other,
             }
         ),
+        UiAction::Scroll => {
+            let dir = s
+                .scroll
+                .as_ref()
+                .map(|sc| sc.direction().to_string())
+                .unwrap_or_default();
+            let zh = match dir.as_str() {
+                "up" => "上",
+                "down" => "下",
+                "left" => "左",
+                "right" => "右",
+                other => other,
+            };
+            match s.scroll.as_ref() {
+                Some(sc) if sc.until().is_some() => format!(
+                    "向{zh}滚动，直到 {}",
+                    sc.until()
+                        .map(Locator::describe_condition)
+                        .unwrap_or_default()
+                ),
+                Some(sc) if sc.until_more().is_some() => format!(
+                    "向{zh}滚动，直到 {}变多",
+                    sc.until_more().map(Locator::describe).unwrap_or_default()
+                ),
+                _ => format!("向{zh}滚动"),
+            }
+        }
         UiAction::Back => "返回".into(),
         UiAction::Launch => match (kind, s.clear_data == Some(true)) {
             (UiKind::Desktop, _) => "重新启动应用".into(),
@@ -495,6 +523,21 @@ fn check_once(
         }
     }
     Ok((problems.is_empty(), problems.join("；"), rects))
+}
+
+/// untilMore 用的可见命中个数：含 hasText，不含 nth
+fn visible_hits(d: &mut dyn UiDriver, loc: &Locator) -> anyhow::Result<usize> {
+    let mut find = loc.clone();
+    find.has_text = None;
+    let els = find_all(d, &find)?;
+    let vis: Vec<Element> = els.into_iter().filter(|e| e.visible).collect();
+    Ok(match &loc.has_text {
+        Some(t) => vis
+            .iter()
+            .filter(|e| eui::text_matches(&e.text, t, false))
+            .count(),
+        None => vis.len(),
+    })
 }
 
 /// 步骤执行栈的一层：顶层步骤、`if` 选中的分支，或 `repeat` 的一轮
@@ -1645,6 +1688,95 @@ impl Runner {
                         asserted: false,
                         title: None,
                     }),
+                    UiAction::Scroll => {
+                        let scroll = step
+                            .scroll
+                            .clone()
+                            .unwrap_or_else(|| Scroll::Direction(String::new()));
+                        let dir = scroll.direction().to_string();
+                        let until = scroll.until().cloned();
+                        let until_more = scroll.until_more().cloned();
+                        if until.is_some() && until_more.is_some() {
+                            return Err(Failed::new("scroll 的 until 和 untilMore 不能同时写"));
+                        }
+                        let watch = until.is_some() || until_more.is_some();
+                        let mut chase = if watch {
+                            crate::engine::web::ScrollChase::until()
+                        } else {
+                            crate::engine::web::ScrollChase::direction_only()
+                        };
+                        let done = || {
+                            Ok(Done {
+                                marks: Some(vec![]),
+                                shot: None,
+                                detail: None,
+                                skipped: false,
+                                asserted: false,
+                                title: None,
+                            })
+                        };
+                        if !watch {
+                            let (before, after) = d
+                                .scroll_tick(&dir)
+                                .map_err(|e| Failed::new(format!("{e:#}")))?;
+                            chase
+                                .note(before, after)
+                                .map_err(|e| Failed::new(format!("{e:#}")))?;
+                            d.settle(timeout);
+                            return done();
+                        }
+                        let start = match &until_more {
+                            Some(loc) => Some(
+                                visible_hits(d, loc).map_err(|e| Failed::new(format!("{e:#}")))?,
+                            ),
+                            None => None,
+                        };
+                        let mut last = String::new();
+                        loop {
+                            if let Some(loc) = &until {
+                                match check_once(d, loc) {
+                                    Ok((true, _, _)) => {
+                                        d.settle(timeout);
+                                        return done();
+                                    }
+                                    Ok((false, why, _)) => last = why,
+                                    Err(e) => return Err(Failed::new(format!("{e:#}"))),
+                                }
+                            }
+                            if let Some(loc) = &until_more {
+                                let n = visible_hits(d, loc)
+                                    .map_err(|e| Failed::new(format!("{e:#}")))?;
+                                let base = start.unwrap_or(0);
+                                if n > base {
+                                    d.settle(timeout);
+                                    return done();
+                                }
+                                last = format!("现在有 {n} 个，开始时 {base} 个");
+                            }
+                            if Instant::now() >= deadline || cancelled() {
+                                let why = if last.is_empty() {
+                                    "没有滚到条件".to_string()
+                                } else {
+                                    format!("没有滚到：{last}")
+                                };
+                                return wait_err(WaitErr::Timeout(why, None));
+                            }
+                            let (before, after) = d
+                                .scroll_tick(&dir)
+                                .map_err(|e| Failed::new(format!("{e:#}")))?;
+                            if let Err(e) = chase.note(before, after) {
+                                return wait_err(WaitErr::Fatal(format!("{e:#}"), vec![]));
+                            }
+                            let pause_until = Instant::now() + kind.poll();
+                            while Instant::now() < pause_until && !cancelled() {
+                                std::thread::sleep(
+                                    pause_until
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Duration::from_millis(50)),
+                                );
+                            }
+                        }
+                    }
                     other => {
                         let r = match other {
                             UiAction::Type => {
@@ -2098,6 +2230,14 @@ fn render_step(s: &UiStep, v: &Vars) -> UiStep {
         type_text: r(&s.type_text),
         press: r(&s.press),
         swipe: r(&s.swipe),
+        scroll: s.scroll.as_ref().map(|sc| match sc {
+            Scroll::Direction(d) => Scroll::Direction(v.render(d)),
+            Scroll::By(b) => Scroll::By(ScrollBy {
+                direction: v.render(&b.direction),
+                until: b.until.as_ref().map(|l| render_locator(l, v)),
+                until_more: b.until_more.as_ref().map(|l| render_locator(l, v)),
+            }),
+        }),
         wait_for: rl(&s.wait_for),
         expect: rl(&s.expect),
         screenshot: r(&s.screenshot),
@@ -2272,5 +2412,42 @@ mod tests {
         assert_eq!(out.within.as_deref(), Some("任务 数学周练"));
         assert_eq!(out.name.as_deref(), Some("催收"));
         assert!(l.texts().iter().any(|t| t.contains("{{task}}")));
+    }
+
+    #[test]
+    fn scroll_until_renders_locators_and_description() {
+        let mut v = Vars::new();
+        v.push_str_layer([("grade".into(), "七年级".into())]);
+        let s: UiStep = serde_json::from_str(
+            r#"{"scroll":{"direction":"down","until":{"text":"{{grade}}数学"},"untilMore":{"role":"row","hasText":"{{grade}}"}}}"#,
+        )
+        .unwrap();
+        assert!(s.texts().iter().any(|t| t.contains("{{grade}}")));
+        assert_eq!(s.all_locators().len(), 2);
+        let out = render_step(&s, &v);
+        match out.scroll.unwrap() {
+            Scroll::By(b) => {
+                assert_eq!(b.until.unwrap().text.as_deref(), Some("七年级数学"));
+                assert_eq!(b.until_more.unwrap().has_text.as_deref(), Some("七年级"));
+            }
+            Scroll::Direction(d) => panic!("应是对象，得到 {d}"),
+        }
+        let plain: UiStep = serde_json::from_str(r#"{"scroll":"up"}"#).unwrap();
+        assert_eq!(describe_ui_step(&plain, UiKind::Web), "向上滚动");
+        let until: UiStep = serde_json::from_str(
+            r#"{"scroll":{"direction":"down","until":{"text":"七年级数学"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            describe_ui_step(&until, UiKind::Web),
+            "向下滚动，直到 文字「七年级数学」可见"
+        );
+        let more: UiStep =
+            serde_json::from_str(r#"{"scroll":{"direction":"down","untilMore":{"text":"行"}}}"#)
+                .unwrap();
+        assert_eq!(
+            describe_ui_step(&more, UiKind::Web),
+            "向下滚动，直到 文字「行」变多"
+        );
     }
 }

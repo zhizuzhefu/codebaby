@@ -54,7 +54,7 @@
 
 循环、条件、随机等待、通知：`repeat` / `if` / `wait: "3s-8s"` / `notify`，与 Web 相同（`codebaby guide control`）。
 
-不支持：`hover` / `longPress` / `back` / `goto`。悬停、双击、拖拽需要真实鼠标，codebaby 不会为了通过用例去动你的鼠标。
+不支持：`hover` / `longPress` / `back` / `goto` / `scroll`。滚动仍用 `swipe`，不要写 `scroll`。悬停、双击、拖拽需要真实鼠标，codebaby 不会为了通过用例去动你的鼠标。
 
 ## 定位
 

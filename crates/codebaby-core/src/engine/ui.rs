@@ -69,6 +69,13 @@ pub struct Shot {
     pub scale: f64,
 }
 
+/// 一次滚动前后要比较的轴：偏移（scrollTop / scrollLeft）和可滚总长度（scrollHeight / scrollWidth）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollTick {
+    pub offset: f64,
+    pub extent: f64,
+}
+
 /// 点击前元素检查的结果
 pub enum Actionable {
     Ok(Element),
@@ -93,6 +100,10 @@ pub trait UiDriver {
     fn type_text(&mut self, text: &str) -> Result<()>;
     fn press(&mut self, key: &str) -> Result<()>;
     fn swipe(&mut self, direction: &str) -> Result<()>;
+    /// 按方向滚一次，返回滚动前、后的轴刻度（偏移、可滚总长度）。只有 Web 覆盖
+    fn scroll_tick(&mut self, _direction: &str) -> Result<(ScrollTick, ScrollTick)> {
+        anyhow::bail!("这类界面不支持 scroll（用 swipe）")
+    }
     fn back(&mut self) -> Result<()>;
     fn goto(&mut self, url: &str) -> Result<()>;
     fn launch(&mut self, clear_data: bool) -> Result<()>;

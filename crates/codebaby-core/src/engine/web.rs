@@ -5,7 +5,7 @@
 //! - 点击用真实的鼠标事件（先滚动到可见、等位置稳定、确认没有被遮挡），输入用真实的输入事件
 //! - 一路记下控制台、网络请求与主文档的 HTTP 状态，失败时连同页面结构一起留作现场
 use super::cdp::{Browser, Event};
-use super::ui::{Actionable, Artifact, Element, PageInfo, Rect, Shot, UiDriver};
+use super::ui::{Actionable, Artifact, Element, PageInfo, Rect, ScrollTick, Shot, UiDriver};
 use crate::config::Locator;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -598,6 +598,108 @@ impl<'b> WebPage<'b> {
             );
         }
         Ok(r["result"]["objectId"].as_str().map(String::from))
+    }
+
+    /// 收集可滚容器、按方向滚一截（scrollBy + 容器中心的滚轮），返回这一下前后的轴刻度
+    fn scroll_tick_inner(&mut self, direction: &str) -> Result<(ScrollTick, ScrollTick)> {
+        let listed = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": SCROLL_LIST_EXPR,
+                "objectGroup": SCROLL_GROUP,
+                "returnByValue": false,
+            }),
+        )?;
+        if let Some(e) = listed.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
+        }
+        let list_id = listed["result"]["objectId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("页面没有返回滚动容器"))?
+            .to_string();
+        let metrics = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": list_id,
+                "functionDeclaration": SCROLL_METRICS_JS,
+                "returnByValue": true,
+            }),
+        )?;
+        if let Some(e) = metrics.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
+        }
+        let cands = scroller_cands(metrics["result"].get("value").unwrap_or(&Value::Null));
+        let Some(ix) = pick_scroller(&cands, direction) else {
+            bail!("页面上没有能滚动的区域");
+        };
+        let client = match direction {
+            "left" | "right" => cands[ix].client_w,
+            _ => cands[ix].client_h,
+        };
+        let (dx, dy) = scroll_delta(direction, client)?;
+        let axis = if matches!(direction, "left" | "right") {
+            "x"
+        } else {
+            "y"
+        };
+        let moved = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": list_id,
+                "functionDeclaration": SCROLL_BY_JS,
+                "arguments": [{"value": ix}, {"value": dx}, {"value": dy}, {"value": axis}],
+                "returnByValue": true,
+            }),
+        )?;
+        if let Some(e) = moved.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
+        }
+        let moved = moved["result"].get("value").cloned().unwrap_or(Value::Null);
+        if let Some(err) = moved["err"].as_str() {
+            bail!("{err}");
+        }
+        let before = tick_of(&moved["before"])?;
+        let (x, y) = self.clamp_viewport(
+            moved["x"].as_f64().unwrap_or(1.0),
+            moved["y"].as_f64().unwrap_or(1.0),
+        );
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
+        )?;
+        let after_v = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": list_id,
+                "functionDeclaration": SCROLL_READ_JS,
+                "arguments": [{"value": ix}, {"value": axis}],
+                "returnByValue": true,
+            }),
+        )?;
+        if let Some(e) = after_v.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
+        }
+        let after_v = after_v["result"]
+            .get("value")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(err) = after_v["err"].as_str() {
+            bail!("{err}");
+        }
+        Ok((before, tick_of(&after_v)?))
+    }
+
+    fn clamp_viewport(&self, x: f64, y: f64) -> (f64, f64) {
+        let max_x = (self.viewport.0 as f64 - 1.0).max(1.0);
+        let max_y = (self.viewport.1 as f64 - 1.0).max(1.0);
+        (x.clamp(1.0, max_x), y.clamp(1.0, max_y))
+    }
+
+    fn release_scrollers(&mut self) {
+        let _ = self.call(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": SCROLL_GROUP }),
+        );
     }
 }
 
@@ -1310,6 +1412,13 @@ impl UiDriver for WebPage<'_> {
         bail!("Web 用例不支持 swipe（Android 专用）")
     }
 
+    fn scroll_tick(&mut self, direction: &str) -> Result<(ScrollTick, ScrollTick)> {
+        self.release_scrollers();
+        let result = self.scroll_tick_inner(direction);
+        self.release_scrollers();
+        result
+    }
+
     fn back(&mut self) -> Result<()> {
         let h = self.call("Page.getNavigationHistory", json!({}))?;
         let i = h["currentIndex"].as_i64().unwrap_or(0);
@@ -1591,6 +1700,215 @@ pub fn ax_outline(tree: &Value) -> String {
     out
 }
 
+const SCROLL_GROUP: &str = "rb-scroll";
+
+/// 主文档里可滚的元素。文档滚动根始终算一个，其余要在某个方向上真的溢出来。
+const SCROLL_LIST_EXPR: &str = r#"(function(){
+  const view = document.scrollingElement || document.documentElement;
+  const seen = new Set();
+  const els = [];
+  const consider = (el, isDoc) => {
+    if (!el || seen.has(el)) return;
+    if (!(el.clientWidth > 0 && el.clientHeight > 0)) return;
+    const overflow = el.scrollHeight - el.clientHeight > 1 || el.scrollWidth - el.clientWidth > 1;
+    if (!isDoc && !overflow) return;
+    seen.add(el);
+    els.push(el);
+  };
+  consider(view, true);
+  for (const el of document.querySelectorAll('*')) consider(el, el === view);
+  return els;
+})()"#;
+
+const SCROLL_METRICS_JS: &str = r#"function(){
+  const view = document.scrollingElement || document.documentElement;
+  return this.map(el => {
+    const r = el.getBoundingClientRect();
+    const x1 = Math.max(r.left, 0), y1 = Math.max(r.top, 0);
+    const x2 = Math.min(r.right, innerWidth), y2 = Math.min(r.bottom, innerHeight);
+    return {
+      area: Math.max(0, x2 - x1) * Math.max(0, y2 - y1),
+      clientW: el.clientWidth,
+      clientH: el.clientHeight,
+      scrollW: el.scrollWidth,
+      scrollH: el.scrollHeight,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+      document: el === view
+    };
+  });
+}"#;
+
+const SCROLL_BY_JS: &str = r#"function(i, dx, dy, axis){
+  const el = this[i];
+  if (!el) return { err: '滚动容器已经不在了' };
+  const read = () => axis === 'x'
+    ? { offset: el.scrollLeft, extent: el.scrollWidth }
+    : { offset: el.scrollTop, extent: el.scrollHeight };
+  const before = read();
+  el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  const x1 = Math.max(r.left, 1), y1 = Math.max(r.top, 1);
+  const x2 = Math.min(r.right, innerWidth - 1), y2 = Math.min(r.bottom, innerHeight - 1);
+  let x, y;
+  if (x2 > x1 && y2 > y1) { x = (x1 + x2) / 2; y = (y1 + y2) / 2; }
+  else {
+    x = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 1);
+    y = Math.min(Math.max(r.top + r.height / 2, 1), innerHeight - 1);
+  }
+  return { before, x, y };
+}"#;
+
+const SCROLL_READ_JS: &str = r#"function(i, axis){
+  const el = this[i];
+  if (!el) return { err: '滚动容器已经不在了' };
+  return axis === 'x'
+    ? { offset: el.scrollLeft, extent: el.scrollWidth }
+    : { offset: el.scrollTop, extent: el.scrollHeight };
+}"#;
+
+/// 一个可滚容器的度量。`area` 是可见客户区面积。
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollerCand {
+    pub area: f64,
+    pub client_w: f64,
+    pub client_h: f64,
+    pub scroll_w: f64,
+    pub scroll_h: f64,
+    pub scroll_left: f64,
+    pub scroll_top: f64,
+    pub document: bool,
+}
+
+/// `(dScrollLeft, dScrollTop)`。位移是客户边的 70%，至少 40 CSS 像素；`client <= 0` 时按 40。
+/// up / left 为正（scrollTop / scrollLeft 增大），down / right 为负。
+pub fn scroll_delta(direction: &str, client: f64) -> Result<(f64, f64)> {
+    let client = if client <= 0.0 { 40.0 } else { client };
+    let mag = (client * 0.7).max(40.0);
+    match direction {
+        "up" => Ok((0.0, mag)),
+        "down" => Ok((0.0, -mag)),
+        "left" => Ok((mag, 0.0)),
+        "right" => Ok((-mag, 0.0)),
+        other => bail!("scroll 写 up / down / left / right（手指移动的方向），不认识 {other}"),
+    }
+}
+
+/// 偏移和可滚总长度的差都小于 0.5px，这一下等于没滚。
+pub fn scroll_stuck(before: ScrollTick, after: ScrollTick) -> bool {
+    (before.offset - after.offset).abs() < 0.5 && (before.extent - after.extent).abs() < 0.5
+}
+
+fn can_move(c: &ScrollerCand, direction: &str) -> bool {
+    match direction {
+        "up" => c.scroll_h - c.client_h - c.scroll_top > 1.0,
+        "down" => c.scroll_top > 1.0,
+        "left" => c.scroll_w - c.client_w - c.scroll_left > 1.0,
+        "right" => c.scroll_left > 1.0,
+        _ => false,
+    }
+}
+
+fn eligible(c: &ScrollerCand) -> bool {
+    c.client_w > 0.0
+        && c.client_h > 0.0
+        && (c.document || c.scroll_h - c.client_h > 1.0 || c.scroll_w - c.client_w > 1.0)
+}
+
+/// 还能往这个方向滚的里面，可见面积最大的那个；都滚不动就仍取面积最大的。
+pub fn pick_scroller(cands: &[ScrollerCand], direction: &str) -> Option<usize> {
+    let eligible: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| eligible(c))
+        .map(|(i, _)| i)
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let movable: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|&i| can_move(&cands[i], direction))
+        .collect();
+    let pool: &[usize] = if movable.is_empty() {
+        &eligible
+    } else {
+        &movable
+    };
+    pool.iter().copied().reduce(|best, i| {
+        if cands[i].area > cands[best].area {
+            i
+        } else {
+            best
+        }
+    })
+}
+
+fn scroller_cands(v: &Value) -> Vec<ScrollerCand> {
+    let Some(arr) = v.as_array() else {
+        return vec![];
+    };
+    arr.iter()
+        .map(|item| ScrollerCand {
+            area: item["area"].as_f64().unwrap_or(0.0),
+            client_w: item["clientW"].as_f64().unwrap_or(0.0),
+            client_h: item["clientH"].as_f64().unwrap_or(0.0),
+            scroll_w: item["scrollW"].as_f64().unwrap_or(0.0),
+            scroll_h: item["scrollH"].as_f64().unwrap_or(0.0),
+            scroll_left: item["scrollLeft"].as_f64().unwrap_or(0.0),
+            scroll_top: item["scrollTop"].as_f64().unwrap_or(0.0),
+            document: item["document"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+fn tick_of(v: &Value) -> Result<ScrollTick> {
+    Ok(ScrollTick {
+        offset: v["offset"].as_f64().context("滚动刻度没有 offset")?,
+        extent: v["extent"].as_f64().context("滚动刻度没有 extent")?,
+    })
+}
+
+/// until / untilMore 的卡住计数。只写方向时不累计。
+#[derive(Debug)]
+pub struct ScrollChase {
+    run: u32,
+    watch: bool,
+}
+
+impl ScrollChase {
+    pub fn direction_only() -> Self {
+        Self {
+            run: 0,
+            watch: false,
+        }
+    }
+
+    pub fn until() -> Self {
+        Self {
+            run: 0,
+            watch: true,
+        }
+    }
+
+    /// 连续两次轴和总长度都没变 → `已经滚到底`
+    pub fn note(&mut self, before: ScrollTick, after: ScrollTick) -> Result<()> {
+        if !self.watch {
+            return Ok(());
+        }
+        if scroll_stuck(before, after) {
+            self.run += 1;
+            if self.run >= 2 {
+                bail!("已经滚到底");
+            }
+        } else {
+            self.run = 0;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1790,5 +2108,207 @@ mod tests {
             FIND_JS.contains(".matches("),
             "querySelectorAll 不含根自己，css / testId / placeholder 要把根算进去"
         );
+    }
+
+    fn near(got: f64, want: f64) -> bool {
+        (got - want).abs() < 1e-9
+    }
+
+    #[test]
+    fn scroll_delta_is_seventy_percent_at_least_forty() {
+        let (dx, dy) = scroll_delta("up", 100.0).unwrap();
+        assert!(dx == 0.0 && near(dy, 70.0), "{dx},{dy}");
+        let (dx, dy) = scroll_delta("down", 100.0).unwrap();
+        assert!(dx == 0.0 && near(dy, -70.0), "{dx},{dy}");
+        let (dx, dy) = scroll_delta("left", 100.0).unwrap();
+        assert!(near(dx, 70.0) && dy == 0.0, "{dx},{dy}");
+        let (dx, dy) = scroll_delta("right", 100.0).unwrap();
+        assert!(near(dx, -70.0) && dy == 0.0, "{dx},{dy}");
+        // 50 * 0.7 = 35，至少 40
+        assert!(near(scroll_delta("up", 50.0).unwrap().1, 40.0));
+        // client <= 0 按 40，70% 仍不足 40
+        assert!(near(scroll_delta("left", 0.0).unwrap().0, 40.0));
+        assert!(near(scroll_delta("left", -8.0).unwrap().0, 40.0));
+        assert!(near(scroll_delta("down", 200.0).unwrap().1, -140.0));
+        let err = scroll_delta("sideways", 100.0).unwrap_err().to_string();
+        assert!(err.contains("手指移动的方向"), "{err}");
+    }
+
+    fn cand(
+        area: f64,
+        cw: f64,
+        ch: f64,
+        sw: f64,
+        sh: f64,
+        sl: f64,
+        st: f64,
+        doc: bool,
+    ) -> ScrollerCand {
+        ScrollerCand {
+            area,
+            client_w: cw,
+            client_h: ch,
+            scroll_w: sw,
+            scroll_h: sh,
+            scroll_left: sl,
+            scroll_top: st,
+            document: doc,
+        }
+    }
+
+    #[test]
+    fn pick_scroller_prefers_movable_then_largest_area() {
+        let small = cand(100.0, 100.0, 100.0, 100.0, 800.0, 0.0, 0.0, false);
+        let big = cand(400.0, 200.0, 200.0, 200.0, 900.0, 0.0, 0.0, false);
+        assert_eq!(
+            pick_scroller(&[small, big], "up"),
+            Some(1),
+            "都能往上滚时取可见面积最大的"
+        );
+        // 大的已经到底（scrollTop 顶满），小的还能往上
+        let big_end = cand(400.0, 200.0, 200.0, 200.0, 900.0, 0.0, 700.0, false);
+        assert_eq!(pick_scroller(&[small, big_end], "up"), Some(0));
+        let doc = cand(1000.0, 800.0, 600.0, 800.0, 600.0, 0.0, 0.0, true);
+        let tiny_end = cand(50.0, 40.0, 40.0, 40.0, 200.0, 0.0, 160.0, false);
+        assert_eq!(
+            pick_scroller(&[tiny_end, doc], "up"),
+            Some(1),
+            "都滚不动时仍取面积最大的，通常是文档"
+        );
+        let fat = cand(9999.0, 500.0, 500.0, 500.0, 500.0, 0.0, 0.0, false);
+        assert_eq!(
+            pick_scroller(&[fat, doc], "down"),
+            Some(1),
+            "没溢出的非文档元素不是候选"
+        );
+        let mid = cand(300.0, 100.0, 100.0, 100.0, 500.0, 0.0, 50.0, false);
+        let at_top = cand(800.0, 200.0, 200.0, 200.0, 800.0, 0.0, 0.0, false);
+        assert_eq!(pick_scroller(&[at_top, mid], "down"), Some(1));
+        let wide = cand(200.0, 100.0, 80.0, 400.0, 80.0, 0.0, 0.0, false);
+        assert_eq!(pick_scroller(&[doc, wide], "left"), Some(1));
+        let wide_mid = cand(200.0, 100.0, 80.0, 400.0, 80.0, 40.0, 0.0, false);
+        let wide_left = cand(900.0, 100.0, 80.0, 400.0, 80.0, 0.0, 0.0, false);
+        assert_eq!(pick_scroller(&[wide_left, wide_mid], "right"), Some(1));
+        let zero = cand(5000.0, 0.0, 100.0, 0.0, 500.0, 0.0, 0.0, true);
+        assert_eq!(pick_scroller(&[zero], "up"), None);
+    }
+
+    #[test]
+    fn scroll_stuck_needs_both_offset_and_extent() {
+        let base = ScrollTick {
+            offset: 10.0,
+            extent: 200.0,
+        };
+        assert!(scroll_stuck(
+            base,
+            ScrollTick {
+                offset: 10.49,
+                extent: 200.49
+            }
+        ));
+        assert!(!scroll_stuck(
+            base,
+            ScrollTick {
+                offset: 10.5,
+                extent: 200.0
+            }
+        ));
+        assert!(!scroll_stuck(
+            base,
+            ScrollTick {
+                offset: 10.0,
+                extent: 200.5
+            }
+        ));
+    }
+
+    fn moved(n: f64) -> (ScrollTick, ScrollTick) {
+        (
+            ScrollTick {
+                offset: n,
+                extent: 400.0,
+            },
+            ScrollTick {
+                offset: n + 70.0,
+                extent: 400.0,
+            },
+        )
+    }
+
+    fn stuck_pair() -> (ScrollTick, ScrollTick) {
+        (
+            ScrollTick {
+                offset: 80.0,
+                extent: 400.0,
+            },
+            ScrollTick {
+                offset: 80.2,
+                extent: 400.1,
+            },
+        )
+    }
+
+    /// 条件在滚动前看。`watch` 为 false 时只滚一次，卡住也成功。
+    fn chase<C, T>(watch: bool, mut met: C, mut tick: T, max_scrolls: usize) -> Result<usize>
+    where
+        C: FnMut() -> bool,
+        T: FnMut() -> (ScrollTick, ScrollTick),
+    {
+        if !watch {
+            let (b, a) = tick();
+            ScrollChase::direction_only().note(b, a)?;
+            return Ok(1);
+        }
+        let mut chase = ScrollChase::until();
+        let mut n = 0;
+        loop {
+            if met() {
+                return Ok(n);
+            }
+            if n >= max_scrolls {
+                bail!("没有滚到条件");
+            }
+            let (b, a) = tick();
+            n += 1;
+            chase.note(b, a)?;
+        }
+    }
+
+    #[test]
+    fn scroll_until() {
+        let mut phase = 0;
+        let n = chase(
+            true,
+            || {
+                let ok = phase >= 2;
+                phase += 1;
+                ok
+            },
+            || moved(0.0),
+            8,
+        )
+        .unwrap();
+        assert_eq!(n, 2, "条件在第二次滚动之后才变真");
+        let n = chase(true, || true, || panic!("条件先满足不该滚"), 4).unwrap();
+        assert_eq!(n, 0);
+
+        let mut counts = [2usize, 2, 3].into_iter();
+        let n = chase(true, || counts.next().unwrap() > 2, || moved(1.0), 8).unwrap();
+        assert_eq!(n, 2, "untilMore 从 2 变成 3");
+
+        let err = chase(true, || false, stuck_pair, 8)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("已经滚到底"), "{err}");
+
+        // 中间动过一次，连续计数清掉，要再连续两次才失败
+        let mut ticks = vec![stuck_pair(), moved(1.0), stuck_pair(), stuck_pair()].into_iter();
+        let err = chase(true, || false, || ticks.next().unwrap(), 8)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("已经滚到底"), "{err}");
+
+        let n = chase(false, || false, stuck_pair, 4).unwrap();
+        assert_eq!(n, 1, "只写方向时卡在底部也成功");
     }
 }

@@ -59,6 +59,7 @@ fn target_placeholder(a: UiAction, kind: UiKind) -> &'static str {
         UiAction::Press if android => "按键：Back / Home / Enter / Backspace / KEYCODE_*",
         UiAction::Press => "按键：Enter / Tab / Escape / ArrowDown / Control+a",
         UiAction::Swipe => "手指移动的方向：up / down / left / right",
+        UiAction::Scroll => "方向：up / down / left / right（手指移动的方向）。滚到出现：{\"direction\": \"down\", \"until\": {\"text\": \"七年级数学\"}}；变多写 untilMore",
         UiAction::Screenshot => "这张截图的名字，如 下单成功",
         UiAction::Wait => "静候毫秒数，或随机区间 {\"min\": 3000, \"max\": 8000}（尽量用「等待」）",
         UiAction::Repeat => "重复：{\"times\": 10, \"forMs\": 60000, \"until\": 条件, \"steps\": [步骤…]}（times / forMs 至少写一个；guide control）",
