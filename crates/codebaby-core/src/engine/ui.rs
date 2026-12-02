@@ -135,7 +135,6 @@ pub trait UiDriver {
     }
     /// 元素属性（Web：DOM 属性；Android / Mac 桌面：节点属性）
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>>;
-    }
     /// 失败现场：页面结构 / 控制台 / 网络 / logcat 等，写进 dir，返回附件清单
     fn failure_scene(&mut self, dir: &Path) -> Vec<Artifact>;
     /// 运行环境：浏览器版本 / 视口 / 设备型号 / 系统版本 / 应用版本…

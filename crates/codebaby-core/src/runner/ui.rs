@@ -2222,7 +2222,6 @@ impl Runner {
         let mut got = vec![];
         for (name, src) in &step.capture {
             let raw = match src {
-                    .map_err(|e| Failed::new(format!("捕获 {name}：{e:#}")))?,
                 CaptureSource::Builtin(b) => {
                     let p = d
                         .page()
@@ -2230,6 +2229,7 @@ impl Runner {
                     match b.as_str() {
                         "url" | "package" | "app" | "host" => p.location,
                         "title" | "activity" | "window" | "desktop" => p.title,
+                        other => return Err(Failed::new(format!("捕获 {name}：不认识的来源 {other}（Web 写 url / title，Android 写 activity，Mac 桌面写 window，远程桌面写 desktop / host，或写一个元素定位）"))),
                     }
                 }
                 CaptureSource::Element(loc) => {

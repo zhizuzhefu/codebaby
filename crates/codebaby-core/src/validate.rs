@@ -1344,12 +1344,14 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                         UiKind::Android => b == "activity",
                         UiKind::Web => b == "url" || b == "title",
                         UiKind::Desktop => b == "window" || b == "title" || b == "app",
+                        UiKind::Vnc => b == "desktop" || b == "host",
                     };
                     if !ok {
                         push("capture-source", format!("{at} capture.{name}：{}", match kind {
                             UiKind::Android => "写 \"activity\" 或一个元素定位（{\"id\": \"order_no\"}）",
                             UiKind::Web => "写 \"url\" / \"title\" 或一个元素定位（{\"testId\": \"order-no\"}）",
                             UiKind::Desktop => "写 \"window\" / \"app\" 或一个元素定位（{\"role\": \"statictext\", \"text\": \"订单号\"}）",
+                            UiKind::Vnc => "写 \"desktop\"（桌面名称）/ \"host\" 或一个屏幕文字定位（{\"ocr\": \"*\", \"row\": \"订单号\"}）",
                         }));
                     }
                 }

@@ -643,6 +643,7 @@
         },
         "capture": {
           "type": "object",
+          "description": "本步完成后取值存为变量：变量名 → \"url\" / \"title\"（Web）/ \"activity\"（Android）/ \"window\" / \"app\"（Mac 桌面）或元素定位（可加 attr / regex）",
           "additionalProperties": {
             "oneOf": [{ "type": "string" }, { "$ref": "#/definitions/locator" }]
           }
