@@ -485,36 +485,12 @@ impl<'b> WebPage<'b> {
     /// 无障碍树里按角色 / 名称（或表单标签）找节点
     fn find_ax(&mut self, loc: &Locator) -> Result<Vec<String>> {
         let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
-        let exact = loc.exact.unwrap_or(false);
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let mut ids: Vec<i64> = vec![];
-        for n in &nodes {
-            if n["ignored"].as_bool().unwrap_or(false) {
-                continue;
-            }
-            let Some(backend) = n["backendDOMNodeId"].as_i64() else {
-                continue;
-            };
-            let role = n["role"]["value"].as_str().unwrap_or_default();
-            let name = n["name"]["value"].as_str().unwrap_or_default();
-            let ok = if let Some(want) = &loc.role {
-                role_matches(role, want)
-                    && loc
-                        .name
-                        .as_ref()
-                        .is_none_or(|w| super::ui::text_matches(name, w, exact))
-            } else if let Some(label) = &loc.label {
-                FORM_ROLES.contains(&role) && super::ui::text_matches(name, label, exact)
-            } else {
-                false
-            };
-            if ok && !ids.contains(&backend) {
-                ids.push(backend);
-            }
-            if ids.len() >= 200 {
-                break;
-            }
-        }
+        let ids = ax_backend_ids(&nodes, loc).map_err(anyhow::Error::msg)?;
+        self.backends_to_objects(&ids)
+    }
+
+    fn backends_to_objects(&mut self, ids: &[i64]) -> Result<Vec<String>> {
         let mut objs = vec![];
         for id in ids {
             if let Ok(r) = self.call(
@@ -527,6 +503,48 @@ impl<'b> WebPage<'b> {
             }
         }
         Ok(objs)
+    }
+
+    /// text / placeholder / testId / css：在 within 选中的容器元素上查找
+    fn find_dom_within(&mut self, loc: &Locator) -> Result<Option<String>> {
+        let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+        let Some(backend) = ax_scope_backend(&nodes, loc).map_err(anyhow::Error::msg)? else {
+            return Ok(None);
+        };
+        let resolved = self.call(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend, "objectGroup": GROUP }),
+        )?;
+        let Some(oid) = resolved["object"]["objectId"].as_str() else {
+            bail!(
+                "包含「{}」的行对不上页面元素",
+                loc.within.as_deref().unwrap_or_default()
+            );
+        };
+        let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
+        let decl = format!("function(a){{ return ({FIND_JS})(a, this); }}");
+        let r = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": oid,
+                "functionDeclaration": decl,
+                "arguments": [{"value": a}],
+                "objectGroup": GROUP,
+                "returnByValue": false
+            }),
+        )?;
+        if let Some(e) = r.get("exceptionDetails") {
+            let text = exception_text(e);
+            if loc.css.is_some() {
+                bail!(
+                    "CSS 选择器 `{}` 写法有误：{text}",
+                    loc.css.as_deref().unwrap_or_default()
+                );
+            }
+            bail!("查找元素出错：{text}");
+        }
+        Ok(r["result"]["objectId"].as_str().map(String::from))
     }
 }
 
@@ -599,6 +617,190 @@ fn role_matches(actual: &str, want: &str) -> bool {
         )
 }
 
+fn ax_node_matches(role: &str, name: &str, loc: &Locator) -> bool {
+    let exact = loc.exact.unwrap_or(false);
+    if let Some(want) = &loc.role {
+        role_matches(role, want)
+            && loc
+                .name
+                .as_ref()
+                .is_none_or(|w| super::ui::text_matches(name, w, exact))
+    } else if let Some(label) = &loc.label {
+        FORM_ROLES.contains(&role) && super::ui::text_matches(name, label, exact)
+    } else {
+        false
+    }
+}
+
+struct FlatAx {
+    parent: Option<usize>,
+    name: String,
+    ignored: bool,
+    backend: Option<i64>,
+    role: String,
+    blob: String,
+}
+
+fn flatten_ax(nodes: &[Value]) -> Vec<FlatAx> {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| n["nodeId"].as_str().map(|id| (id, n)))
+        .collect();
+    let mut out = vec![];
+    fn walk(
+        id: &str,
+        parent: Option<usize>,
+        by_id: &HashMap<&str, &Value>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<FlatAx>,
+    ) {
+        if !seen.insert(id.to_string()) {
+            return;
+        }
+        let Some(n) = by_id.get(id) else { return };
+        let idx = out.len();
+        let ignored = n["ignored"].as_bool().unwrap_or(false);
+        let name = n["name"]["value"].as_str().unwrap_or_default().to_string();
+        out.push(FlatAx {
+            parent,
+            name,
+            ignored,
+            backend: n["backendDOMNodeId"].as_i64(),
+            role: n["role"]["value"].as_str().unwrap_or_default().to_string(),
+            blob: String::new(),
+        });
+        for c in n["childIds"].as_array().into_iter().flatten() {
+            if let Some(c) = c.as_str() {
+                walk(c, Some(idx), by_id, seen, out);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    if let Some(root) = nodes.first().and_then(|n| n["nodeId"].as_str()) {
+        walk(root, None, &by_id, &mut seen, &mut out);
+    }
+    let parents: Vec<Option<usize>> = out.iter().map(|n| n.parent).collect();
+    let frags: Vec<String> = out
+        .iter()
+        .map(|n| {
+            if n.ignored || n.name.split_whitespace().next().is_none() {
+                String::new()
+            } else {
+                n.name.clone()
+            }
+        })
+        .collect();
+    let blobs = super::ui::subtree_blobs(&frags, &parents);
+    for (n, blob) in out.iter_mut().zip(blobs) {
+        n.blob = blob;
+    }
+    out
+}
+
+fn ax_role_target(n: &FlatAx, loc: &Locator) -> bool {
+    !n.ignored && n.backend.is_some() && ax_node_matches(&n.role, &n.name, loc)
+}
+
+fn ax_dom_target(n: &FlatAx, loc: &Locator) -> bool {
+    if n.ignored || n.backend.is_none() {
+        return false;
+    }
+    let exact = loc.exact.unwrap_or(false);
+    if let Some(t) = &loc.text {
+        return super::ui::text_matches(&n.name, t, exact);
+    }
+    if let Some(p) = &loc.placeholder {
+        return super::ui::text_matches(&n.name, p, exact);
+    }
+    // testId / css 在无障碍树上对不上具体属性：文字节点不当目标，避免容器缩成那段文字本身
+    let textish = matches!(
+        n.role.to_ascii_lowercase().as_str(),
+        "statictext" | "inlinetextbox" | "linebreak"
+    );
+    (loc.test_id.is_some() || loc.css.is_some()) && !textish
+}
+
+fn within_nodes(flat: &[FlatAx], target: &[bool]) -> Vec<super::ui::WithinNode> {
+    flat.iter()
+        .zip(target.iter())
+        .map(|(n, &is_target)| super::ui::WithinNode {
+            parent: n.parent,
+            blob: n.blob.clone(),
+            target: is_target,
+            eligible: !n.ignored,
+        })
+        .collect()
+}
+
+/// 与 find_ax 相同的过滤。不写 within 时按节点数组原顺序；写了则只留容器子树里的目标。
+fn ax_backend_ids(nodes: &[Value], loc: &Locator) -> Result<Vec<i64>, String> {
+    if loc.within.is_none() {
+        return Ok(legacy_ax_ids(nodes, loc));
+    }
+    let flat = flatten_ax(nodes);
+    let target: Vec<bool> = flat.iter().map(|n| ax_role_target(n, loc)).collect();
+    let shaped = within_nodes(&flat, &target);
+    let containers = super::ui::minimal_containers(
+        &shaped,
+        loc.within.as_deref().unwrap_or(""),
+        loc.within_nth,
+    )?;
+    let Some(&c) = containers.first() else {
+        return Ok(vec![]);
+    };
+    let parents: Vec<Option<usize>> = flat.iter().map(|n| n.parent).collect();
+    let end = super::ui::subtree_end(&parents, c);
+    let mut ids = vec![];
+    for i in c..end {
+        if target[i] {
+            if let Some(b) = flat[i].backend {
+                if !ids.contains(&b) {
+                    ids.push(b);
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// text / placeholder / testId / css 的容器对应的 backendDOMNodeId。没有容器返回 Ok(None)。
+fn ax_scope_backend(nodes: &[Value], loc: &Locator) -> Result<Option<i64>, String> {
+    let within = loc.within.as_deref().unwrap_or("");
+    let flat = flatten_ax(nodes);
+    let target: Vec<bool> = flat.iter().map(|n| ax_dom_target(n, loc)).collect();
+    let shaped = within_nodes(&flat, &target);
+    let containers = super::ui::minimal_containers(&shaped, within, loc.within_nth)?;
+    let Some(&c) = containers.first() else {
+        return Ok(None);
+    };
+    match flat[c].backend {
+        Some(id) => Ok(Some(id)),
+        None => Err(format!("包含「{within}」的行对不上页面元素")),
+    }
+}
+
+fn legacy_ax_ids(nodes: &[Value], loc: &Locator) -> Vec<i64> {
+    let mut ids: Vec<i64> = vec![];
+    for n in nodes {
+        if n["ignored"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(backend) = n["backendDOMNodeId"].as_i64() else {
+            continue;
+        };
+        let role = n["role"]["value"].as_str().unwrap_or_default();
+        let name = n["name"]["value"].as_str().unwrap_or_default();
+        if ax_node_matches(role, name, loc) && !ids.contains(&backend) {
+            ids.push(backend);
+        }
+        if ids.len() >= 200 {
+            break;
+        }
+    }
+    ids
+}
+
 fn dialog_label(kind: &str) -> &'static str {
     match kind {
         "confirm" => "确认框",
@@ -622,20 +824,22 @@ fn exception_text(e: &Value) -> String {
         .unwrap_or_else(|| e["text"].as_str().unwrap_or("未知错误").to_string())
 }
 
-/// 页面内的查找：文字 / 占位文字 / testId / CSS（含 Shadow DOM）
-const FIND_JS: &str = r#"function(a){
+/// 页面内的查找：文字 / 占位文字 / testId / CSS（含 Shadow DOM）。
+/// 第二个参数是查找根：不写 within 时传 document，写了则传容器元素。
+const FIND_JS: &str = r#"function(a, root){
+  const scope = root || document;
   const norm = s => (s == null ? '' : String(s)).replace(/\s+/g, ' ').trim();
   const has = (s, w) => norm(s).toLowerCase().includes(norm(w).toLowerCase());
   const m = (s, w) => a.exact ? norm(s) === norm(w) : has(s, w);
-  const all = (root, sel) => {
-    const out = [...root.querySelectorAll(sel)];
-    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...all(el.shadowRoot, sel));
+  const all = (base, sel) => {
+    const out = [...base.querySelectorAll(sel)];
+    for (const el of base.querySelectorAll('*')) if (el.shadowRoot) out.push(...all(el.shadowRoot, sel));
     return out;
   };
-  if (a.css) return all(document, a.css);
-  if (a.testId) return all(document, '[data-testid],[data-test-id],[data-test]').filter(e =>
+  if (a.css) return all(scope, a.css);
+  if (a.testId) return all(scope, '[data-testid],[data-test-id],[data-test]').filter(e =>
     e.getAttribute('data-testid') === a.testId || e.getAttribute('data-test-id') === a.testId || e.getAttribute('data-test') === a.testId);
-  if (a.placeholder) return all(document, '[placeholder]').filter(e => m(e.getAttribute('placeholder'), a.placeholder));
+  if (a.placeholder) return all(scope, '[placeholder]').filter(e => m(e.getAttribute('placeholder'), a.placeholder));
   const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'svg']);
   const own = el => (el.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(el.type)) ? el.value : el.textContent;
   const out = [];
@@ -646,10 +850,15 @@ const FIND_JS: &str = r#"function(a){
     if (!found && m(own(el), a.text)) { out.push(el); return true; }
     return found;
   };
-  if (document.body && has(document.body.textContent, a.text)) walk(document.body);
-  for (const b of all(document, 'input[type=button],input[type=submit],input[type=reset]')) if (m(b.value, a.text) && !out.includes(b)) out.push(b);
+  const start = scope.body || scope;
+  if (start && has(start.textContent, a.text)) walk(start);
+  for (const b of all(scope, 'input[type=button],input[type=submit],input[type=reset]')) if (m(b.value, a.text) && !out.includes(b)) out.push(b);
   return out;
 }"#;
+
+fn find_js_expr(arg_json: &str, root_expr: &str) -> String {
+    format!("({FIND_JS})({arg_json}, {root_expr})")
+}
 
 /// 取下标为 i 的元素（无障碍树里可能是文字节点：取其父元素）
 const EL: &str = "const E = i => { const e = this[i]; return e && e.nodeType === 1 ? e : (e && e.parentElement); };";
@@ -838,9 +1047,11 @@ impl UiDriver for WebPage<'_> {
                 json!({ "objectId": objs[0], "functionDeclaration": "function(){ return Array.from(arguments); }", "arguments": args, "objectGroup": GROUP }),
             )?;
             r["result"]["objectId"].as_str().map(String::from)
+        } else if loc.within.is_some() {
+            self.find_dom_within(loc)?
         } else {
             let a = json!({ "text": loc.text, "placeholder": loc.placeholder, "testId": loc.test_id, "css": loc.css, "exact": loc.exact.unwrap_or(false) });
-            let r = self.call("Runtime.evaluate", json!({ "expression": format!("({FIND_JS})({a})"), "objectGroup": GROUP, "returnByValue": false }))?;
+            let r = self.call("Runtime.evaluate", json!({ "expression": find_js_expr(&a.to_string(), "document"), "objectGroup": GROUP, "returnByValue": false }))?;
             if let Some(e) = r.get("exceptionDetails") {
                 let text = exception_text(e);
                 if loc.css.is_some() {
@@ -1348,6 +1559,73 @@ mod tests {
         assert_eq!(
             ax_outline(&tree),
             "RootWebArea \"登录\"\n  button \"登录\" [disabled]\n  textbox \"手机号\"\n"
+        );
+    }
+
+    fn ax_rows() -> Value {
+        json!({ "nodes": [
+            { "nodeId": "root", "role": { "value": "RootWebArea" }, "name": { "value": "" }, "childIds": ["list"], "backendDOMNodeId": 1 },
+            { "nodeId": "list", "role": { "value": "list" }, "name": { "value": "" }, "childIds": ["row1", "row2"], "backendDOMNodeId": 2 },
+            { "nodeId": "row1", "role": { "value": "row" }, "name": { "value": "" }, "childIds": ["t1", "b1", "b1b", "ign"], "backendDOMNodeId": 3 },
+            { "nodeId": "t1", "role": { "value": "StaticText" }, "name": { "value": "数学周练" }, "childIds": [], "backendDOMNodeId": 4 },
+            { "nodeId": "b1", "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 5 },
+            { "nodeId": "b1b", "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 6 },
+            { "nodeId": "ign", "ignored": true, "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 99 },
+            { "nodeId": "row2", "role": { "value": "row" }, "name": { "value": "" }, "childIds": ["t2", "b2"], "backendDOMNodeId": 7 },
+            { "nodeId": "t2", "role": { "value": "StaticText" }, "name": { "value": "语文周练" }, "childIds": [], "backendDOMNodeId": 8 },
+            { "nodeId": "b2", "role": { "value": "button" }, "name": { "value": "催收" }, "childIds": [], "backendDOMNodeId": 9 }
+        ]})
+    }
+
+    #[test]
+    fn within_ax_hits_button_on_the_matching_row() {
+        let nodes = ax_rows()["nodes"].as_array().cloned().unwrap();
+        let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
+        assert_eq!(
+            ax_backend_ids(
+                &nodes,
+                &loc(r#"{"role":"button","name":"催收","within":"数学周练"}"#)
+            )
+            .unwrap(),
+            vec![5, 6]
+        );
+        assert_eq!(
+            ax_backend_ids(&nodes, &loc(r#"{"role":"button","name":"催收"}"#)).unwrap(),
+            vec![5, 6, 9],
+            "不写 within 时仍按树数组顺序返回全部按钮，ignored 不算"
+        );
+        let err = ax_backend_ids(
+            &nodes,
+            &loc(r#"{"role":"button","name":"催收","within":"周练"}"#),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("withinNth") && err.contains("从 0 开始"),
+            "{err}"
+        );
+        assert_eq!(
+            ax_scope_backend(&nodes, &loc(r#"{"text":"催收","within":"数学周练"}"#)).unwrap(),
+            Some(3)
+        );
+        let mut bare = nodes.clone();
+        bare[2].as_object_mut().unwrap().remove("backendDOMNodeId");
+        let err =
+            ax_scope_backend(&bare, &loc(r#"{"text":"催收","within":"数学周练"}"#)).unwrap_err();
+        assert!(err.contains("对不上页面元素"), "{err}");
+    }
+
+    #[test]
+    fn within_find_js_takes_root_not_document() {
+        assert!(
+            FIND_JS.starts_with("function(a, root)"),
+            "查找函数要接收根节点，而不是写死 document：{FIND_JS}"
+        );
+        assert!(!FIND_JS.contains("document.body"));
+        assert!(!FIND_JS.contains("all(document"));
+        let expr = find_js_expr(r#"{"text":"催收","exact":false}"#, "rootNode");
+        assert!(
+            expr.contains("function(a, root)") && expr.contains("rootNode"),
+            "{expr}"
         );
     }
 }

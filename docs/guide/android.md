@@ -94,6 +94,8 @@
 
 同一个 id 的列表项可以写 `{"id": "title", "text": "订单 123"}` 组合区分，或用 `nth`。不知道怎么写？`codebaby android snapshot` 列出当前界面的元素与推荐定位。
 
+同一行里的按钮写 `within`：`{"tap": {"role": "button", "name": "催收", "within": "数学周练"}}`（无障碍树上包含这段文字的最小容器，不是截图横排的 `row`）。多个容器加 `withinNth`（从 0 开始）。包含匹配、忽略大小写，不受 `exact` 影响。
+
 ## 条件与断言
 
 条件写法同 Web，页面条件换成 `{"activity": "MainActivity"}`（当前界面包含）。`expect.body` 是结束时的 `{"package": …, "activity": …}`；Android 没有 HTTP 状态，状态列显示「完成」。

@@ -329,6 +329,118 @@ fn draw_ring(img: &mut image::RgbImage, cx: f64, cy: f64, r0: f64, r1: f64, c: [
     }
 }
 
+/// 行内定位用的一个前序节点。`blob` 是调用方按各端规则拼好的子树文字。
+#[derive(Debug, Clone)]
+pub struct WithinNode {
+    pub parent: Option<usize>,
+    pub blob: String,
+    /// 去掉 within / withinNth 之后，这个节点自身是目标
+    pub target: bool,
+    /// 能否当容器、能否当目标（Web 上 ignored 为 false）
+    pub eligible: bool,
+}
+
+/// 前序节点的子树文字：非空片段按前序用空格拼接
+pub fn subtree_blobs(fragments: &[String], parents: &[Option<usize>]) -> Vec<String> {
+    let n = fragments.len();
+    let depth = depths(parents);
+    let mut blobs = vec![String::new(); n];
+    for i in 0..n {
+        let end = subtree_end_at(&depth, i);
+        blobs[i] = fragments[i..end]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    blobs
+}
+
+/// 节点 i 的子树在前序里的结束下标（不含）
+pub fn subtree_end(parents: &[Option<usize>], i: usize) -> usize {
+    subtree_end_at(&depths(parents), i)
+}
+
+fn depths(parents: &[Option<usize>]) -> Vec<usize> {
+    let mut depth = vec![0usize; parents.len()];
+    for i in 0..parents.len() {
+        depth[i] = parents[i]
+            .map(|p| depth.get(p).copied().unwrap_or(0) + 1)
+            .unwrap_or(0);
+    }
+    depth
+}
+
+fn subtree_end_at(depth: &[usize], i: usize) -> usize {
+    let d = depth[i];
+    let mut j = i + 1;
+    while j < depth.len() && depth[j] > d {
+        j += 1;
+    }
+    j
+}
+
+fn within_excerpt(blob: &str) -> String {
+    let flat = blob.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = flat.chars().take(30).collect();
+    format!("「{t}」")
+}
+
+/// 包含 `within` 且子树里有目标的最小容器。0 个返回空，不报错。
+/// 匹配固定为包含（折叠空白、忽略大小写），不读取 exact。
+pub fn minimal_containers(
+    nodes: &[WithinNode],
+    within: &str,
+    within_nth: Option<usize>,
+) -> Result<Vec<usize>, String> {
+    let n = nodes.len();
+    let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent).collect();
+    let depth = depths(&parents);
+    let mut candidate = vec![false; n];
+    for i in 0..n {
+        if !nodes[i].eligible || !text_matches(&nodes[i].blob, within, false) {
+            continue;
+        }
+        let end = subtree_end_at(&depth, i);
+        if (i..end).any(|k| nodes[k].target && nodes[k].eligible) {
+            candidate[i] = true;
+        }
+    }
+    let mut minimal = vec![];
+    for i in 0..n {
+        if !candidate[i] {
+            continue;
+        }
+        let end = subtree_end_at(&depth, i);
+        if !(i + 1..end).any(|k| candidate[k]) {
+            minimal.push(i);
+        }
+    }
+    let k = minimal.len();
+    match within_nth {
+        _ if k == 0 => Ok(vec![]),
+        None if k == 1 => Ok(minimal),
+        None => {
+            let shown: Vec<String> = minimal
+                .iter()
+                .take(5)
+                .map(|&i| within_excerpt(&nodes[i].blob))
+                .collect();
+            let ellipsis = if k > 5 { "…" } else { "" };
+            Err(format!(
+                "找到 {k} 个包含「{within}」的行（{}{ellipsis}）：加 \"withinNth\" 指定第几个（从 0 开始）",
+                shown.join("、")
+            ))
+        }
+        Some(index) if index >= k => Err(format!(
+            "只找到 {k} 个包含「{within}」的行，没有第 {} 个",
+            index + 1
+        )),
+        Some(index) => Ok(vec![minimal[index]]),
+    }
+}
+
 /// 文字匹配：缺省忽略大小写、合并空白后包含；exact 时完全相等
 pub fn text_matches(actual: &str, want: &str, exact: bool) -> bool {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -423,5 +535,105 @@ mod tests {
             case_dir_name("collections/web/登录.json", "登录"),
             "web_登录"
         );
+    }
+
+    fn row_nodes() -> Vec<WithinNode> {
+        // 0 外层列表包住两行；1/4 是行；3/6 是目标按钮。blob 已是子树文字。
+        vec![
+            WithinNode {
+                parent: None,
+                blob: "数学周练 催收 语文周练 催收".into(),
+                target: false,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(0),
+                blob: "数学周练 催收".into(),
+                target: false,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(1),
+                blob: "数学周练".into(),
+                target: false,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(1),
+                blob: "催收".into(),
+                target: true,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(0),
+                blob: "语文周练 催收".into(),
+                target: false,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(4),
+                blob: "语文周练".into(),
+                target: false,
+                eligible: true,
+            },
+            WithinNode {
+                parent: Some(4),
+                blob: "催收".into(),
+                target: true,
+                eligible: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn minimal_containers_picks_tightest_row() {
+        let got = minimal_containers(&row_nodes(), "数学周练", None).unwrap();
+        assert_eq!(got, vec![1], "只算内层行，外层列表和页面根都不是命中");
+    }
+
+    #[test]
+    fn minimal_containers_errors_when_two_rows() {
+        let err = minimal_containers(&row_nodes(), "周练", None).unwrap_err();
+        assert!(
+            err.contains("withinNth") && err.contains("从 0 开始"),
+            "{err}"
+        );
+        assert_eq!(
+            minimal_containers(&row_nodes(), "周练", Some(0)).unwrap(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn minimal_containers_nth_out_of_range() {
+        let err = minimal_containers(&row_nodes(), "周练", Some(2)).unwrap_err();
+        assert!(err.contains("没有第"), "{err}");
+    }
+
+    #[test]
+    fn minimal_containers_zero_is_empty() {
+        assert_eq!(
+            minimal_containers(&row_nodes(), "物理", None).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            minimal_containers(&row_nodes(), "物理", Some(0)).unwrap(),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn minimal_containers_ignores_exact_flag() {
+        let nodes = vec![WithinNode {
+            parent: None,
+            blob: "Math Week Practice".into(),
+            target: true,
+            eligible: true,
+        }];
+        assert!(
+            !text_matches("Math Week Practice", "week", true),
+            "整段相等不应命中，用来证明本函数不读 exact"
+        );
+        assert_eq!(minimal_containers(&nodes, "week", None).unwrap(), vec![0]);
     }
 }

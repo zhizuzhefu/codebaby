@@ -106,6 +106,7 @@ fn render_locator(l: &Locator, v: &Vars) -> Locator {
         has_text: r(&l.has_text),
         ocr: r(&l.ocr),
         row: r(&l.row),
+        within: r(&l.within),
         attr: r(&l.attr),
         regex: l.regex.clone(),
         ..l.clone()
@@ -2258,5 +2259,18 @@ mod tests {
                 && !dir.path().join("02-tap.jpg").exists()
                 && !dir.path().join("03-final.jpg").exists()
         );
+    }
+
+    #[test]
+    fn render_locator_substitutes_within() {
+        let mut v = Vars::new();
+        v.push_str_layer([("task".into(), "数学周练".into())]);
+        let l: Locator =
+            serde_json::from_str(r#"{"role":"button","name":"催收","within":"任务 {{task}}"}"#)
+                .unwrap();
+        let out = render_locator(&l, &v);
+        assert_eq!(out.within.as_deref(), Some("任务 数学周练"));
+        assert_eq!(out.name.as_deref(), Some("催收"));
+        assert!(l.texts().iter().any(|t| t.contains("{{task}}")));
     }
 }

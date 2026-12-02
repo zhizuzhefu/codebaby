@@ -483,6 +483,8 @@
         "desc": { "type": "string", "description": "content-desc 无障碍描述（Android）/ AXDescription（Mac 桌面）" },
         "exact": { "type": "boolean", "description": "名称 / 文字完全相等（缺省包含即可）" },
         "nth": { "type": "integer", "minimum": 0, "description": "匹配到多个时取第几个（从 0 开始）；不写时匹配到多个即报错，避免点错" },
+        "within": { "type": "string", "description": "先在无障碍树上找包含这段文字的最小容器（行、卡片、列表项），再在里面用 role / name / text 等找目标。按包含匹配、忽略大小写，不受 exact 影响。不能和 ocr 同时写" },
+        "withinNth": { "type": "integer", "minimum": 0, "description": "包含这段文字的容器有多个时，取第几个（从 0 开始）；不写且多于一个即报错" },
         "url": { "type": "string", "description": "等待 / 断言：当前地址包含（Web）" },
         "title": { "type": "string", "description": "等待 / 断言：页面标题包含（Web）/ 窗口标题包含（Mac 桌面）" },
         "activity": { "type": "string", "description": "等待 / 断言：当前 Activity 包含（Android）" },

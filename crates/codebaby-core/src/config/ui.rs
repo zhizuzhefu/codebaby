@@ -222,6 +222,13 @@ pub struct Locator {
     /// 匹配到多个时取第几个（从 0 开始）；不写时匹配到多个即报错，避免点错
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nth: Option<usize>,
+    /// 先在无障碍树上找包含这段文字的最小容器（行 / 卡片 / 列表项），再在里面用其余字段定位。
+    /// 包含匹配、忽略大小写，不受 exact 影响
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// 这样的容器有多个时取第几个（从 0 开始）；不写且多于一个即报错
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_nth: Option<usize>,
 
     // ---- 屏幕文字识别（OCR）：对截图识别文字，按看到的字定位，不依赖界面结构 ----
     /// 屏幕上看到的文字（忽略空白、全角半角、大小写，包含即可；`exact` 时整行相等）。写 `"*"` = 区域内的全部文字
@@ -1195,6 +1202,7 @@ impl Locator {
             &self.has_text,
             &self.ocr,
             &self.row,
+            &self.within,
         ]
         .into_iter()
         .flatten()
@@ -1262,6 +1270,12 @@ impl Locator {
         };
         if let Some(n) = self.nth {
             d.push_str(&format!("（第 {} 个）", n + 1));
+        }
+        if let Some(w) = &self.within {
+            match self.within_nth {
+                Some(n) => d.push_str(&format!("（在包含「{w}」的第 {} 行里）", n + 1)),
+                None => d.push_str(&format!("（在包含「{w}」的行里）")),
+            }
         }
         d
     }

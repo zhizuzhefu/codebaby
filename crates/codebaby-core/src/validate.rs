@@ -784,6 +784,12 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                     format!("{at}：ocr 不能为空：写屏幕上看到的文字，或 \"*\" 取区域内的全部文字"),
                 );
             }
+            if l.within.is_some() {
+                push(
+                    "ui-locator",
+                    format!("{at}：ocr 是按屏幕上识别到的文字找，不能和 within 同时写（结构树上的某一行用 within，截图横排用 row）"),
+                );
+            }
             if l.attr.is_some() {
                 push(
                     "ui-locator",
@@ -934,12 +940,22 @@ fn check_ui(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
                 ("desc", l.desc.is_some()),
                 ("url", l.url.is_some()),
                 ("activity", l.activity.is_some()),
+                ("within", l.within.is_some()),
+                ("withinNth", l.within_nth.is_some()),
             ]
             .into_iter()
             .filter(|(_, on)| *on)
             .map(|(k, _)| k)
             .collect(),
         };
+        if let Some(w) = &l.within {
+            if w.trim().is_empty() {
+                push(
+                    "ui-locator",
+                    format!("{at}：within 不能为空：写这一行里能对上的文字"),
+                );
+            }
+        }
         if !wrong.is_empty() {
             push(
                 "ui-locator",
@@ -1539,6 +1555,46 @@ mod tests {
                 .any(|m| m.contains("android-attach") && m.contains("activity / clearData")),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn within_locator_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let check = |body: &str| -> Vec<String> {
+            let case = dir.path().join("collections/demo/10-within.json");
+            std::fs::write(&case, body).unwrap();
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
+        };
+        let ok = check(
+            r#"{"web":{"url":"https://example.com/tasks","steps":[{"click":{"role":"button","name":"催收","within":"数学周练","withinNth":0}}]}}"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com/tasks","steps":[{"click":{"role":"button","name":"催收","ocr":"催收","within":"数学周练"}}]}}"#,
+        );
+        assert!(
+            r.iter().any(|m| m.contains("ocr") && m.contains("within")),
+            "{r:?}"
+        );
+        let r = check(r#"{"vnc":{"host":"lab","steps":[{"click":{"within":"数学周练"}}]}}"#);
+        assert!(r.iter().any(|m| m.contains("within")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com/tasks","steps":[{"click":{"role":"button","name":"催收","within":"  "}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("within")), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com/tasks","steps":[{"click":{"within":"数学周练"}}]}}"#,
+        );
+        assert!(!r.is_empty(), "{r:?}");
+        let r = check(
+            r#"{"web":{"url":"https://example.com/tasks","steps":[{"expect":{"text":"预约","region":{"x":0,"y":0,"w":1,"h":1}}}]}}"#,
+        );
+        assert!(r.iter().any(|m| m.contains("只能和 ocr 一起写")), "{r:?}");
     }
 
     /// 项目不在进程工作目录下时，单文件校验仍能拿到该文件的问题（Desktop 从任意目录启动）

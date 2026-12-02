@@ -71,6 +71,8 @@
 
 `role` 也认 `textbox` / `radio` / `img` / `text` 这些通用写法。`{"text": …}` 点到的静态文字会落在它所在的行 / 按钮上。匹配到多个时加 `nth`（从 0 开始）或 `exact`。不知道怎么写？先打开应用，再 `codebaby desktop snapshot TextEdit` 列出窗口里的元素与推荐定位，并截一张图；`codebaby desktop apps` 列出正在运行的应用名称。
 
+同一行里的按钮写 `within`：`{"click": {"role": "button", "name": "催收", "within": "数学周练"}}`（无障碍树上包含这段文字的最小容器，不是截图横排的 `row`）。多个容器加 `withinNth`（从 0 开始）。包含匹配、忽略大小写，不受 `exact` 影响。
+
 不在窗口可见范围里的元素（`offscreen`）找不到：先用 `swipe` 滚动到它。
 
 ## 条件与断言

@@ -30,6 +30,8 @@ pub struct Node {
     pub visible: bool,
     pub password: bool,
     pub attrs: BTreeMap<String, String>,
+    /// 前序里的父节点下标；根节点没有
+    pub parent: Option<usize>,
 }
 
 /// 解析 `uiautomator dump` 的 XML
@@ -38,37 +40,93 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<Node>> {
     let end = xml.rfind('>').map(|i| i + 1).unwrap_or(xml.len());
     let doc = roxmltree::Document::parse(&xml[start..end]).context("界面结构不是合法的 XML")?;
     let mut out = vec![];
-    for n in doc.descendants().filter(|n| n.has_tag_name("node")) {
-        let attrs: BTreeMap<String, String> = n
-            .attributes()
-            .map(|a| (a.name().to_string(), a.value().to_string()))
-            .collect();
-        let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
-        let flag = |k: &str| attrs.get(k).map(|v| v == "true").unwrap_or(false);
-        let rect = parse_bounds(&get("bounds")).unwrap_or_default();
-        out.push(Node {
-            rect,
-            text: get("text"),
-            desc: get("content-desc"),
-            id: get("resource-id"),
-            class: get("class"),
-            package: get("package"),
-            hint: get("hint"),
-            enabled: attrs.get("enabled").map(|v| v == "true").unwrap_or(true),
-            checkable: flag("checkable"),
-            checked: flag("checked"),
-            clickable: flag("clickable"),
-            focused: flag("focused"),
-            visible: attrs
-                .get("visible-to-user")
-                .map(|v| v == "true")
-                .unwrap_or(true)
-                && !rect.is_empty(),
-            password: flag("password"),
-            attrs,
-        });
+    // 与 descendants() 一样按前序收集 node，同时记下父下标
+    fn walk(n: roxmltree::Node, parent: Option<usize>, out: &mut Vec<Node>) {
+        if n.has_tag_name("node") {
+            let idx = out.len();
+            let attrs: BTreeMap<String, String> = n
+                .attributes()
+                .map(|a| (a.name().to_string(), a.value().to_string()))
+                .collect();
+            let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
+            let flag = |k: &str| attrs.get(k).map(|v| v == "true").unwrap_or(false);
+            let rect = parse_bounds(&get("bounds")).unwrap_or_default();
+            out.push(Node {
+                rect,
+                text: get("text"),
+                desc: get("content-desc"),
+                id: get("resource-id"),
+                class: get("class"),
+                package: get("package"),
+                hint: get("hint"),
+                enabled: attrs.get("enabled").map(|v| v == "true").unwrap_or(true),
+                checkable: flag("checkable"),
+                checked: flag("checked"),
+                clickable: flag("clickable"),
+                focused: flag("focused"),
+                visible: attrs
+                    .get("visible-to-user")
+                    .map(|v| v == "true")
+                    .unwrap_or(true)
+                    && !rect.is_empty(),
+                password: flag("password"),
+                attrs,
+                parent,
+            });
+            for c in n.children() {
+                walk(c, Some(idx), out);
+            }
+        } else {
+            for c in n.children() {
+                walk(c, parent, out);
+            }
+        }
     }
+    walk(doc.root_element(), None, &mut out);
     Ok(out)
+}
+
+fn android_fragment(n: &Node) -> String {
+    let mut parts: Vec<&str> = vec![];
+    if !n.password && !n.text.is_empty() {
+        parts.push(&n.text);
+    }
+    if !n.desc.is_empty() {
+        parts.push(&n.desc);
+    }
+    if !n.hint.is_empty() {
+        parts.push(&n.hint);
+    }
+    parts.join(" ")
+}
+
+/// 定位命中的前序下标。写了 within 时先收成最小容器，再只留容器子树里的目标。
+pub fn matching_indices(nodes: &[Node], loc: &Locator) -> Result<Vec<usize>> {
+    let mut bare = loc.clone();
+    bare.within = None;
+    bare.within_nth = None;
+    let is_target: Vec<bool> = nodes.iter().map(|n| node_matches(n, &bare)).collect();
+    let Some(within) = loc.within.as_deref() else {
+        return Ok((0..nodes.len()).filter(|&i| is_target[i]).collect());
+    };
+    let parents: Vec<Option<usize>> = nodes.iter().map(|n| n.parent).collect();
+    let frags: Vec<String> = nodes.iter().map(android_fragment).collect();
+    let blobs = super::ui::subtree_blobs(&frags, &parents);
+    let shaped: Vec<super::ui::WithinNode> = (0..nodes.len())
+        .map(|i| super::ui::WithinNode {
+            parent: parents[i],
+            blob: blobs[i].clone(),
+            target: is_target[i],
+            eligible: true,
+        })
+        .collect();
+    let containers = super::ui::minimal_containers(&shaped, within, loc.within_nth)
+        .map_err(anyhow::Error::msg)?;
+    let Some(&c) = containers.first() else {
+        return Ok(vec![]);
+    };
+    let end = super::ui::subtree_end(&parents, c);
+    Ok((c..end).filter(|&i| is_target[i]).collect())
 }
 
 /// `[0,63][1080,210]` → Rect
@@ -730,8 +788,8 @@ impl UiDriver for Device {
             bail!("Android 用 id / text / desc / label / role 定位（css / testId / placeholder 只用于 Web）");
         }
         self.dump()?;
-        Ok((0..self.nodes.len())
-            .filter(|i| node_matches(&self.nodes[*i], loc))
+        Ok(matching_indices(&self.nodes, loc)?
+            .into_iter()
             .map(|i| self.element_of(i))
             .collect())
     }
@@ -1080,5 +1138,61 @@ mod tests {
         );
         assert_eq!(keycode("Back").unwrap(), "KEYCODE_BACK");
         assert!(keycode("Hyper").is_err());
+    }
+
+    const ROWS: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,2400]"><node index="0" text="" resource-id="" class="android.widget.LinearLayout" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,200][1080,900]"><node index="0" text="" resource-id="" class="android.view.ViewGroup" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,200][1080,400]"><node index="0" text="数学周练" resource-id="" class="android.widget.TextView" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[20,220][400,280]" /><node index="1" text="催收" resource-id="" class="android.widget.Button" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[800,220][1000,300]" /><node index="2" text="催收" resource-id="" class="android.widget.Button" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[800,310][1000,390]" /></node><node index="1" text="" resource-id="" class="android.view.ViewGroup" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,400][1080,600]"><node index="0" text="语文周练" resource-id="" class="android.widget.TextView" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[20,420][400,480]" /><node index="1" text="催收" resource-id="" class="android.widget.Button" package="com.x.shop" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[800,420][1000,500]" /></node></node></node></hierarchy>"#;
+
+    #[test]
+    fn within_hits_button_on_the_matching_row() {
+        let old = parse_hierarchy(XML).unwrap();
+        assert_eq!(
+            (old[0].parent, old[1].parent, old[2].parent, old[3].parent),
+            (None, Some(0), Some(0), Some(0))
+        );
+        let nodes = parse_hierarchy(ROWS).unwrap();
+        assert_eq!(nodes[4].parent, Some(2));
+        assert_eq!(nodes[5].parent, Some(2));
+        assert_eq!(nodes[8].parent, Some(6));
+        let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
+        let hit = |j: &str| matching_indices(&nodes, &loc(j)).unwrap();
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"数学周练"}"#),
+            vec![4, 5]
+        );
+        // exact 只约束 name，不把整段子树文字收成相等
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","exact":true,"within":"数学周练"}"#),
+            vec![4, 5]
+        );
+        // nth 只留给步骤循环，不代替 within，也不在这里挑第几个按钮
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"数学周练","nth":0}"#),
+            vec![4, 5]
+        );
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"周练","withinNth":0}"#),
+            vec![4, 5]
+        );
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"周练","withinNth":1}"#),
+            vec![8]
+        );
+        assert!(hit(r#"{"role":"button","name":"催收","within":"物理"}"#).is_empty());
+        let err = matching_indices(
+            &nodes,
+            &loc(r#"{"role":"button","name":"催收","within":"周练"}"#),
+        )
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("withinNth") && err.contains("从 0 开始"),
+            "{err}"
+        );
+        let err = matching_indices(
+            &nodes,
+            &loc(r#"{"role":"button","name":"催收","within":"周练","withinNth":2}"#),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("没有第"), "{err:#}");
     }
 }

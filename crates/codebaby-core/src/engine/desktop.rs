@@ -246,6 +246,8 @@ pub struct Node {
     /// 相对窗口左上角
     pub rect: Rect,
     pub depth: usize,
+    /// 前序里的父节点下标；根节点没有
+    pub parent: Option<usize>,
 }
 
 impl Node {
@@ -326,11 +328,18 @@ pub fn parse_snapshot(data: &Value) -> Result<Snapshot> {
         partial: data.get("complete").and_then(Value::as_bool) == Some(false),
         nodes: vec![],
     };
-    walk(tree, 0, None, &window, &mut snap.nodes);
+    walk(tree, 0, None, None, &window, &mut snap.nodes);
     Ok(snap)
 }
 
-fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut Vec<Node>) {
+fn walk(
+    v: &Value,
+    depth: usize,
+    parent_ref: Option<&str>,
+    parent: Option<usize>,
+    win: &Rect,
+    out: &mut Vec<Node>,
+) {
     let s = |k: &str| {
         v.get(k)
             .and_then(Value::as_str)
@@ -372,8 +381,10 @@ fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut
         states: list("states"),
         rect,
         depth,
+        parent,
     };
     let own = node.act_ref.clone();
+    let idx = out.len();
     out.push(node);
     for c in v
         .get("children")
@@ -381,7 +392,7 @@ fn walk(v: &Value, depth: usize, parent_ref: Option<&str>, win: &Rect, out: &mut
         .into_iter()
         .flatten()
     {
-        walk(c, depth + 1, own.as_deref(), win, out);
+        walk(c, depth + 1, own.as_deref(), Some(idx), win, out);
     }
 }
 
@@ -444,6 +455,57 @@ pub fn node_matches(n: &Node, loc: &Locator) -> bool {
         }
     }
     loc.has_target()
+}
+
+fn desktop_fragment(n: &Node) -> String {
+    let mut parts: Vec<&str> = vec![];
+    if !n.name.is_empty() {
+        parts.push(&n.name);
+    }
+    let value = if n.secret() {
+        None
+    } else {
+        n.value.as_deref().filter(|s| !s.is_empty())
+    };
+    if let Some(v) = value {
+        parts.push(v);
+    }
+    if !n.description.is_empty() {
+        parts.push(&n.description);
+    }
+    if !n.placeholder.is_empty() {
+        parts.push(&n.placeholder);
+    }
+    parts.join(" ")
+}
+
+/// 定位命中的前序下标。写了 within 时先收成最小容器，再只留容器子树里的目标。
+pub fn matching_indices(nodes: &[Node], loc: &Locator) -> Result<Vec<usize>> {
+    let mut bare = loc.clone();
+    bare.within = None;
+    bare.within_nth = None;
+    let is_target: Vec<bool> = nodes.iter().map(|n| node_matches(n, &bare)).collect();
+    let Some(within) = loc.within.as_deref() else {
+        return Ok((0..nodes.len()).filter(|&i| is_target[i]).collect());
+    };
+    let parents: Vec<Option<usize>> = nodes.iter().map(|n| n.parent).collect();
+    let frags: Vec<String> = nodes.iter().map(desktop_fragment).collect();
+    let blobs = super::ui::subtree_blobs(&frags, &parents);
+    let shaped: Vec<super::ui::WithinNode> = (0..nodes.len())
+        .map(|i| super::ui::WithinNode {
+            parent: parents[i],
+            blob: blobs[i].clone(),
+            target: is_target[i],
+            eligible: true,
+        })
+        .collect();
+    let containers = super::ui::minimal_containers(&shaped, within, loc.within_nth)
+        .map_err(anyhow::Error::msg)?;
+    let Some(&c) = containers.first() else {
+        return Ok(vec![]);
+    };
+    let end = super::ui::subtree_end(&parents, c);
+    Ok((c..end).filter(|&i| is_target[i]).collect())
 }
 
 /// 无障碍树的文本大纲（失败现场）
@@ -1019,8 +1081,8 @@ impl UiDriver for App {
             }
             Err(e) => return Err(e),
         }
-        Ok((0..self.snap.nodes.len())
-            .filter(|i| node_matches(&self.snap.nodes[*i], loc))
+        Ok(matching_indices(&self.snap.nodes, loc)?
+            .into_iter()
             .map(|i| self.element_of(i))
             .collect())
     }
@@ -1525,5 +1587,60 @@ mod tests {
                 && text.contains("#note-body")
         );
         assert!(!text.contains("hunter2") && text.contains("••••••"));
+    }
+
+    fn rows() -> Value {
+        json!({
+            "app": "Tasks", "snapshot_id": "s", "complete": true,
+            "window": {"id": "w", "title": "任务"},
+            "tree": {
+                "role": "list", "bounds": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0},
+                "children": [
+                    {"role": "row", "bounds": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 80.0}, "children": [
+                        {"role": "statictext", "name": "数学周练", "bounds": {"x": 8.0, "y": 8.0, "width": 80.0, "height": 18.0}},
+                        {"role": "button", "name": "催收", "bounds": {"x": 300.0, "y": 8.0, "width": 40.0, "height": 20.0}},
+                        {"role": "button", "name": "催收", "bounds": {"x": 300.0, "y": 36.0, "width": 40.0, "height": 20.0}}
+                    ]},
+                    {"role": "row", "bounds": {"x": 0.0, "y": 80.0, "width": 400.0, "height": 40.0}, "children": [
+                        {"role": "statictext", "name": "语文周练", "bounds": {"x": 8.0, "y": 88.0, "width": 80.0, "height": 18.0}},
+                        {"role": "button", "name": "催收", "bounds": {"x": 300.0, "y": 88.0, "width": 40.0, "height": 20.0}}
+                    ]}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn within_hits_button_on_the_matching_row() {
+        let s = parse_snapshot(&rows()).unwrap();
+        assert_eq!(
+            (
+                s.nodes[0].parent,
+                s.nodes[1].parent,
+                s.nodes[3].parent,
+                s.nodes[7].parent
+            ),
+            (None, Some(0), Some(1), Some(5))
+        );
+        let loc = |j: &str| serde_json::from_str::<Locator>(j).unwrap();
+        let hit = |j: &str| matching_indices(&s.nodes, &loc(j)).unwrap();
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"数学周练"}"#),
+            vec![3, 4]
+        );
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","exact":true,"within":"数学周练"}"#),
+            vec![3, 4]
+        );
+        assert_eq!(
+            hit(r#"{"role":"button","name":"催收","within":"周练","withinNth":1}"#),
+            vec![7]
+        );
+        let err = matching_indices(
+            &s.nodes,
+            &loc(r#"{"role":"button","name":"催收","within":"周练"}"#),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("withinNth"), "{err:#}");
     }
 }
