@@ -5,6 +5,15 @@
 
 - R-da23 提交后的源文件必须自己能编译：括号和 match 要在这次 diff 的结果里闭合、穷尽，不能靠工作区里没进提交的半截来补。来源：docs/compound/solutions/verify/2026-12-02-clean-tree-check.md · 2026-12-02
 
+## 验证
+
+- R-0a56 并行任务、干净树验证和审查各用独立的 CARGO_TARGET_DIR，不要多个 worktree 共用一个，否则集成测试会跑到别的分支的二进制。来源：docs/compound/solutions/verify/2026-12-02-clean-tree-check.md · 2026-12-06
+- R-214a 「输出不含某敏感值」的否定断言，必须配同一夹具里的肯定断言（脱敏标记出现），证明该路径确实带出了敏感值。来源：docs/compound/solutions/report/2026-12-06-redaction-exits.md · 2026-12-06
+
+## 报告与打码
+
+- R-8a08 新增或改动报告、导出、终端、`-o` 落盘、history 的输出字段时，每个会带出请求、响应或变量内容的出口都要经过 mask.rs 的打码，不能只改已知的那一处；落盘前先对内容整体脱敏，再做凭据替换。来源：docs/compound/solutions/report/2026-12-06-redaction-exits.md · 2026-12-06
+
 ## Web
 
 - R-343a Web 的文字、占位文字、testId 和 css，在行内容器里必须按页面脚本命中的元素选目标，不能改成按无障碍角色筛选；查找根既不是元素也不是文档时先升到父元素，元素根自己满足条件时选择器结果要包含它。来源：docs/compound/solutions/web/2026-12-02-within-dom-not-role.md · 2026-12-02

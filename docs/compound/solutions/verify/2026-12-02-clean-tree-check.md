@@ -1,10 +1,10 @@
 ---
 title: 脏工作区的测试通过不能证明该提交能编译
 date: 2026-12-02
-tags: [git, cargo, worktree, compile]
+tags: [git, cargo, worktree, compile, target-dir]
 files: ["crates/**/*.rs"]
 applies_when: ["工作区有未提交改动", "用测试通过宣称某个提交能编译", "部分暂存"]
-rules: [R-da23]
+rules: [R-da23, R-0a56]
 ---
 
 ## 原以为 → 实际
@@ -22,3 +22,7 @@ rules: [R-da23]
 ## 证据
 
 `.dev-ce-sdd/web-locator-scroll-frame/task-3-review.md`：`git archive 464a85d` 之后 `cargo check -p codebaby-core --offline --lib` 编不过。`git archive 7e0100d` 再跑是 Finished，没有 error。修复只补上闭合和被削掉的臂，没有新逻辑。
+
+## 补充：共享 CARGO_TARGET_DIR 会让集成测试跑到别的 worktree 的二进制
+
+原以为共用的 `CARGO_TARGET_DIR` 只影响编译速度。实际多个 worktree 并行时，集成测试的 `CARGO_BIN_EXE_<包名>` 指向最后一次构建的那份二进制，可能来自别的分支，造成假失败或假通过。做法：并行任务、干净树验证和审查各用独立的 `CARGO_TARGET_DIR`。证据：`.dev-ce-sdd/report-detail-export/task-1-report.md`，干净树首次跑 report_detail 6 个失败，换独立 target 后全过，代码没改。
