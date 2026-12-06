@@ -90,7 +90,10 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
 
         if verbose {
             if let Some(cmd) = &r.curl_cmd {
-                println!("    {CYAN}$ {cmd}{RESET}");
+                println!(
+                    "    {CYAN}$ {}{RESET}",
+                    codebaby_core::mask::mask_command(cmd)
+                );
             }
             if let Some(b) = &r.body_preview {
                 println!("    {DIM}body: {b}{RESET}");

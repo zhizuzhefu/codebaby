@@ -2430,7 +2430,7 @@ fn grpc_and_ws_cases_validate_dry_run_and_fmt() {
         .collect();
     assert_eq!(
         curl[0],
-        "grpcurl -plaintext -import-path protos -import-path . -proto shop/order.proto -max-time 30 -H 'authorization: Bearer t' -d '{\"id\":1}' 127.0.0.1:9 shop.v1.OrderService/GetOrder"
+        "grpcurl -plaintext -import-path protos -import-path . -proto shop/order.proto -max-time 30 -H 'authorization: Bearer ****' -d '{\"id\":1}' 127.0.0.1:9 shop.v1.OrderService/GetOrder"
     );
     assert_eq!(
         curl[1],

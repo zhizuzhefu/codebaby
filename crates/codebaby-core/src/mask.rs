@@ -1,0 +1,986 @@
+//! 报告打码：凭据不进任何落盘文件和输出（规则集中在这里，调用点见 `report.rs` / `export.rs` / `runner` / CLI）
+//!
+//! 两层：
+//! - **基础层**（[`mask_case`] / [`mask_report`]）：敏感头 / gRPC 元数据 / URL 参数按名字打码，值保留结构
+//!   （`Bearer ****`、`sid=****`）；再把收集到的、长度 ≥ [`MIN_SECRET_LEN`] 的原文密值在全报告的文本里替换掉。
+//!   报告、历史、`--report json|junit`、事件流都经过这一层。
+//! - **导出层**（[`mask_for_export`]）：在基础层之上，再按 JSON 字段名 / 表单字段名给请求体、响应体打码。
+//!   只在导出（`export` 与 `--report html`）时做；做法是文本替换，不解析再序列化，未打码的字节原样保留。
+//!
+//! 所有函数都是纯函数，且幂等：打两次与打一次结果相同。
+use crate::report::{CaseReport, RunReport, TestReport};
+use regex::{Captures, Regex};
+use std::sync::OnceLock;
+
+pub const MASK: &str = "****";
+pub const MIN_SECRET_LEN: usize = 8;
+/// 名字（不区分大小写）完全等于其一即敏感
+pub const SENSITIVE_HEADERS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
+/// 名字（不区分大小写）包含其一即敏感：头名、gRPC 元数据键、URL 参数名
+pub const SENSITIVE_NAME_PARTS: [&str; 10] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api-key",
+    "apikey",
+    "api_key",
+    "session",
+    "credential",
+    "signature",
+];
+/// 字段名（小写、去掉 `_` 和 `-` 后）以其一结尾即敏感
+pub const SENSITIVE_FIELD_SUFFIXES: [&str; 12] = [
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "credential",
+    "signature",
+    "sessionid",
+    "cookie",
+    "authorization",
+    "privatekey",
+];
+
+/// 路径不存在时断言的实际值（`expect.rs`）；不是数据，不打码
+const ABSENT: &str = "不存在";
+
+fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("打码正则"))
+}
+
+/// 命令里的 `-H '名: 值'`（curl / grpcurl / websocat 同一写法）
+fn header_arg_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r"-H '([^':]+): ([^']*)'")
+}
+
+/// 命令里的地址（只在地址里找 URL 参数，不碰请求体）
+fn url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r"(?:https?|wss?)://[^\s']+")
+}
+
+/// JSON（含被截断的 JSON）里「键: 标量值」
+fn json_field_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r#""((?:[^"\\]|\\.)*)"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*|true|false)"#,
+    )
+}
+
+/// 命令里的请求体参数：`--data-raw` / `-d` / `-F` 后的一个 shell 参数（单引号包裹或不含空白）
+fn data_arg_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r#"(^|\s)(--data-raw|-d|-F) ('(?:[^']|'\\'')*'|[^\s']+)"#,
+    )
+}
+
+pub fn is_sensitive_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    SENSITIVE_HEADERS.contains(&n.as_str()) || SENSITIVE_NAME_PARTS.iter().any(|p| n.contains(p))
+}
+
+/// 原文密值片段：空值和已经打过码的不算
+fn piece(s: &str, found: &mut Vec<String>) {
+    let s = s.trim();
+    if !s.is_empty() && s != MASK {
+        found.push(s.to_string());
+    }
+}
+
+/// `名=值` 变成 `名=****`（保留前导空白）；值为空不动；没有 `=` 的整段打码
+fn mask_pair(seg: &str, found: &mut Vec<String>) -> String {
+    let lead = &seg[..seg.len() - seg.trim_start().len()];
+    let inner = seg.trim();
+    match inner.split_once('=') {
+        Some((_, v)) if v.trim().is_empty() => seg.to_string(),
+        Some((k, v)) => {
+            piece(v, found);
+            format!("{lead}{k}={MASK}")
+        }
+        None if inner.is_empty() => seg.to_string(),
+        None => {
+            piece(inner, found);
+            format!("{lead}{MASK}")
+        }
+    }
+}
+
+/// 返回 (打码后的值, 原文密值片段)
+pub fn mask_header_value(name: &str, value: &str) -> (String, Vec<String>) {
+    let mut found = vec![];
+    if !is_sensitive_name(name) || value.trim().is_empty() {
+        return (value.to_string(), found);
+    }
+    let masked = match name.trim().to_lowercase().as_str() {
+        "authorization" | "proxy-authorization" => {
+            let v = value.trim();
+            match v.split_once(' ') {
+                Some((scheme, cred))
+                    if scheme.chars().all(|c| c.is_ascii_alphabetic())
+                        && !cred.trim().is_empty() =>
+                {
+                    piece(cred, &mut found);
+                    format!("{scheme} {MASK}")
+                }
+                _ => {
+                    piece(v, &mut found);
+                    MASK.to_string()
+                }
+            }
+        }
+        "cookie" => value
+            .split(';')
+            .map(|seg| mask_pair(seg, &mut found))
+            .collect::<Vec<_>>()
+            .join(";"),
+        "set-cookie" => match value.split_once(';') {
+            Some((first, attrs)) => format!("{};{attrs}", mask_pair(first, &mut found)),
+            None => mask_pair(value, &mut found),
+        },
+        _ => {
+            piece(value, &mut found);
+            MASK.to_string()
+        }
+    };
+    (masked, found)
+}
+
+/// 地址里名字敏感的查询参数打码：`?access_token=abc&page=2` → `?access_token=****&page=2`
+fn mask_query(url: &str, found: &mut Vec<String>) -> String {
+    let Some(q) = url.find('?') else {
+        return url.to_string();
+    };
+    let (head, rest) = url.split_at(q + 1);
+    let (query, frag) = match rest.find('#') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let query = query
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) if !v.is_empty() && v != MASK && is_sensitive_name(k) => {
+                piece(v, found);
+                format!("{k}={MASK}")
+            }
+            _ => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{head}{query}{frag}")
+}
+
+fn mask_command_collect(cmd: &str, found: &mut Vec<String>) -> String {
+    let cmd = header_arg_re().replace_all(cmd, |c: &Captures| {
+        let (v, p) = mask_header_value(&c[1], &c[2]);
+        found.extend(p);
+        format!("-H '{}: {v}'", &c[1])
+    });
+    url_re()
+        .replace_all(&cmd, |c: &Captures| mask_query(&c[0], found))
+        .into_owned()
+}
+
+/// curl / grpcurl / websocat 命令：-H 头与 URL 敏感参数打码
+pub fn mask_command(cmd: &str) -> String {
+    mask_command_collect(cmd, &mut vec![])
+}
+
+/// 头列表里的原文密值片段（按头名判定）：只留长度 ≥ MIN_SECRET_LEN 的，长的在前，可直接交给 [`replace_secrets`]
+pub fn header_secrets(headers: &[(String, String)]) -> Vec<String> {
+    prepare(
+        headers
+            .iter()
+            .flat_map(|(k, v)| mask_header_value(k, v).1)
+            .collect(),
+    )
+}
+
+/// 只保留够长的片段，长的在前（避免短片段先替换掉长片段的一部分）
+fn prepare(mut found: Vec<String>) -> Vec<String> {
+    found.retain(|s| s.chars().count() >= MIN_SECRET_LEN && !s.chars().all(|c| c == '*'));
+    found.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    found.dedup();
+    found
+}
+
+/// 文本里的原文密值替换成 `****`（secrets 须已按长度从长到短排好）
+pub fn replace_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        if out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), MASK);
+        }
+    }
+    out
+}
+
+/// `header <名> …` 形式的断言：返回头名
+fn header_check_name(expr: &str) -> Option<&str> {
+    expr.strip_prefix("header ")?.split_whitespace().next()
+}
+
+/// 按名字打码（头 / 参数 / 命令 / 头断言的实际值），收集原文密值
+fn mask_structure(c: &mut CaseReport, found: &mut Vec<String>) {
+    c.url = mask_query(&c.url, found);
+    if let Some(cmd) = &mut c.curl {
+        *cmd = mask_command_collect(cmd, found);
+    }
+    let mask_headers = |headers: &mut Vec<(String, String)>, found: &mut Vec<String>| {
+        for (k, v) in headers.iter_mut() {
+            let (m, p) = mask_header_value(k, v);
+            *v = m;
+            found.extend(p);
+        }
+    };
+    if let Some(r) = &mut c.request {
+        r.url = mask_query(&r.url, found);
+        mask_headers(&mut r.headers, found);
+    }
+    if let Some(r) = &mut c.response {
+        mask_headers(&mut r.headers, found);
+    }
+    for t in &mut c.tests {
+        if let (Some(name), Some(a)) = (header_check_name(&t.expr), &mut t.actual) {
+            if a != ABSENT {
+                *a = mask_header_value(name, a).0;
+            }
+        }
+    }
+}
+
+/// 全部文本里替换原文密值
+fn replace_in_case(c: &mut CaseReport, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    let r = |s: &mut String| *s = replace_secrets(s, secrets);
+    r(&mut c.url);
+    c.curl.iter_mut().for_each(r);
+    c.error.iter_mut().for_each(r);
+    c.logs.iter_mut().for_each(r);
+    if let Some(req) = &mut c.request {
+        r(&mut req.url);
+        r(&mut req.body);
+        req.headers.iter_mut().for_each(|(_, v)| r(v));
+    }
+    if let Some(resp) = &mut c.response {
+        r(&mut resp.body);
+        resp.headers.iter_mut().for_each(|(_, v)| r(v));
+        resp.frames.iter_mut().for_each(|f| r(&mut f.data));
+    }
+    for t in &mut c.tests {
+        r(&mut t.expr);
+        t.detail.iter_mut().for_each(r);
+        t.actual.iter_mut().for_each(r);
+    }
+}
+
+/// 基础层：单个用例（头 / 参数 / curl / 本用例的密值）
+pub fn mask_case(case: &mut CaseReport) {
+    let mut found = vec![];
+    mask_structure(case, &mut found);
+    replace_in_case(case, &prepare(found));
+}
+
+/// 基础层：整份报告（先跨用例收集密值，再逐个替换）
+pub fn mask_report(report: &mut RunReport) {
+    let mut found = vec![];
+    for c in &mut report.results {
+        mask_structure(c, &mut found);
+    }
+    let secrets = prepare(found);
+    for c in &mut report.results {
+        replace_in_case(c, &secrets);
+    }
+}
+
+/// 导出层：在基础层之上再做字段名打码（D16）
+pub fn mask_for_export(report: &RunReport) -> RunReport {
+    let mut out = report.clone();
+    mask_report(&mut out);
+    out.results.iter_mut().for_each(mask_case_fields);
+    out
+}
+
+/// 字段名是否敏感：小写、去掉 `_` 和 `-` 后以敏感后缀结尾
+pub fn is_sensitive_field(key: &str) -> bool {
+    let n: String = key
+        .to_lowercase()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect();
+    SENSITIVE_FIELD_SUFFIXES.iter().any(|s| n.ends_with(s))
+}
+
+/// JSON 文本里敏感键的标量值换成 `"****"`；`""`、`null`、对象和数组不动；其余字节原样
+fn mask_json_fields(text: &str) -> String {
+    json_field_re()
+        .replace_all(text, |c: &Captures| {
+            let whole = c.get(0).expect("整段");
+            let value = c.get(2).expect("值");
+            if value.as_str() == "\"\"" || !is_sensitive_field(&c[1]) {
+                return whole.as_str().to_string();
+            }
+            format!("{}\"{MASK}\"", &text[whole.start()..value.start()])
+        })
+        .into_owned()
+}
+
+/// 整段文本形如 `k=v&k2=v2`
+fn looks_like_form(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && !t.chars().any(char::is_whitespace)
+        && t.split('&').all(|p| {
+            p.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-.[]%+".contains(c))
+            })
+        })
+}
+
+fn mask_form_fields(text: &str) -> String {
+    text.split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) if !v.is_empty() && is_sensitive_field(k.trim()) => format!("{k}={MASK}"),
+            _ => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 对一段文本（JSON / 截断的 JSON / 表单）做字段名打码；其它文本原样返回
+pub fn mask_fields_in_text(text: &str, form: bool) -> String {
+    let t = text.trim_start();
+    if t.starts_with('{') || t.starts_with('[') {
+        mask_json_fields(text)
+    } else if (form && text.contains('=')) || looks_like_form(text) {
+        mask_form_fields(text)
+    } else {
+        text.to_string()
+    }
+}
+
+/// 命令里的请求体参数（`--data-raw` / `-d` / `-F`）做字段名打码：命令里带着整个请求体
+fn mask_fields_in_command(cmd: &str) -> String {
+    data_arg_re()
+        .replace_all(cmd, |c: &Captures| {
+            let lead = &c[1];
+            let flag = &c[2];
+            let arg = &c[3];
+            let quoted = arg.starts_with('\'');
+            let inner = if quoted { &arg[1..arg.len() - 1] } else { arg };
+            let masked = if flag == "-F" {
+                match inner.split_once('=') {
+                    Some((k, v))
+                        if !v.is_empty() && !v.starts_with('@') && is_sensitive_field(k) =>
+                    {
+                        format!("{k}={MASK}")
+                    }
+                    _ => inner.to_string(),
+                }
+            } else {
+                mask_fields_in_text(inner, false)
+            };
+            if masked == inner {
+                c[0].to_string()
+            } else {
+                // 打码后含 *，一律用单引号包裹，复制到 shell 里不会被展开
+                let masked = if quoted {
+                    masked
+                } else {
+                    masked.replace('\'', "'\\''")
+                };
+                format!("{lead}{flag} '{masked}'")
+            }
+        })
+        .into_owned()
+}
+
+/// `body…` 断言：路径最后一段（去掉 `[n]` / `[*]`）敏感时，实际值打码
+fn mask_body_check(t: &mut TestReport) {
+    let Some(rest) = t.expr.strip_prefix("body") else {
+        return;
+    };
+    let path = rest.split(' ').next().unwrap_or_default();
+    let last = path.rsplit('.').next().unwrap_or_default();
+    let last = last.split('[').next().unwrap_or_default();
+    let keep = |a: &str| a == ABSENT || a == "null" || a == "\"\"";
+    if !last.is_empty() && is_sensitive_field(last) {
+        if let Some(a) = t.actual.as_mut().filter(|a| !keep(a)) {
+            if let Some(d) = &mut t.detail {
+                let shown = format!("实际 {a}");
+                *d = if d.contains(&shown) {
+                    d.replace(&shown, &format!("实际 {MASK}"))
+                } else {
+                    d.replace(a.as_str(), MASK)
+                };
+            }
+            *a = MASK.to_string();
+        }
+    }
+    // 实际值是对象 / 数组时，里面的敏感字段照常打码
+    for s in t.actual.iter_mut().chain(t.detail.iter_mut()) {
+        *s = mask_json_fields(s);
+    }
+}
+
+/// 单个用例的字段名打码（导出层的后半段；`--json-stream` 的 caseFinished 也用它）。
+/// 只做字段名打码，凭据的基础层打码由调用方保证已经做过
+pub fn mask_case_fields(c: &mut CaseReport) {
+    if let Some(req) = &mut c.request {
+        let form = req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type") && v.to_lowercase().contains("form-urlencoded")
+        });
+        req.body = mask_fields_in_text(&req.body, form);
+    }
+    if let Some(cmd) = &mut c.curl {
+        *cmd = mask_fields_in_command(cmd);
+    }
+    if let Some(resp) = &mut c.response {
+        resp.body = mask_fields_in_text(&resp.body, false);
+        for f in &mut resp.frames {
+            f.data = mask_fields_in_text(&f.data, false);
+        }
+    }
+    c.tests.iter_mut().for_each(mask_body_check);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{CaseReport, RunReport, TestReport};
+    use crate::runner::{RequestSnapshot, ResponseSnapshot};
+
+    const TOKEN: &str = "tok-0123456789abcdef";
+
+    fn case(name: &str) -> CaseReport {
+        CaseReport {
+            file: format!("collections/api/{name}.json"),
+            name: name.into(),
+            description: String::new(),
+            tags: vec![],
+            method: "GET".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            protocol: Default::default(),
+            status: 200,
+            status_text: String::new(),
+            duration_ms: 1,
+            skipped: false,
+            passed: true,
+            error: None,
+            curl: None,
+            request: None,
+            response: None,
+            tests: vec![],
+            logs: vec![],
+            finished_at_ms: 0,
+        }
+    }
+
+    fn response(headers: &[(&str, &str)], body: &str) -> ResponseSnapshot {
+        ResponseSnapshot {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.into(),
+            duration_ms: 1,
+            truncated: false,
+            size: 0,
+            protocol: Default::default(),
+            frames: vec![],
+            evidence: None,
+        }
+    }
+
+    fn request(headers: &[(&str, &str)], body: &str) -> RequestSnapshot {
+        RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.into(),
+            truncated: false,
+        }
+    }
+
+    fn report(cases: Vec<CaseReport>) -> RunReport {
+        // 不经过 from_cases：直接构造未打码的报告
+        RunReport {
+            schema: String::new(),
+            meta: None,
+            total: cases.len(),
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            steps: vec![],
+            issues: vec![],
+            blocked: None,
+            coverage: None,
+            results: cases,
+            compare: None,
+        }
+    }
+
+    #[test]
+    fn names_and_header_values() {
+        for n in [
+            "Authorization",
+            "COOKIE",
+            "Set-Cookie",
+            "X-Auth-Token",
+            "x-api-key",
+            "X-Session-Id",
+            "client_secret",
+            "access_token",
+        ] {
+            assert!(is_sensitive_name(n), "{n}");
+        }
+        for n in ["Content-Type", "X-Case", "X-Trace-Id", "page", "Accept"] {
+            assert!(!is_sensitive_name(n), "{n}");
+        }
+        assert_eq!(
+            mask_header_value("Authorization", &format!("Bearer {TOKEN}")),
+            ("Bearer ****".to_string(), vec![TOKEN.to_string()])
+        );
+        assert_eq!(
+            mask_header_value("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+            ("Basic ****".to_string(), vec!["dXNlcjpwYXNz".to_string()])
+        );
+        assert_eq!(
+            mask_header_value("Content-Type", "application/json").0,
+            "application/json"
+        );
+        assert_eq!(mask_header_value("X-Api-Key", "k-1").0, "****");
+    }
+
+    #[test]
+    fn authorization_without_scheme_masks_whole_value() {
+        assert_eq!(
+            mask_header_value("authorization", "tok-0123456789abcdef"),
+            ("****".to_string(), vec![TOKEN.to_string()])
+        );
+        // scheme 不全是字母：整值打码
+        assert_eq!(mask_header_value("Authorization", "a1 xyz").0, "****");
+    }
+
+    #[test]
+    fn short_header_values_are_masked_but_not_replaced_globally() {
+        let mut c = case("a");
+        c.request = Some(request(
+            &[("Authorization", "Bearer t"), ("X-Token", "abc")],
+            "",
+        ));
+        c.response = Some(response(&[], r#"{"t":"t","abc":"abc"}"#));
+        c.curl = Some(
+            "curl -X GET http://127.0.0.1:9/x -H 'Authorization: Bearer t' -H 'X-Token: abc'"
+                .into(),
+        );
+        mask_case(&mut c);
+        let req = c.request.as_ref().unwrap();
+        assert_eq!(req.headers[0].1, "Bearer ****");
+        assert_eq!(req.headers[1].1, "****");
+        assert_eq!(
+            c.response.as_ref().unwrap().body,
+            r#"{"t":"t","abc":"abc"}"#
+        );
+        assert_eq!(
+            c.curl.as_deref(),
+            Some("curl -X GET http://127.0.0.1:9/x -H 'Authorization: Bearer ****' -H 'X-Token: ****'")
+        );
+    }
+
+    #[test]
+    fn cookie_pairs_and_set_cookie_attributes() {
+        assert_eq!(
+            mask_header_value("Cookie", "a=1; b=2"),
+            (
+                "a=****; b=****".to_string(),
+                vec!["1".to_string(), "2".to_string()]
+            )
+        );
+        assert_eq!(
+            mask_header_value("Set-Cookie", "sid=sess-0123456789; Path=/; HttpOnly"),
+            (
+                "sid=****; Path=/; HttpOnly".to_string(),
+                vec!["sess-0123456789".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn url_query_params() {
+        let mut c = case("q");
+        c.url = "http://127.0.0.1:9/x?access_token=abcdefgh123&page=2".into();
+        c.curl = Some("curl -X GET 'http://127.0.0.1:9/x?access_token=abcdefgh123&page=2'".into());
+        c.logs = vec!["拿到 abcdefgh123".into()];
+        mask_case(&mut c);
+        assert_eq!(c.url, "http://127.0.0.1:9/x?access_token=****&page=2");
+        assert_eq!(
+            c.curl.as_deref(),
+            Some("curl -X GET 'http://127.0.0.1:9/x?access_token=****&page=2'")
+        );
+        assert_eq!(c.logs, vec!["拿到 ****".to_string()]);
+        // 请求体里同名的表单字段不归基础层管
+        assert_eq!(
+            mask_command("curl -X POST http://h/x --data-raw 'a=1&password=x'"),
+            "curl -X POST http://h/x --data-raw 'a=1&password=x'"
+        );
+    }
+
+    #[test]
+    fn legacy_curl_without_request_snapshot() {
+        let mut c = case("legacy");
+        c.curl = Some(format!(
+            "curl -sS -X GET http://127.0.0.1:9/me -H 'Accept: */*' -H 'Authorization: Bearer {TOKEN}'"
+        ));
+        c.response = Some(response(&[], &format!(r#"{{"auth":"Bearer {TOKEN}"}}"#)));
+        let mut r = report(vec![c]);
+        mask_report(&mut r);
+        let c = &r.results[0];
+        assert_eq!(
+            c.curl.as_deref(),
+            Some("curl -sS -X GET http://127.0.0.1:9/me -H 'Accept: */*' -H 'Authorization: Bearer ****'")
+        );
+        assert_eq!(
+            c.response.as_ref().unwrap().body,
+            r#"{"auth":"Bearer ****"}"#
+        );
+        // grpcurl / websocat 同样是 -H '名: 值'
+        assert_eq!(
+            mask_command(
+                "grpcurl -plaintext -H 'authorization: Bearer t' -d '{\"id\":1}' 127.0.0.1:9 a.B/C"
+            ),
+            "grpcurl -plaintext -H 'authorization: Bearer ****' -d '{\"id\":1}' 127.0.0.1:9 a.B/C"
+        );
+    }
+
+    #[test]
+    fn report_collects_secrets_across_cases() {
+        let mut login = case("01-login");
+        login.response = Some(response(
+            &[
+                ("Set-Cookie", "sid=sess-0123456789; Path=/; HttpOnly"),
+                ("X-Trace-Id", "tr-7"),
+            ],
+            &format!(r#"{{"code":0,"data":{{"token":"{TOKEN}","uid":42}}}}"#),
+        ));
+        let mut me = case("02-me");
+        me.request = Some(request(
+            &[
+                ("Authorization", &format!("Bearer {TOKEN}")),
+                ("X-Case", "detail"),
+            ],
+            "",
+        ));
+        me.response = Some(response(&[("X-Echo", &format!("Bearer {TOKEN}"))], "{}"));
+        me.tests = vec![TestReport {
+            expr: "body.data.uid = 43".into(),
+            pass: false,
+            detail: Some(format!("期望 43，实际 \"{TOKEN}\"")),
+            actual: Some(format!("\"{TOKEN}\"")),
+        }];
+        me.error = Some(format!("出错 {TOKEN}"));
+        let mut r = report(vec![login, me]);
+        mask_report(&mut r);
+        let login = &r.results[0];
+        let resp = login.response.as_ref().unwrap();
+        assert_eq!(resp.body, r#"{"code":0,"data":{"token":"****","uid":42}}"#);
+        assert_eq!(resp.headers[0].1, "sid=****; Path=/; HttpOnly");
+        assert_eq!(resp.headers[1].1, "tr-7");
+        let me = &r.results[1];
+        assert_eq!(me.request.as_ref().unwrap().headers[1].1, "detail");
+        assert_eq!(me.response.as_ref().unwrap().headers[0].1, "Bearer ****");
+        assert_eq!(
+            me.tests[0].detail.as_deref(),
+            Some("期望 43，实际 \"****\"")
+        );
+        assert_eq!(me.tests[0].actual.as_deref(), Some("\"****\""));
+        assert_eq!(me.error.as_deref(), Some("出错 ****"));
+    }
+
+    #[test]
+    fn header_checks_mask_actual() {
+        let mut c = case("h");
+        c.tests = vec![
+            TestReport {
+                expr: "header Set-Cookie exists".into(),
+                pass: true,
+                detail: None,
+                actual: Some("sid=abc; Path=/".into()),
+            },
+            TestReport {
+                expr: "header X-Trace-Id = \"tr-7\"".into(),
+                pass: true,
+                detail: None,
+                actual: Some("tr-7".into()),
+            },
+        ];
+        mask_case(&mut c);
+        assert_eq!(c.tests[0].actual.as_deref(), Some("sid=****; Path=/"));
+        assert_eq!(c.tests[0].expr, "header Set-Cookie exists");
+        assert_eq!(c.tests[1].actual.as_deref(), Some("tr-7"));
+    }
+
+    #[test]
+    fn masking_is_idempotent() {
+        let mut login = case("01-login");
+        login.url = "http://127.0.0.1:9/login?token=abcdefgh123&page=2".into();
+        login.curl = Some(format!(
+            "curl -X GET 'http://127.0.0.1:9/login?token=abcdefgh123&page=2' -H 'Cookie: a=1; sid=sess-0123456789' -H 'Authorization: {TOKEN}'"
+        ));
+        login.request = Some(request(
+            &[
+                ("Cookie", "a=1; sid=sess-0123456789"),
+                ("Authorization", TOKEN),
+            ],
+            &format!(r#"{{"t":"{TOKEN}{TOKEN}"}}"#),
+        ));
+        login.response = Some(response(
+            &[("Set-Cookie", "sid=sess-0123456789; Path=/")],
+            &format!(r#"{{"token":"{TOKEN}","password":"pw-123456"}}"#),
+        ));
+        let mut once = report(vec![login]);
+        mask_report(&mut once);
+        let mut twice = once.clone();
+        mask_report(&mut twice);
+        assert_eq!(
+            serde_json::to_string(&once).unwrap(),
+            serde_json::to_string(&twice).unwrap()
+        );
+        let exported = mask_for_export(&once);
+        assert_eq!(
+            serde_json::to_string(&exported).unwrap(),
+            serde_json::to_string(&mask_for_export(&exported)).unwrap()
+        );
+        let text = serde_json::to_string(&once).unwrap();
+        assert!(
+            !text.contains(TOKEN) && !text.contains("sess-0123456789"),
+            "{text}"
+        );
+        assert!(!text.contains("abcdefgh123"), "{text}");
+    }
+
+    #[test]
+    fn field_names_case_and_separators() {
+        for k in [
+            "Password",
+            "pass_word",
+            "refresh-token",
+            "accessToken",
+            "refresh_token",
+            "id-token",
+            "client_secret",
+            "user_pwd",
+            "x-api-key",
+            "JSESSIONID",
+        ] {
+            assert!(is_sensitive_field(k), "{k}");
+        }
+        for k in [
+            "tokenType",
+            "token_type",
+            "passwordHint",
+            "expires_in",
+            "uid",
+            "name",
+        ] {
+            assert!(!is_sensitive_field(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn field_masking_keeps_other_bytes() {
+        // 嵌套对象、数组；未打码部分逐字节不变（大整数、键序、重复键、1.0、空白都不改写）
+        let src = "{\n  \"data\": {\"accessToken\" : \"at-0123456789abcdef\", \"id\":12345678901234567890,\n  \"tokenType\":\"Bearer\",\"ratio\":1.0,\"a\":1,\"a\":2,\n  \"profile\":{\"password\":\"p@ss\\\"word\"},\"items\":[{\"secret\":\"s3cr3t\"},{\"pwd\":123456},{\"token\":true}]}}";
+        let want = "{\n  \"data\": {\"accessToken\" : \"****\", \"id\":12345678901234567890,\n  \"tokenType\":\"Bearer\",\"ratio\":1.0,\"a\":1,\"a\":2,\n  \"profile\":{\"password\":\"****\"},\"items\":[{\"secret\":\"****\"},{\"pwd\":\"****\"},{\"token\":\"****\"}]}}";
+        assert_eq!(mask_fields_in_text(src, false), want);
+        assert_eq!(mask_fields_in_text(want, false), want, "幂等");
+        // 值为对象或数组的敏感键不替换，子字段照常处理
+        assert_eq!(
+            mask_fields_in_text(
+                r#"{"token":{"value":"x","refreshToken":"y"},"secret":["a"]}"#,
+                false
+            ),
+            r#"{"token":{"value":"x","refreshToken":"****"},"secret":["a"]}"#
+        );
+    }
+
+    #[test]
+    fn field_masking_truncated_json() {
+        let src = r#"{"list":[{"id":1,"password":"abc"},{"id":2,"password":"de"#;
+        assert_eq!(
+            mask_fields_in_text(src, false),
+            r#"{"list":[{"id":1,"password":"****"},{"id":2,"password":"de"#
+        );
+    }
+
+    #[test]
+    fn field_masking_form_bodies() {
+        assert_eq!(
+            mask_fields_in_text("a=1&password=x", true),
+            "a=1&password=****"
+        );
+        // 不声明表单，但整段形如 k=v&k2=v2
+        assert_eq!(
+            mask_fields_in_text("a=1&password=x", false),
+            "a=1&password=****"
+        );
+        assert_eq!(mask_fields_in_text("user=u&pwd=", true), "user=u&pwd=");
+    }
+
+    #[test]
+    fn field_masking_leaves_plain_text() {
+        for s in [
+            "pong <b class=\"pwn\">x</b>",
+            "password is secret",
+            "token: abc",
+            "",
+            "<二进制响应 16 字节，未保存到历史；发送该用例可预览 / 另存为>",
+        ] {
+            assert_eq!(mask_fields_in_text(s, false), s);
+        }
+    }
+
+    #[test]
+    fn field_masking_keeps_null_and_empty() {
+        let s = r#"{"token":null,"password":"","secret":"x"}"#;
+        assert_eq!(
+            mask_fields_in_text(s, false),
+            r#"{"token":null,"password":"","secret":"****"}"#
+        );
+    }
+
+    #[test]
+    fn field_masking_applies_to_checks_on_export_only() {
+        let mut c = case("signin");
+        c.request = Some(request(
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            "username=u1&password=pw-123456",
+        ));
+        c.response = Some(response(
+            &[("Content-Type", "application/json")],
+            r#"{"data":{"accessToken":"at-0123456789abcdef","uid":42}}"#,
+        ));
+        c.curl = Some(
+            "curl -X POST http://127.0.0.1:9/signin --data-raw 'username=u1&password=pw-123456'"
+                .into(),
+        );
+        c.tests = vec![
+            TestReport {
+                expr: "body.data.accessToken type \"string\"".into(),
+                pass: true,
+                detail: None,
+                actual: Some("\"at-0123456789abcdef\"".into()),
+            },
+            TestReport {
+                expr: "body.data.accessToken = \"x\"".into(),
+                pass: false,
+                detail: Some("期望 \"x\"，实际 \"at-0123456789abcdef\"".into()),
+                actual: Some("\"at-0123456789abcdef\"".into()),
+            },
+            TestReport {
+                expr: "body.data.items[*].token exists".into(),
+                pass: true,
+                detail: None,
+                actual: Some("[\"a\",\"b\"]".into()),
+            },
+            TestReport {
+                expr: "body.data.refreshToken = null".into(),
+                pass: true,
+                detail: None,
+                actual: Some("null".into()),
+            },
+            TestReport {
+                expr: "body.data.uid = 42".into(),
+                pass: true,
+                detail: None,
+                actual: Some("42".into()),
+            },
+        ];
+        let base = report(vec![c]);
+        let mut stdout = base.clone();
+        mask_report(&mut stdout);
+        let text = serde_json::to_string(&stdout).unwrap();
+        assert!(
+            text.contains("at-0123456789abcdef") && text.contains("pw-123456"),
+            "基础层不做字段名打码"
+        );
+
+        let out = mask_for_export(&base);
+        let c = &out.results[0];
+        assert_eq!(
+            c.request.as_ref().unwrap().body,
+            "username=u1&password=****"
+        );
+        assert_eq!(
+            c.response.as_ref().unwrap().body,
+            r#"{"data":{"accessToken":"****","uid":42}}"#
+        );
+        assert_eq!(c.tests[0].expr, "body.data.accessToken type \"string\"");
+        assert_eq!(c.tests[0].actual.as_deref(), Some("****"));
+        assert_eq!(c.tests[1].detail.as_deref(), Some("期望 \"x\"，实际 ****"));
+        assert_eq!(c.tests[1].actual.as_deref(), Some("****"));
+        assert_eq!(c.tests[2].actual.as_deref(), Some("****"));
+        assert_eq!(c.tests[3].actual.as_deref(), Some("null"));
+        assert_eq!(c.tests[4].actual.as_deref(), Some("42"));
+        assert_eq!(
+            c.curl.as_deref(),
+            Some("curl -X POST http://127.0.0.1:9/signin --data-raw 'username=u1&password=****'")
+        );
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(
+            !text.contains("at-0123456789abcdef") && !text.contains("pw-123456"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn field_masking_in_command_bodies() {
+        let mut c = case("cmd");
+        c.curl = Some(
+            r#"curl -X POST http://h/x -H 'X-Id: 1' --data-raw '{"user":"u","password":"it'\''s"}'"#.into(),
+        );
+        let out = mask_for_export(&report(vec![c.clone()]));
+        assert_eq!(
+            out.results[0].curl.as_deref(),
+            Some(
+                r#"curl -X POST http://h/x -H 'X-Id: 1' --data-raw '{"user":"u","password":"****"}'"#
+            )
+        );
+        c.curl = Some(
+            "curl -X POST http://h/x --data-raw password=abc -F token=xyz -F file=@a.png".into(),
+        );
+        let out = mask_for_export(&report(vec![c.clone()]));
+        assert_eq!(
+            out.results[0].curl.as_deref(),
+            Some(
+                "curl -X POST http://h/x --data-raw 'password=****' -F 'token=****' -F file=@a.png"
+            )
+        );
+        c.curl = Some(r#"grpcurl -plaintext -d '{"id":1,"apiKey":"k"}' 127.0.0.1:9 a.B/C"#.into());
+        let out = mask_for_export(&report(vec![c]));
+        assert_eq!(
+            out.results[0].curl.as_deref(),
+            Some(r#"grpcurl -plaintext -d '{"id":1,"apiKey":"****"}' 127.0.0.1:9 a.B/C"#)
+        );
+    }
+}

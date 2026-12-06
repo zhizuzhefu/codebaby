@@ -137,10 +137,12 @@ fn top_dir(file: &str) -> Option<String> {
 }
 
 pub fn render(report: &RunReport, root: &Path, format: Format) -> String {
+    // 凭据打码 + 按字段名给请求体 / 响应体打码（只在导出时做），覆盖全部格式
+    let masked = crate::mask::mask_for_export(report);
     match format {
-        Format::Html => render_html(report, Some(root)),
-        Format::Json => render_json(report),
-        Format::Text => render_text(report),
+        Format::Html => render_html(&masked, Some(root)),
+        Format::Json => render_json(&masked),
+        Format::Text => render_text(&masked),
     }
 }
 

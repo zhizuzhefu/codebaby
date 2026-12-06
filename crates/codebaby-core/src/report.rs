@@ -61,8 +61,15 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl CaseReport {
-    /// include_curl：是否携带编译出的 curl 命令（`-v` / 历史记录）
+    /// include_curl：是否携带编译出的 curl 命令（`-v` / 历史记录）。凭据已打码（`mask::mask_case`）
     pub fn from_result(r: &CaseResult, include_curl: bool) -> Self {
+        let mut case = Self::unmasked(r, include_curl);
+        crate::mask::mask_case(&mut case);
+        case
+    }
+
+    /// 未打码的映射：整份报告要先跨用例收集密值再打码（`RunReport::new` → `from_cases`）
+    fn unmasked(r: &CaseResult, include_curl: bool) -> Self {
         Self {
             file: r.rel.clone(),
             name: r.name.clone(),
@@ -422,14 +429,15 @@ impl RunReport {
         Self::from_cases(
             results
                 .iter()
-                .map(|r| CaseReport::from_result(r, include_curl))
+                .map(|r| CaseReport::unmasked(r, include_curl))
                 .collect(),
             meta,
         )
     }
 
+    /// 凭据已打码（`mask::mask_report`：跨用例收集密值；对已打码的用例幂等）
     pub fn from_cases(results: Vec<CaseReport>, meta: Option<RunMeta>) -> Self {
-        Self {
+        let mut report = Self {
             schema: REPORT_SCHEMA.into(),
             meta,
             total: results.len(),
@@ -442,7 +450,9 @@ impl RunReport {
             coverage: None,
             results,
             compare: None,
-        }
+        };
+        crate::mask::mask_report(&mut report);
+        report
     }
 
     /// 整次运行的失败摘要：无法给出结论的原因 + 校验错误 + 每个失败用例；没有问题时为空
@@ -848,6 +858,60 @@ mod tests {
         assert!(report.failure_text().contains("无法完成: 校验未通过"));
         let clean = RunReport::from_cases(vec![case("ok", "http://h/ok", true)], None);
         assert!(clean.failure_text().is_empty());
+    }
+
+    #[test]
+    fn constructors_mask_credentials_across_cases() {
+        use crate::runner::RequestSnapshot;
+        const TOKEN: &str = "tok-0123456789abcdef";
+        let mut login = CaseResult::placeholder("collections/api/01-login.json", "登录", None);
+        login.response_snapshot = Some(ResponseSnapshot {
+            status: 200,
+            headers: vec![(
+                "Set-Cookie".into(),
+                "sid=sess-0123456789; Path=/; HttpOnly".into(),
+            )],
+            body: format!(r#"{{"data":{{"token":"{TOKEN}","uid":42}}}}"#),
+            duration_ms: 1,
+            truncated: false,
+            size: 0,
+            protocol: Default::default(),
+            frames: vec![],
+            evidence: None,
+        });
+        let mut me = CaseResult::placeholder("collections/api/02-me.json", "查询", None);
+        me.request = Some(RequestSnapshot {
+            method: "GET".into(),
+            url: "http://127.0.0.1:9/me".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
+            ..Default::default()
+        });
+        me.curl_cmd = Some(format!(
+            "curl -X GET http://127.0.0.1:9/me -H 'Authorization: Bearer {TOKEN}'"
+        ));
+
+        // 单个用例（运行事件）：本用例的头与命令打码
+        let one = CaseReport::from_result(&me, true);
+        assert_eq!(one.request.as_ref().unwrap().headers[0].1, "Bearer ****");
+        assert_eq!(
+            one.curl.as_deref(),
+            Some("curl -X GET http://127.0.0.1:9/me -H 'Authorization: Bearer ****'")
+        );
+
+        // 整份报告：02-me 头里的 token 也从 01-login 的响应体里去掉（按名字打码前先收集）
+        let report = RunReport::new(&[login, me], true, None);
+        let json = render_json(&report);
+        assert!(
+            !json.contains(TOKEN) && !json.contains("sess-0123456789"),
+            "{json}"
+        );
+        assert_eq!(
+            report.results[0].response.as_ref().unwrap().body,
+            r#"{"data":{"token":"****","uid":42}}"#
+        );
+        // 已打码的用例再经过 from_cases（历史合并）不变
+        let again = RunReport::from_cases(report.results.clone(), None);
+        assert_eq!(render_json(&again), json);
     }
 
     #[test]

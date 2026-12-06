@@ -27,7 +27,9 @@ pub(crate) fn emit_report(
             let root = std::env::current_dir()
                 .ok()
                 .and_then(|d| session::project_root(&d));
-            codebaby_core::fsx::write(&path, report::render_html(run_report, root.as_deref())).ok();
+            // 与 export 同一套导出打码（含字段名打码）
+            let masked = codebaby_core::mask::mask_for_export(run_report);
+            codebaby_core::fsx::write(&path, report::render_html(&masked, root.as_deref())).ok();
             eprintln!("\x1b[2mHTML 报告: {}\x1b[0m", path.display());
             term::print_summary(results, run_report.compare.as_ref());
         }
@@ -50,7 +52,22 @@ pub(crate) fn check_report_format(fmt: &str) -> Result<(), String> {
 pub(crate) fn json_stream_hook() -> runner::EventHook {
     Arc::new(|ev: &runner::RunEvent| {
         use std::io::Write;
-        let line = serde_json::to_string(ev).unwrap_or_default();
+        let line = match ev {
+            // 事件流与导出一样按字段名给请求体 / 响应体打码（凭据已在构造报告时打过码）：
+            // caseFinished 逐个实时发出，等不到后面的用例用上登录拿到的 token
+            runner::RunEvent::CaseFinished { result } => {
+                let mut result = result.clone();
+                codebaby_core::mask::mask_case_fields(&mut result);
+                serde_json::to_string(&runner::RunEvent::CaseFinished { result })
+            }
+            runner::RunEvent::RunFinished { report } => {
+                serde_json::to_string(&runner::RunEvent::RunFinished {
+                    report: codebaby_core::mask::mask_for_export(report),
+                })
+            }
+            _ => serde_json::to_string(ev),
+        }
+        .unwrap_or_default();
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{line}");
         let _ = out.flush();

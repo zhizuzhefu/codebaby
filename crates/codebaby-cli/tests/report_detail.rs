@@ -49,12 +49,9 @@ fn request_snapshot() {
     assert!(login.get("curl").is_none(), "不带 -v 不输出 curl");
 
     let me = find(&r, "02-me.json");
-    assert_eq!(
-        header(me, "Authorization"),
-        Some("Bearer tok-0123456789abcdef")
-    );
+    assert_eq!(header(me, "Authorization"), Some("Bearer ****"));
     assert!(
-        header(me, "Cookie").is_some_and(|c| c.contains("sid=sess-0123456789")),
+        header(me, "Cookie").is_some_and(|c| c.contains("sid=****")),
         "{me:#}"
     );
     assert!(me["request"]["url"].as_str().unwrap().ends_with("/me"));
@@ -237,7 +234,7 @@ fn grpc_ws_request_snapshot() {
         unary["request"]["url"],
         "127.0.0.1:9/shop.v1.OrderService/GetOrder"
     );
-    assert_eq!(header(unary, "authorization"), Some("Bearer t"));
+    assert_eq!(header(unary, "authorization"), Some("Bearer ****"));
     assert_eq!(
         unary["request"]["headers"][0][0], "authorization",
         "键全小写"

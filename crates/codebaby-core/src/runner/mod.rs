@@ -1906,14 +1906,33 @@ impl Runner {
             if let Some(parent) = file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // 落盘也打码：响应头按头名；响应体与消息里出现的本用例请求凭据换成 ****
+            let secrets = result
+                .request
+                .as_ref()
+                .map(|r| crate::mask::header_secrets(&r.headers))
+                .unwrap_or_default();
+            let headers: Vec<(String, String)> = resp_data
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), crate::mask::mask_header_value(k, v).0))
+                .collect();
+            let frames: Vec<crate::engine::Frame> = resp_data
+                .frames
+                .iter()
+                .map(|f| crate::engine::Frame {
+                    data: crate::mask::replace_secrets(&f.data, &secrets),
+                    ..f.clone()
+                })
+                .collect();
             let payload = serde_json::json!({
                 "case": dc.rel,
                 "name": &result.name,
                 "status": resp_data.status,
                 "durationMs": resp_data.time_ms,
-                "headers": resp_data.headers,
-                "body": resp_data.body,
-                "frames": resp_data.frames,
+                "headers": headers,
+                "body": crate::mask::replace_secrets(&resp_data.body, &secrets),
+                "frames": frames,
                 "evidence": resp_data.evidence,
             });
             let _ = crate::fsx::write(

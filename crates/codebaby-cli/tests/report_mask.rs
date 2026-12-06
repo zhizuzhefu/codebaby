@@ -1,0 +1,415 @@
+//! 报告与输出打码：凭据在所有落盘和输出里打码，导出时再按字段名给请求体 / 响应体打码
+mod common;
+
+use common::*;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const TOKEN: &str = "tok-0123456789abcdef";
+const SESSION: &str = "sess-0123456789";
+
+fn find<'a>(r: &'a Value, file_suffix: &str) -> &'a Value {
+    r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["file"].as_str().unwrap().ends_with(file_suffix))
+        .unwrap_or_else(|| panic!("没有 {file_suffix}：{r:#}"))
+}
+
+fn has_pair(pairs: &Value, name: &str, value: &str) -> bool {
+    pairs
+        .as_array()
+        .is_some_and(|a| a.iter().any(|p| p[0] == name && p[1] == value))
+}
+
+fn header<'a>(pairs: &'a Value, name: &str) -> Option<&'a str> {
+    pairs
+        .as_array()?
+        .iter()
+        .find(|p| p[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case(name)))
+        .and_then(|p| p[1].as_str())
+}
+
+fn test_of<'a>(case: &'a Value, expr: &str) -> &'a Value {
+    case["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["expr"] == expr)
+        .unwrap_or_else(|| panic!("没有断言 {expr}：{case:#}"))
+}
+
+fn export(d: &Path, args: &[&str], name: &str) -> String {
+    let out = d.join(name);
+    let mut all = vec!["export"];
+    all.extend_from_slice(args);
+    all.extend_from_slice(&["-o", out.to_str().unwrap()]);
+    let o = run_cli(&all, d);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{all:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    std::fs::read_to_string(&out).unwrap()
+}
+
+fn history_files(d: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(d.join(".codebaby/runs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+        .collect()
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = find_file(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[test]
+fn exported_reports_mask_credentials() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_api_fixture(d, spawn_detail_api());
+    let o = run_cli(&["run", "collections/api", "--report", "html"], d);
+    assert_eq!(o.status.code(), Some(1), "03-me-fail 必失败");
+    let report_html = std::fs::read_to_string(d.join("report.html")).unwrap();
+    let html = export(d, &["-f", "html"], "o.html");
+    let json = export(d, &["-f", "json"], "o.json");
+    let text = export(d, &["-f", "text"], "o.txt");
+    for (name, body) in [
+        ("export html", &html),
+        ("export json", &json),
+        ("export text", &text),
+        ("report.html", &report_html),
+    ] {
+        assert!(!body.contains(TOKEN), "{name} 含 token：{body}");
+        assert!(!body.contains(SESSION), "{name} 含 session：{body}");
+    }
+
+    let r: Value = serde_json::from_str(&json).unwrap();
+    let login = find(&r, "01-login.json");
+    let me = find(&r, "02-me.json");
+    assert!(
+        has_pair(&me["request"]["headers"], "Authorization", "Bearer ****"),
+        "{me:#}"
+    );
+    assert!(
+        has_pair(
+            &login["response"]["headers"],
+            "Set-Cookie",
+            "sid=****; Path=/; HttpOnly"
+        ),
+        "{login:#}"
+    );
+    // 01-login 响应体里的 token、02-me 回显的 Authorization 都被全报告替换
+    let login_body = login["response"]["body"].as_str().unwrap();
+    assert!(login_body.contains(r#""token":"****""#), "{login_body}");
+    let me_body = me["response"]["body"].as_str().unwrap();
+    assert!(me_body.contains(r#""auth":"Bearer ****""#), "{me_body}");
+
+    // AC10：不过度打码
+    assert!(has_pair(&login["request"]["headers"], "X-Case", "detail"));
+    assert!(
+        has_pair(&login["response"]["headers"], "X-Trace-Id", "tr-7"),
+        "{login:#}"
+    );
+    assert!(
+        header(&me["response"]["headers"], "Content-Type").is_some_and(|v| v.contains("json")),
+        "{me:#}"
+    );
+    assert!(me_body.contains(r#""uid":42"#), "{me_body}");
+    assert!(login_body.contains(r#""uid":42"#), "{login_body}");
+    let uid = test_of(me, "body.data.uid = 42");
+    assert_eq!(uid["actual"], "42");
+    assert_eq!(uid["pass"], true);
+    for body in [&html, &report_html] {
+        assert!(body.contains("body.data.uid = 42"));
+    }
+}
+
+#[test]
+fn stdout_and_history_are_masked() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_api_fixture(d, spawn_detail_api());
+    let out = run_cli(&["run", "collections/api", "--report", "json", "-v"], d);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+    assert!(!stdout.contains(SESSION), "{stdout}");
+    let r: Value = serde_json::from_str(&stdout).unwrap();
+    let me = &r["results"][1];
+    assert!(me["file"].as_str().unwrap().ends_with("02-me.json"));
+    assert!(
+        has_pair(&me["request"]["headers"], "Authorization", "Bearer ****"),
+        "{me:#}"
+    );
+    let curl = me["curl"].as_str().unwrap();
+    assert!(curl.contains("Authorization: Bearer ****"), "{curl}");
+    // 基础层不做字段名打码：响应体里的 token 是被全报告密值替换掉的，结构原样
+    let login_body = r["results"][0]["response"]["body"].as_str().unwrap();
+    assert_eq!(login_body, r#"{"code":0,"data":{"token":"****","uid":42}}"#);
+
+    let junit = run_cli(&["run", "collections/api", "--report", "junit"], d);
+    let junit = String::from_utf8_lossy(&junit.stdout).to_string();
+    assert!(junit.contains("<testsuites"), "{junit}");
+    assert!(
+        !junit.contains(TOKEN) && !junit.contains(SESSION),
+        "{junit}"
+    );
+
+    let files = history_files(d);
+    assert_eq!(files.len(), 2);
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(!text.contains(TOKEN), "{}: {text}", f.display());
+        assert!(!text.contains(SESSION), "{}: {text}", f.display());
+    }
+}
+
+#[test]
+fn streams_and_files_are_masked() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_api_fixture(d, spawn_detail_api());
+
+    let out = run_cli(&["run", "collections/api", "--json-stream"], d);
+    let stream = String::from_utf8_lossy(&out.stdout).to_string();
+    let events: Vec<Value> = stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let finished = |suffix: &str| {
+        events
+            .iter()
+            .find(|e| {
+                e["event"] == "caseFinished"
+                    && e["result"]["file"]
+                        .as_str()
+                        .is_some_and(|f| f.ends_with(suffix))
+            })
+            .unwrap_or_else(|| panic!("没有 {suffix} 的 caseFinished：{stream}"))
+    };
+    let me = &finished("02-me.json")["result"];
+    assert!(
+        has_pair(&me["request"]["headers"], "Authorization", "Bearer ****"),
+        "{me:#}"
+    );
+    let login = &finished("01-login.json")["result"];
+    assert!(
+        has_pair(
+            &login["response"]["headers"],
+            "Set-Cookie",
+            "sid=****; Path=/; HttpOnly"
+        ),
+        "{login:#}"
+    );
+    // 每一行都不含 token：01-login 的 caseFinished 发出时还没有请求头用过它，靠字段名打码（data.token）盖住
+    for line in stream.lines() {
+        assert!(!line.contains(TOKEN), "{line}");
+        assert!(!line.contains(SESSION), "{line}");
+    }
+    assert!(
+        login["response"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(r#""token":"****""#),
+        "{login:#}"
+    );
+    assert!(stream
+        .lines()
+        .any(|l| l.contains("\"runFinished\"") && l.contains("Bearer ****")));
+
+    let resp_dir = d.join("resp");
+    run_cli(
+        &["run", "collections/api", "-o", resp_dir.to_str().unwrap()],
+        d,
+    );
+    let login_file = find_file(&resp_dir, "01-login.resp.json").expect("01-login.resp.json");
+    let login: Value = serde_json::from_slice(&std::fs::read(&login_file).unwrap()).unwrap();
+    assert!(
+        has_pair(
+            &login["headers"],
+            "Set-Cookie",
+            "sid=****; Path=/; HttpOnly"
+        ),
+        "{login:#}"
+    );
+    assert!(
+        has_pair(&login["headers"], "X-Trace-Id", "tr-7"),
+        "{login:#}"
+    );
+    // 02-me 的响应体回显了本用例的 Authorization：用本用例请求头里的密值替换
+    let me_file = find_file(&resp_dir, "02-me.resp.json").expect("02-me.resp.json");
+    let me_text = std::fs::read_to_string(&me_file).unwrap();
+    assert!(!me_text.contains(TOKEN), "{me_text}");
+    assert!(me_text.contains("Bearer ****"), "{me_text}");
+
+    let out = run_cli(&["run", "collections/api", "-v"], d);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("Bearer ****"), "{stdout}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+    assert!(!stdout.contains(SESSION), "{stdout}");
+}
+
+#[test]
+fn legacy_history_is_masked_on_export() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, 9, "");
+    let runs = d.join(".codebaby/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    // 旧版本写下的、没打码的记录：没有 request，curl 里是原文 Authorization
+    let rec = serde_json::json!({
+        "$schema": "codebaby/run@1",
+        "meta": {"id": "1700000000000-cli-1", "source": "cli", "command": "codebaby run", "env": "dev",
+                 "startedAtMs": 1700000000000u64, "finishedAtMs": 1700000000100u64},
+        "total": 1, "passed": 1, "failed": 0, "skipped": 0,
+        "results": [{
+            "file": "collections/api/02-me.json", "name": "查询", "tags": [],
+            "method": "GET", "url": "http://127.0.0.1:9/me?access_token=abcdefgh123&page=2",
+            "status": 200, "duration_ms": 3, "skipped": false, "passed": true,
+            "curl": format!("curl -sS -X GET 'http://127.0.0.1:9/me?access_token=abcdefgh123&page=2' -H 'Authorization: Bearer {TOKEN}'"),
+            "response": {"status": 200, "headers": [["Content-Type", "application/json"]],
+                         "body": format!("{{\"auth\":\"Bearer {TOKEN}\",\"uid\":42}}"), "duration_ms": 3},
+            "tests": [{"expr": "status = 200", "pass": true}]
+        }]
+    });
+    std::fs::write(
+        runs.join("1700000000000-cli-1.json"),
+        serde_json::to_vec_pretty(&rec).unwrap(),
+    )
+    .unwrap();
+    let json = export(d, &["1700000000000-cli-1", "-f", "json"], "o.json");
+    assert!(!json.contains(TOKEN), "{json}");
+    assert!(!json.contains("abcdefgh123"), "{json}");
+    let r: Value = serde_json::from_str(&json).unwrap();
+    let c = &r["results"][0];
+    let curl = c["curl"].as_str().unwrap();
+    assert!(curl.contains("-H 'Authorization: Bearer ****'"), "{curl}");
+    assert!(curl.contains("access_token=****&page=2"), "{curl}");
+    assert_eq!(c["url"], "http://127.0.0.1:9/me?access_token=****&page=2");
+    assert_eq!(c["response"]["body"], r#"{"auth":"Bearer ****","uid":42}"#);
+    // 默认的「最新结果」导出同样打码
+    let latest = export(d, &["-f", "text"], "o.txt");
+    assert!(!latest.contains(TOKEN), "{latest}");
+}
+
+/// 登录接口：请求体带密码，响应体带 accessToken 等敏感字段
+fn signin_api(raw: &[u8]) -> TestResponse {
+    let text = String::from_utf8_lossy(raw);
+    if text.starts_with("POST /signin ") {
+        (
+            200,
+            "application/json".into(),
+            vec![],
+            br#"{"data":{"accessToken":"at-0123456789abcdef","tokenType":"Bearer","expires_in":3600,"profile":{"password":"p@ss-word"},"items":[{"secret":"s3cr3t-value"}]}}"#.to_vec(),
+        )
+    } else {
+        (
+            404,
+            "application/json".into(),
+            vec![],
+            br#"{"code":404}"#.to_vec(),
+        )
+    }
+}
+
+#[test]
+fn field_names_masked_only_on_export() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, spawn_server(signin_api), "");
+    write_case(
+        d,
+        "auth/01-signin.json",
+        r#"{"name":"登录","request":{"method":"POST","url":"{{baseUrl}}/signin","body":{"json":{"username":"u1","password":"pw-123456"}}},
+           "expect":{"status":200,"body":{"data.accessToken":{"type":"string"},"data.tokenType":"Bearer"}}}"#,
+    );
+    let out = run_cli(&["run", "collections/auth", "--report", "json"], d);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 标准输出的 JSON 不做字段名打码：token 没被用在任何请求头里，原样保留
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("at-0123456789abcdef"), "{stdout}");
+    for f in history_files(d) {
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.contains("at-0123456789abcdef"), "历史不做字段名打码");
+    }
+
+    // 事件流同样做字段名打码
+    let stream = run_cli(&["run", "collections/auth", "--json-stream"], d);
+    let stream = String::from_utf8_lossy(&stream.stdout).to_string();
+    assert!(stream.contains("\"caseFinished\""), "{stream}");
+    for s in [
+        "at-0123456789abcdef",
+        "p@ss-word",
+        "s3cr3t-value",
+        "pw-123456",
+    ] {
+        assert!(!stream.contains(s), "事件流含 {s}：{stream}");
+    }
+
+    let json = export(d, &["-f", "json"], "o.json");
+    let r: Value = serde_json::from_str(&json).unwrap();
+    let c = find(&r, "01-signin.json");
+    let req_body = c["request"]["body"].as_str().unwrap();
+    assert!(req_body.contains(r#""password":"****""#), "{req_body}");
+    assert!(req_body.contains(r#""username":"u1""#), "{req_body}");
+    let body = c["response"]["body"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["data"]["accessToken"], "****");
+    assert_eq!(parsed["data"]["profile"]["password"], "****");
+    assert_eq!(parsed["data"]["items"][0]["secret"], "****");
+    assert_eq!(parsed["data"]["tokenType"], "Bearer");
+    assert_eq!(parsed["data"]["expires_in"], 3600);
+    // 未打码的部分逐字节不变
+    assert_eq!(
+        body,
+        r#"{"data":{"accessToken":"****","tokenType":"Bearer","expires_in":3600,"profile":{"password":"****"},"items":[{"secret":"****"}]}}"#
+    );
+    let t = test_of(c, r#"body.data.accessToken type "string""#);
+    assert_eq!(t["pass"], true);
+    assert_eq!(t["actual"], "****");
+    assert_eq!(
+        test_of(c, r#"body.data.tokenType = "Bearer""#)["actual"],
+        r#""Bearer""#
+    );
+
+    let html = export(d, &["-f", "html"], "o.html");
+    let text = export(d, &["-f", "text"], "o.txt");
+    run_cli(&["run", "collections/auth", "--report", "html"], d);
+    let report_html = std::fs::read_to_string(d.join("report.html")).unwrap();
+    for (name, body) in [
+        ("json", &json),
+        ("html", &html),
+        ("text", &text),
+        ("report.html", &report_html),
+    ] {
+        for s in [
+            "at-0123456789abcdef",
+            "p@ss-word",
+            "s3cr3t-value",
+            "pw-123456",
+        ] {
+            assert!(!body.contains(s), "{name} 含 {s}");
+        }
+    }
+}
