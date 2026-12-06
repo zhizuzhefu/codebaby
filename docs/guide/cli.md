@@ -63,7 +63,11 @@ codebaby send collections/orders/01-创建订单.json --suggest   # 单发：完
 - `send` 用到前面用例捕获的变量（如 `token`）时，自动先运行捕获它的用例
 
 - `results[].tests[]`：`{expr, pass, detail}`，如 `{"expr": "body.code = 0", "pass": false, "detail": "期望 0，实际 4030001"}`
-- `results[].response`：响应快照（失败 ≤4000 字符、通过 ≤2000 字符，secret 脱敏）
+- `results[].description`：用例的场景描述（用例里写了 `description` 才有）
+- `results[].request`：实际发出的请求 `{method, url, headers, body}`（变量已替换、pre 脚本和自动 Cookie 已生效）
+- `results[].tests[].actual`：声明式断言实际取到的值（通过的也有）
+- `results[].response`：响应快照（失败 ≤16000 字符、通过 ≤8000 字符；WebSocket / gRPC 带 `frames` 消息时间线）
+- 打码：所有报告和运行历史里的 Authorization / Cookie 等凭据、secret 变量的值都打码成 `****`；导出（`export` 的 html / json / text、`--report html`）和 `run --json-stream` 事件流还会按字段名（password、token 等）给请求体和响应体打码，`--report json` 标准输出和运行历史不按字段名打码。需要保留原始值的凭据，放进 secret 变量或环境变量里
 - `compare`：与上次同环境运行对比 `{newFailures, fixed, stillFailing}`，先处理 `newFailures`
 - `-o out/`：每个用例的完整响应落盘 `out/**.resp.json`
 
@@ -106,7 +110,7 @@ codebaby proxy                         # 代理：查看并检查；proxy set <�
 codebaby case cp collections/orders/02-创建.json 05-创建-vip    # 用例 / 集合：new / rename / cp / rm
 codebaby collection rename collections/orders 订单
 codebaby history                       # 运行历史；history rm / clear 清理
-codebaby export                        # 导出结果交给别人：全部用例的最新结果 → 验收报告-<项目>-<环境>.html；export <运行ID> 导出某一次；-f json / text（text = 结论 + 多端时间线 + 失败详情的纯文本）、-o 文件或目录、-e 环境
+codebaby export                        # 导出结果交给别人：全部用例的最新结果 → 验收报告-<项目>-<环境>.html，含每个用例的描述、请求、响应、全部检查项（含实际值）；export <运行ID> 导出某一次；-f json / text（text = 结论 + 多端时间线 + 用例明细 + 失败详情的纯文本）、-o 文件或目录、-e 环境
 codebaby fmt                           # 字段排序、清理空字段、公共请求头上提 collection.json
 codebaby open                          # 在桌面端打开当前项目
 ```

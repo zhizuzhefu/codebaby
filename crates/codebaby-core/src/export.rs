@@ -3,7 +3,7 @@
 //! 默认导出「全部用例的最新结果」（逐个集合分别跑过也是一份文件）；可以只导出某个集合，或某一次运行。
 //! HTML 是单个文件：每个用例的全部步骤与截图都在里面（带图片查看器），发给别人直接用浏览器打开。
 use crate::history;
-use crate::report::{render_html, render_json, RunReport};
+use crate::report::{render_html, render_json, CaseReport, RunReport};
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -144,7 +144,7 @@ pub fn render(report: &RunReport, root: &Path, format: Format) -> String {
     }
 }
 
-/// 纯文本报告：一行结论、时间线（多端按真实先后）、失败摘要
+/// 纯文本报告：一行结论、时间线（多端按真实先后）、用例明细、失败摘要
 fn render_text(report: &RunReport) -> String {
     let mut out = vec![format!(
         "{} 个用例：{} 通过 · {} 失败{}",
@@ -163,6 +163,9 @@ fn render_text(report: &RunReport) -> String {
     out.push(String::new());
     out.push("时间线（按真实发生的先后）".into());
     out.push(crate::timeline::render_text(&report.results));
+    out.push(String::new());
+    out.push("用例明细".into());
+    out.push(detail_text(&report.results));
     let failures = report.failure_text();
     if !failures.is_empty() {
         out.push(String::new());
@@ -171,6 +174,80 @@ fn render_text(report: &RunReport) -> String {
     }
     out.push(String::new());
     out.join("\n")
+}
+
+/// 每个用例（含通过的）的明细：描述、请求与状态、全部检查项（含实际值）、错误
+fn detail_text(results: &[CaseReport]) -> String {
+    use crate::report::TestReport;
+    let mut lines: Vec<String> = vec![];
+    for c in results {
+        let mark = if c.skipped {
+            "⇣"
+        } else if c.passed {
+            "✔"
+        } else {
+            "✘"
+        };
+        lines.push(format!("{mark} {}（{}）", c.name, c.file));
+        if !c.description.is_empty() {
+            lines.push(format!("    场景: {}", c.description));
+        }
+        let ui = c.protocol.is_ui();
+        if ui {
+            let steps = c
+                .response
+                .as_ref()
+                .and_then(|r| r.evidence.as_ref())
+                .map_or(0, |e| e.steps.len());
+            lines.push(format!("    {steps} 步"));
+        } else if c.method != "-" {
+            let (method, url) = c
+                .request
+                .as_ref()
+                .map_or((&c.method, &c.url), |r| (&r.method, &r.url));
+            match &c.response {
+                Some(r) => {
+                    let status = if c.status_text.is_empty() {
+                        c.status.to_string()
+                    } else {
+                        c.status_text.clone()
+                    };
+                    lines.push(format!(
+                        "    {method} {url} → {status} · {}ms",
+                        r.duration_ms
+                    ));
+                }
+                None if !c.skipped => lines.push(format!("    {method} {url} → 没有收到响应")),
+                None => lines.push(format!("    {method} {url}")),
+            }
+        }
+        if let Some(e) = &c.error {
+            lines.push(format!("    错误: {e}"));
+        }
+        if c.tests.is_empty() {
+            lines.push("    （没有检查项）".into());
+        }
+        for TestReport {
+            expr,
+            pass,
+            detail,
+            actual,
+        } in &c.tests
+        {
+            if *pass {
+                match actual {
+                    Some(a) => lines.push(format!("    ✔ {expr}（实际 {a}）")),
+                    None => lines.push(format!("    ✔ {expr}")),
+                }
+            } else {
+                lines.push(format!("    ✘ {expr}"));
+                if let Some(d) = detail {
+                    lines.push(format!("      ↳ {d}"));
+                }
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// 汇总报告是按哪些集合取的（从记录的等价命令里读 `-c`）；空 = 全部
@@ -346,6 +423,51 @@ pub fn ago(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn case(v: serde_json::Value) -> CaseReport {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn detail_text_covers_skipped_legacy_and_ui_cases() {
+        let cases = vec![
+            // 旧记录：没有 request 快照，也没有 actual
+            case(serde_json::json!({
+                "file": "a.json", "name": "旧", "method": "GET", "url": "http://127.0.0.1/old",
+                "status": 200, "duration_ms": 5, "skipped": false, "passed": true,
+                "response": {"status": 200, "headers": [], "body": "", "duration_ms": 7},
+                "tests": [{"expr": "status = 200", "pass": true}]
+            })),
+            case(serde_json::json!({
+                "file": "b.json", "name": "跳过", "method": "GET", "url": "http://127.0.0.1/skip",
+                "status": 0, "duration_ms": 0, "skipped": true, "passed": false
+            })),
+            case(serde_json::json!({
+                "file": "c.json", "name": "页面", "method": "-", "url": "-", "protocol": "web",
+                "status": 200, "status_text": "完成", "duration_ms": 9, "skipped": false, "passed": true,
+                "response": {"status": 200, "headers": [], "body": "", "duration_ms": 9,
+                    "evidence": {"dir": "ev", "steps": [
+                        {"index": 1, "action": "click", "title": "点击", "status": "passed", "atMs": 0, "durationMs": 1},
+                        {"index": 2, "action": "expect", "title": "检查", "status": "passed", "atMs": 1, "durationMs": 1}]}},
+                "tests": [{"expr": "标题含「首页」", "pass": true, "actual": "首页"}]
+            })),
+        ];
+        let text = detail_text(&cases);
+        assert!(text.contains("✔ 旧（a.json）"), "{text}");
+        assert!(
+            text.contains("GET http://127.0.0.1/old → 200 · 7ms"),
+            "{text}"
+        );
+        assert!(text.contains("    ✔ status = 200\n"), "{text}");
+        assert!(text.contains("⇣ 跳过（b.json）"), "{text}");
+        assert!(
+            !text.contains("没有收到响应"),
+            "跳过的用例不是没收到响应：{text}"
+        );
+        assert!(text.contains("✔ 页面（c.json）\n    2 步"), "{text}");
+        assert!(text.contains("✔ 标题含「首页」（实际 首页）"), "{text}");
+        assert!(!text.contains("http://127.0.0.1/skip →"), "{text}");
+    }
 
     #[test]
     fn collection_names_are_normalized_and_listed() {
