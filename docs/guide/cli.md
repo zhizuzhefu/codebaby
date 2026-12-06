@@ -67,9 +67,9 @@ codebaby send collections/orders/01-创建订单.json --suggest   # 单发：完
 - `results[].request`：实际发出的请求 `{method, url, headers, body}`（变量已替换、pre 脚本和自动 Cookie 已生效）
 - `results[].tests[].actual`：声明式断言实际取到的值（通过的也有）
 - `results[].response`：响应快照（失败 ≤16000 字符、通过 ≤8000 字符；WebSocket / gRPC 带 `frames` 消息时间线）
-- 打码：所有报告和运行历史里的 Authorization / Cookie 等凭据、secret 变量的值都打码成 `****`；导出（`export` 的 html / json / text、`--report html`）和 `run --json-stream` 事件流还会按字段名（password、token 等）给请求体和响应体打码，`--report json` 标准输出和运行历史不按字段名打码。需要保留原始值的凭据，放进 secret 变量或环境变量里
+- 打码：Authorization / Cookie 等凭据（名字含 token、secret、password 等的请求头和 URL 参数也算）、secret 变量的值都打码成 `****`，8 个字符以上的凭据出现在报告别处（如登录响应体）也一并替换。范围：所有报告、运行历史（`history --json` 读出的旧记录也打码）、`--json-stream` 事件、`-o` 落盘的响应头、终端输出（结果表、`-v` 的 curl / 预览 / 日志）。导出（`export` 的 html / json / text、`--report html`）和 `run --json-stream` 事件流还会按字段名（password、token 等）给请求体、响应体和脚本日志打码，`--report json` 标准输出、运行历史和终端不按字段名打码。`codebaby send` 的单发结果不打码。需要保留原始值的凭据，放进 secret 变量或环境变量里
 - `compare`：与上次同环境运行对比 `{newFailures, fixed, stillFailing}`，先处理 `newFailures`
-- `-o out/`：每个用例的完整响应落盘 `out/**.resp.json`
+- `-o out/`：每个用例的完整响应落盘 `out/**.resp.json`（响应头按名字打码，响应体里出现的本用例请求凭据换成 `****`）
 
 ## 完整验证（交付结论）
 

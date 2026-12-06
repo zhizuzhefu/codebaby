@@ -38,7 +38,7 @@ fn text_export_lists_every_check() {
         "api/01-login.json",
         r#"{"name":"登录","description":"登录后拿到 token",
            "request":{"method":"POST","url":"{{baseUrl}}/login","headers":{"X-Case":"detail"},"body":{"json":{"name":"alice"}}},
-           "expect":{"status":200,"body":{"code":0,"data.uid":42}},"capture":{"token":"data.token"}}"#,
+           "expect":{"status":200,"body":{"code":0,"data.uid":42,"data.token":{"type":"string"}}},"capture":{"token":"data.token"}}"#,
     );
     let down = closed_port();
     write_case(
@@ -87,6 +87,11 @@ fn text_export_lists_every_check() {
     );
     assert!(sec.contains("错误: "), "{sec}");
     assert!(sec.contains("（没有检查项）"), "{sec}");
+    // 登录拿到的 token 出现在断言的实际值里（02-me 的请求头随后用到它）：导出时必须打码
+    assert!(
+        sec.contains("✔ body.data.token type \"string\"（实际 ****）"),
+        "{sec}"
+    );
     assert!(!text.contains("tok-0123456789abcdef"), "{text}");
 }
 
