@@ -9,6 +9,9 @@ pub struct TestCase {
     /// 用例名（缺省用文件名去扩展名）
     #[serde(default)]
     pub name: String,
+    /// 这个用例验证的场景（写给看报告的人，一两句话）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// 标签（与集合级标签合并，run --tag 过滤）
     #[serde(default)]
     pub tags: Vec<String>,

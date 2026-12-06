@@ -551,6 +551,7 @@ mod tests {
         crate::report::CaseReport {
             file: file.into(),
             name: file.into(),
+            description: String::new(),
             tags: vec![],
             method: "GET".into(),
             url: String::new(),

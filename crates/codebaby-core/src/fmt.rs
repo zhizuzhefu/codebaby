@@ -4,6 +4,7 @@
 pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
     let order = [
         "name",
+        "description",
         "tags",
         "skip",
         "expectStatus",
@@ -924,5 +925,30 @@ mod ui_alias_tests {
             assert_eq!(format_duration_ms(ms), text);
             assert_eq!(parse_duration_ms(text), Ok(ms), "{text} 要能读回来");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn description() {
+        // description 紧跟在 name 之后（规范顺序 name, description, tags, …）
+        let d = json!({"tags": ["a"], "description": "下单后库存减一", "request": {"method": "GET", "url": "u"}, "name": "x"});
+        let keys: Vec<String> = canonical_case(&d)
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, ["name", "description", "tags", "request"]);
+        // 空字符串被清理
+        let d = json!({"name": "x", "description": "", "request": {"method": "GET", "url": "u"}});
+        assert!(canonical_case(&d).get("description").is_none());
+        // 没写 description 的用例，前后一致
+        let d = json!({"name": "x", "request": {"method": "GET", "url": "u"}});
+        assert_eq!(canonical_case(&d), d);
     }
 }

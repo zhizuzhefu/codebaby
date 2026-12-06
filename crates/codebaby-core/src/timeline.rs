@@ -234,6 +234,7 @@ mod tests {
         CaseReport {
             file: format!("collections/10-api/{name}.json"),
             name: name.into(),
+            description: String::new(),
             tags: vec![],
             method: "POST".into(),
             url: "http://h/x".into(),

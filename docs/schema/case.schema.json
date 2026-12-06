@@ -8,6 +8,7 @@
   "required": [],
   "properties": {
     "name": { "type": "string", "description": "用例名（缺省用文件名去扩展名）" },
+    "description": { "type": "string", "description": "这个用例验证的场景（写给看报告的人，一两句话）" },
     "tags": {
       "type": "array",
       "items": { "type": "string" },

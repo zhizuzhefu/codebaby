@@ -117,7 +117,14 @@ fn schema_check(
                         }
                     )
                 }
-                None => format!("[{doc_name}] {text}"),
+                None => {
+                    let at = e.instance_path.to_string();
+                    if at.is_empty() {
+                        format!("[{doc_name}] {text}")
+                    } else {
+                        format!("[{doc_name}] {text}（位置 {at}）")
+                    }
+                }
             };
             issues.push(ValidationIssue {
                 fixable: false,
@@ -1578,6 +1585,38 @@ pub fn validate_file(path: &Path, env_name: &str) -> Result<Vec<ValidationIssue>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用例描述 description：字符串合法，类型错了报含字段名的错误
+    #[test]
+    fn description() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let check = |body: &str| -> Vec<String> {
+            let case = dir.path().join("collections/demo/09-desc.json");
+            std::fs::write(&case, body).unwrap();
+            validate_file(&case, "dev")
+                .unwrap()
+                .into_iter()
+                .map(|i| format!("{}: {}", i.rule, i.message))
+                .collect()
+        };
+        let req =
+            r#""request": {"method": "GET", "url": "{{baseUrl}}/x"}, "expect": {"status": 200}"#;
+        let ok = check(&format!(
+            r#"{{"name": "x", "description": "下单后库存减一", {req}}}"#
+        ));
+        assert!(ok.is_empty(), "{ok:?}");
+        let bad = check(&format!(r#"{{"name": "x", "description": 1, {req}}}"#));
+        assert!(
+            !bad.is_empty() && bad.iter().any(|m| m.contains("description")),
+            "{bad:?}"
+        );
+        // 非根级的 schema 错误带「（位置 …）」
+        assert!(
+            bad.iter().any(|m| m.ends_with("（位置 /description）")),
+            "{bad:?}"
+        );
+    }
 
     /// 界面用例里 ocr 与 attach 的写法检查
     #[test]

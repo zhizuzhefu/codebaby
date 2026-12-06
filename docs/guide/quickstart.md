@@ -21,6 +21,7 @@
 ```json case
 {
   "name": "登录",
+  "description": "正确的账号密码能登录并拿到 token",
   "request": {
     "method": "POST",
     "url": "{{baseUrl}}/auth/login",

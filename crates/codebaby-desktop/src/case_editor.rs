@@ -108,6 +108,8 @@ pub struct CaseEditor {
     error: Option<String>,
 
     name: Entity<InputState>,
+    /// 场景描述（进报告）
+    description: Entity<InputState>,
     /// 协议：决定请求页的界面（HTTP 方法 + URL / gRPC 地址 + 方法 + 消息 / WebSocket 地址 + 对话步骤）
     protocol: Protocol,
     protocol_select: Entity<SelectState<Vec<SharedString>>>,
@@ -210,6 +212,8 @@ fn code_editor(
 impl CaseEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("用例名（缺省为文件名）"));
+        let description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("这个用例验证的场景（进报告）"));
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("{{baseUrl}}/path"));
         let expect_status =
             cx.new(|cx| InputState::new(window, cx).placeholder("200 / 200, 201 / {{status}}"));
@@ -290,6 +294,7 @@ impl CaseEditor {
         let mut subs = vec![];
         for input in [
             &name,
+            &description,
             &url,
             &expect_status,
             &tags,
@@ -383,6 +388,7 @@ impl CaseEditor {
             inherited_headers: vec![],
             error: None,
             name,
+            description,
             protocol: Protocol::Http,
             protocol_select,
             grpc_target,
@@ -615,6 +621,7 @@ impl CaseEditor {
         self.data_mode = f.data_mode;
         for (input, value) in [
             (&self.name, &f.name),
+            (&self.description, &f.description),
             (&self.url, &f.url),
             (&self.expect_status, &f.status),
             (&self.tags, &f.tags),
@@ -710,6 +717,7 @@ impl CaseEditor {
             .collect();
         let form = CaseForm {
             name: input(&self.name),
+            description: input(&self.description),
             protocol: self.protocol,
             grpc: GrpcForm {
                 target: input(&self.grpc_target),
@@ -1014,6 +1022,12 @@ impl CaseEditor {
                     .gap_1()
                     .child(label("名称"))
                     .child(Input::new(&self.name).small()),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("场景描述"))
+                    .child(Input::new(&self.description).small()),
             )
             .map(|this| match self.protocol {
                 Protocol::Http => this.child(self.render_request_parts(cx).into_any_element()),

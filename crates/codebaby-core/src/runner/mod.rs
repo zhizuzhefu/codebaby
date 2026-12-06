@@ -153,6 +153,9 @@ pub fn is_binary(headers: &[(String, String)], body: &[u8]) -> bool {
 pub struct CaseResult {
     pub rel: String,
     pub name: String,
+    /// 用例的场景描述；setup / teardown 与配置错误的占位结果为空
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub tags: Vec<String>,
     /// HTTP 方法；gRPC 为 GRPC，WebSocket 为 WS
     pub method: String,
@@ -223,6 +226,7 @@ impl CaseResult {
         Self {
             rel: rel.to_string(),
             name: name.to_string(),
+            description: String::new(),
             tags: vec![],
             method: "-".into(),
             url: "-".into(),
@@ -871,6 +875,7 @@ impl Runner {
         CaseResult {
             rel: dc.rel.clone(),
             name: name.to_string(),
+            description: String::new(),
             tags: tags.to_vec(),
             method: "-".into(),
             url: "-".into(),
@@ -908,6 +913,7 @@ impl Runner {
         let mut result = CaseResult {
             rel: dc.rel.clone(),
             name: name.to_string(),
+            description: case.description.clone(),
             tags: tags.to_vec(),
             method: "-".into(),
             url: "-".into(),

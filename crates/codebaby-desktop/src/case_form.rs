@@ -497,6 +497,8 @@ pub struct BodyForm {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CaseForm {
     pub name: String,
+    /// 场景描述（进报告）
+    pub description: String,
     /// 由文件里写的是 request / grpc / ws 决定；编辑器顶部可切换
     pub protocol: Protocol,
     pub grpc: GrpcForm,
@@ -680,6 +682,7 @@ impl CaseForm {
         };
         CaseForm {
             name: text(d.get("name")),
+            description: text(d.get("description")),
             protocol,
             grpc,
             ws,
@@ -759,6 +762,14 @@ impl CaseForm {
             set(
                 obj,
                 "name",
+                (!n.is_empty()).then(|| Value::String(n.into())),
+            );
+        }
+        if self.description != was.description {
+            let n = self.description.trim();
+            set(
+                obj,
+                "description",
                 (!n.is_empty()).then(|| Value::String(n.into())),
             );
         }
@@ -1279,6 +1290,27 @@ mod tests {
         ]);
         assert!(docs.len() >= 25, "{}", docs.len());
         docs
+    }
+
+    /// 场景描述 description：读出、改了才写回、清空即删除；base 没有且表单没改时文档不变
+    #[test]
+    fn description_reads_and_writes_back() {
+        let base = json!({"name": "x", "description": "下单后库存减一", "request": {"method": "GET", "url": "{{baseUrl}}/x"}});
+        let mut f = CaseForm::from_doc(&base);
+        assert_eq!(f.description, "下单后库存减一");
+        assert_eq!(f.to_doc(&base).unwrap(), base);
+        f.description = "  登录后拿到 token ".into();
+        assert_eq!(f.to_doc(&base).unwrap()["description"], "登录后拿到 token");
+        f.description = "  ".into();
+        assert!(f.to_doc(&base).unwrap().get("description").is_none());
+
+        // base 不含 description：没改表单，文档不变；填写后写入
+        let plain = json!({"name": "x", "request": {"method": "GET", "url": "{{baseUrl}}/x"}});
+        let mut f = CaseForm::from_doc(&plain);
+        assert_eq!(f.description, "");
+        assert_eq!(f.to_doc(&plain).unwrap(), plain);
+        f.description = "新场景".into();
+        assert_eq!(f.to_doc(&plain).unwrap()["description"], "新场景");
     }
 
     /// 打开后不做任何修改就保存：文件一个字节都不变

@@ -21,6 +21,9 @@ pub struct TestReport {
 pub struct CaseReport {
     pub file: String,
     pub name: String,
+    /// 用例的场景描述；没写时为空，JSON 不输出
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
     pub method: String,
@@ -63,6 +66,7 @@ impl CaseReport {
         Self {
             file: r.rel.clone(),
             name: r.name.clone(),
+            description: r.description.clone(),
             tags: r.tags.clone(),
             method: r.method.clone(),
             url: r.url.clone(),
@@ -786,6 +790,7 @@ mod tests {
         CaseReport {
             file: format!("collections/{name}.json"),
             name: name.into(),
+            description: String::new(),
             tags: vec![],
             method: "GET".into(),
             url: url.into(),
