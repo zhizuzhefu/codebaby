@@ -1,6 +1,7 @@
 //! 认证：None（1）/ VNC 密码（2，DES 挑战应答）/ Apple Remote Desktop（30，DH 密钥交换 + AES 加密账号密码）。
 //!
 //! 只做计算，不碰网络：握手流程在 `lib.rs` 里，这里的函数都能用固定输入做单元测试。
+use crate::AuthFailed;
 use anyhow::{bail, Result};
 use num_bigint::BigUint;
 
@@ -96,15 +97,16 @@ pub fn choose(
         return Ok(SecurityType::None);
     }
     if offered.contains(&SecurityType::Ard) {
-        bail!("服务端要求 ARD 认证（macOS 屏幕共享）：需要填写 mac 上的登录账号（username）和密码（password）");
+        return Err(AuthFailed("服务端要求 ARD 认证（macOS 屏幕共享）：需要填写 mac 上的登录账号（username）和密码（password）".into()).into());
     }
     if offered.contains(&SecurityType::Vnc) {
-        bail!("服务端要求 VNC 密码：需要填写 password");
+        return Err(AuthFailed("服务端要求 VNC 密码：需要填写 password".into()).into());
     }
-    bail!(
+    Err(AuthFailed(format!(
         "服务端提供的认证方式都不支持：{}（支持 None / VNC 密码 / ARD）",
         names()
-    )
+    ))
+    .into())
 }
 
 /// VNC 密码认证：密码取前 8 个字节（不足补 0），每个字节按位反转作为 DES 密钥，加密 16 字节挑战

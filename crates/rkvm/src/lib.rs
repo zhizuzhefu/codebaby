@@ -18,6 +18,31 @@ pub mod mock;
 
 use anyhow::{anyhow, bail, Context, Result};
 pub use auth::{Credentials, SecurityType};
+
+/// 认证失败：密码 / 账号不对、服务端要求密码却没给、服务端提供的认证方式都不支持。
+/// 上层用 `err.downcast_ref::<AuthFailed>()` 识别；`Display` 就是原来的报错文字
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthFailed(pub String);
+
+impl std::fmt::Display for AuthFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AuthFailed {}
+
+/// 等待超时：第一帧画面、画面更新、剪贴板回复。上层用 `err.downcast_ref::<TimedOut>()` 识别；`Display` 就是原来的报错文字
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedOut(pub String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -293,6 +318,18 @@ fn negotiate_version(s: &mut TcpStream, apple: bool) -> Result<(String, (u8, u8)
     Ok((text[4..11].to_string(), proto, apple))
 }
 
+/// 错误链上有没有读 / 写超时的 io 错误
+fn io_timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+    })
+}
+
 /// 认证：返回服务端提供的类型与实际使用的类型
 fn authenticate(
     s: &mut TcpStream,
@@ -352,9 +389,16 @@ fn authenticate(
     }
     // SecurityResult：3.8 一律有；3.3 / 3.7 只在非 None 时有
     if proto.1 >= 8 || chosen != SecurityType::None {
-        let r = read_u32(s).context(
-            "读取认证结果失败（服务端断开了连接：账号密码不对，或者这个账号没有屏幕共享权限）",
-        )?;
+        const READ_FAILED: &str =
+            "读取认证结果失败（服务端断开了连接：账号密码不对，或者这个账号没有屏幕共享权限）";
+        let r = read_u32(s).map_err(|e| {
+            // 读超时不是认证失败：交给上层按超时处理
+            if io_timed_out(&e) {
+                e.context(TimedOut(READ_FAILED.into()))
+            } else {
+                e.context(AuthFailed(READ_FAILED.into()))
+            }
+        })?;
         if r != 0 {
             // 3.889 失败时只有结果字，没有原因文字
             let reason = if proto.1 >= 8 && !apple {
@@ -367,14 +411,14 @@ fn authenticate(
                 SecurityType::Vnc => "：检查 VNC 密码",
                 _ => "",
             };
-            bail!(
+            return Err(anyhow::Error::new(AuthFailed(format!(
                 "认证失败{}{hint}",
                 if reason.is_empty() {
                     String::new()
                 } else {
                     format!("（{reason}）")
                 }
-            );
+            ))));
         }
     }
     Ok((offered, chosen))
@@ -521,7 +565,10 @@ impl Client {
             .wait_for(opts.timeout, |st| (st.pictures > 0).then_some(()))?
             .is_none()
         {
-            bail!("等待第一帧画面超时（{} ms）", opts.timeout.as_millis());
+            return Err(anyhow::Error::new(TimedOut(format!(
+                "等待第一帧画面超时（{} ms）",
+                opts.timeout.as_millis()
+            ))));
         }
         Ok(client)
     }
@@ -583,7 +630,10 @@ impl Client {
             }
             let now = Instant::now();
             if now >= deadline {
-                bail!("{} ms 内画面没有更新", timeout.as_millis());
+                return Err(anyhow::Error::new(TimedOut(format!(
+                    "{} ms 内画面没有更新",
+                    timeout.as_millis()
+                ))));
             }
             st = self
                 .shared
@@ -959,7 +1009,10 @@ impl Client {
         })? {
             Some(Ok(text)) => Ok(text),
             Some(Err(e)) => bail!("读远端剪贴板失败：{e}"),
-            None => bail!("{} ms 内远端没有回复剪贴板内容", timeout.as_millis()),
+            None => Err(anyhow::Error::new(TimedOut(format!(
+                "{} ms 内远端没有回复剪贴板内容",
+                timeout.as_millis()
+            )))),
         }
     }
 

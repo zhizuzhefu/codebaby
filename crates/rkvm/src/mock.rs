@@ -10,6 +10,7 @@ use crate::apple;
 use flate2::{Compress, Compression, FlushCompress};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,8 @@ pub struct MockConfig {
     pub input_sources: Vec<String>,
     /// 苹果扩展：远端剪贴板的初始内容
     pub pasteboard: String,
+    /// 要求 VNC 密码认证（只提供类型 2）；None = 无认证。密码错了回 SecurityResult 失败和原因「认证失败」后关连接
+    pub password: Option<String>,
 }
 
 impl Default for MockConfig {
@@ -66,6 +69,7 @@ impl Default for MockConfig {
             apple: false,
             input_sources: vec![],
             pasteboard: String::new(),
+            password: None,
         }
     }
 }
@@ -90,6 +94,8 @@ pub struct MockServer {
     reactions: Arc<Mutex<Vec<Instant>>>,
     /// 远端（模拟）的当前输入法与剪贴板，所有连接共用
     remote: Arc<Mutex<Remote>>,
+    /// 累计 accept 的连接数
+    connections: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -108,9 +114,12 @@ impl MockServer {
             sources: cfg.input_sources.clone(),
             pasteboard: cfg.pasteboard.clone(),
         }));
+        let connections = Arc::new(AtomicUsize::new(0));
         let (ev, re, rm) = (events.clone(), reactions.clone(), remote.clone());
+        let count = connections.clone();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
                 let (cfg, ev, re, rm) = (cfg.clone(), ev.clone(), re.clone(), rm.clone());
                 std::thread::spawn(move || {
                     let _ = serve(s, &cfg, &ev, &re, &rm);
@@ -122,7 +131,13 @@ impl MockServer {
             events,
             reactions,
             remote,
+            connections,
         }
+    }
+
+    /// 到目前为止 accept 的连接数
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// 到目前为止收到的消息
@@ -260,8 +275,30 @@ fn serve(
         b"RFB 003.008\n"
     })?;
     read_exact(&mut s, 12)?;
-    s.write_all(&[1, 1])?;
-    read_exact(&mut s, 1)?;
+    match &cfg.password {
+        None => {
+            s.write_all(&[1, 1])?;
+            read_exact(&mut s, 1)?;
+        }
+        Some(pw) => {
+            // 只提供 VNC 密码认证：固定挑战，校验 DES 应答
+            s.write_all(&[1, 2])?;
+            read_exact(&mut s, 1)?;
+            let challenge: [u8; 16] = *b"mock-challenge!!";
+            s.write_all(&challenge)?;
+            let got = read_exact(&mut s, 16)?;
+            if got != crate::auth::vnc_response(pw, &challenge) {
+                s.write_all(&1u32.to_be_bytes())?;
+                // 3.889（苹果）失败时只有结果字，没有原因文字
+                if !cfg.apple {
+                    let reason = "认证失败";
+                    s.write_all(&(reason.len() as u32).to_be_bytes())?;
+                    s.write_all(reason.as_bytes())?;
+                }
+                return Ok(());
+            }
+        }
+    }
     s.write_all(&0u32.to_be_bytes())?;
     let init = read_exact(&mut s, 1)?[0];
     let mut name = vec![];

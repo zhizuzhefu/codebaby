@@ -687,3 +687,84 @@ fn ascii_under_an_input_method_without_a_keyboard_layout_explains() {
     // 没打出任何字
     assert!(!m.keys_down().contains(&('a' as u32)));
 }
+
+#[test]
+fn mock_password_accepts_right_and_types_the_failure_of_wrong_or_missing() {
+    use crate::mock::{MockConfig, MockServer};
+    let m = MockServer::start(MockConfig {
+        password: Some("pw-0123456789".into()),
+        ..Default::default()
+    });
+    // 正确密码：连得上，并且真的用了 VNC 密码认证
+    let c = Client::connect(&m.addr, &opts(None, Some("pw-0123456789"))).unwrap();
+    assert_eq!(c.info().security, SecurityType::Vnc);
+    // 错误密码：AuthFailed，文字里有「认证失败」，不回显任何密码
+    let err = Client::connect(&m.addr, &opts(None, Some("wrong-0123456789")))
+        .err()
+        .unwrap();
+    let af = err.downcast_ref::<AuthFailed>().expect("应该是 AuthFailed");
+    assert!(af.to_string().contains("认证失败"), "{af}");
+    let all = format!("{err:#}");
+    assert!(
+        !all.contains("wrong-0123456789") && !all.contains("pw-0123456789"),
+        "{all}"
+    );
+    // 没给密码：同样是 AuthFailed
+    let err = Client::connect(&m.addr, &opts(None, None)).err().unwrap();
+    let af = err.downcast_ref::<AuthFailed>().expect("应该是 AuthFailed");
+    assert!(af.to_string().contains("需要填写 password"), "{af}");
+}
+
+#[test]
+fn silent_server_times_out_with_a_recognizable_error() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    // 只 accept、不说话
+    let hold = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        drop(s);
+    });
+    let o = Options {
+        timeout: Duration::from_millis(500),
+        ..opts(None, None)
+    };
+    let t = Instant::now();
+    let err = Client::connect(&addr, &o).err().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let by_type = err.downcast_ref::<TimedOut>().is_some();
+    let by_io = err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+    });
+    assert!(by_type || by_io, "{err:#}");
+    hold.join().unwrap();
+}
+
+#[test]
+fn waiting_timeouts_are_typed_but_keep_their_text() {
+    use crate::mock::{MockConfig, MockServer};
+    let m = MockServer::start(MockConfig::default());
+    let c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    // 画面不会再变：等不到更新
+    let err = c
+        .wait_update(c.seq(), Duration::from_millis(200))
+        .unwrap_err();
+    assert!(err.downcast_ref::<TimedOut>().is_some(), "{err:#}");
+    assert_eq!(err.to_string(), "200 ms 内画面没有更新");
+}
+
+#[test]
+fn mock_counts_connections() {
+    use crate::mock::{MockConfig, MockServer};
+    let m = MockServer::start(MockConfig::default());
+    assert_eq!(m.connections(), 0);
+    let _a = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    let _b = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    let _c = Client::connect(&m.addr, &opts(None, None)).unwrap();
+    assert_eq!(m.connections(), 3);
+}
