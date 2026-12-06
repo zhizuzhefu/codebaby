@@ -265,14 +265,11 @@ fn streams_and_files_are_masked() {
     assert!(!stdout.contains(SESSION), "{stdout}");
 }
 
-#[test]
-fn legacy_history_is_masked_on_export() {
-    let dir = TempDir::new().unwrap();
-    let d = dir.path();
+/// 旧版本写下的、没打码的历史记录：没有 request，curl 和 URL 里是原文凭据，响应体回显了 token
+fn write_legacy_record(d: &Path) {
     write_project(d, 9, "");
     let runs = d.join(".codebaby/runs");
     std::fs::create_dir_all(&runs).unwrap();
-    // 旧版本写下的、没打码的记录：没有 request，curl 里是原文 Authorization
     let rec = serde_json::json!({
         "$schema": "codebaby/run@1",
         "meta": {"id": "1700000000000-cli-1", "source": "cli", "command": "codebaby run", "env": "dev",
@@ -293,6 +290,13 @@ fn legacy_history_is_masked_on_export() {
         serde_json::to_vec_pretty(&rec).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn legacy_history_is_masked_on_export() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_legacy_record(d);
     let json = export(d, &["1700000000000-cli-1", "-f", "json"], "o.json");
     assert!(!json.contains(TOKEN), "{json}");
     assert!(!json.contains("abcdefgh123"), "{json}");
@@ -435,4 +439,30 @@ fn field_names_masked_only_on_export() {
             assert!(!body.contains(s), "{name} 含 {s}");
         }
     }
+}
+
+#[test]
+fn history_json_masks_legacy_records() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_legacy_record(d);
+    let out = run_cli(&["history", "--json"], d);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(!text.contains("abcdefgh123"), "{text}");
+    let h: Value = serde_json::from_str(&text).unwrap();
+    let c = &h[0]["results"][0];
+    assert!(
+        c["curl"]
+            .as_str()
+            .unwrap()
+            .contains("-H 'Authorization: Bearer ****'"),
+        "{c:#}"
+    );
+    assert_eq!(c["url"], "http://127.0.0.1:9/me?access_token=****&page=2");
+    // 只做凭据打码，不做字段名打码；其余字段原样
+    assert_eq!(c["response"]["body"], r#"{"auth":"Bearer ****","uid":42}"#);
+    assert_eq!(h[0]["meta"]["id"], "1700000000000-cli-1");
+    assert_eq!(c["tests"][0]["expr"], "status = 200");
 }

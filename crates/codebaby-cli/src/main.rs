@@ -1159,7 +1159,15 @@ fn cmd_history(limit: usize, json: bool) -> u8 {
     };
     let entries: Vec<history::RunEntry> = history::list(&root).into_iter().take(limit).collect();
     if json {
-        let reports: Vec<&report::RunReport> = entries.iter().map(|e| &e.report).collect();
+        // 旧版本写下的记录可能没打码：输出前按凭据规则打码（与写历史同一入口，不做字段名打码；对已打码的记录幂等）
+        let reports: Vec<report::RunReport> = entries
+            .iter()
+            .map(|e| {
+                let mut r = e.report.clone();
+                codebaby_core::mask::mask_report(&mut r);
+                r
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&reports).unwrap_or_default()
