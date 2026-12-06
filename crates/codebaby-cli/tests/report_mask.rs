@@ -337,6 +337,7 @@ fn field_names_masked_only_on_export() {
         d,
         "auth/01-signin.json",
         r#"{"name":"登录","request":{"method":"POST","url":"{{baseUrl}}/signin","body":{"json":{"username":"u1","password":"pw-123456"}}},
+           "post":"log('登录返回 ' + JSON.stringify(res.json()))",
            "expect":{"status":200,"body":{"data.accessToken":{"type":"string"},"data.tokenType":"Bearer"}}}"#,
     );
     let out = run_cli(&["run", "collections/auth", "--report", "json"], d);
@@ -354,10 +355,32 @@ fn field_names_masked_only_on_export() {
         assert!(t.contains("at-0123456789abcdef"), "历史不做字段名打码");
     }
 
-    // 事件流同样做字段名打码
+    // 事件流同样做字段名打码：caseFinished（请求体、响应体、断言、日志）、log、runFinished
     let stream = run_cli(&["run", "collections/auth", "--json-stream"], d);
     let stream = String::from_utf8_lossy(&stream.stdout).to_string();
-    assert!(stream.contains("\"caseFinished\""), "{stream}");
+    let events: Vec<Value> = stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |kind: &str| -> Vec<&Value> { events.iter().filter(|e| e["event"] == kind).collect() };
+    let masked_body = r#"{"data":{"accessToken":"****","tokenType":"Bearer","expires_in":3600,"profile":{"password":"****"},"items":[{"secret":"****"}]}}"#;
+    let masked_log = format!("登录返回 {masked_body}");
+    let finished = &of("caseFinished")[0]["result"];
+    // 未打码部分逐字节不变
+    assert_eq!(finished["response"]["body"], masked_body, "{finished:#}");
+    assert_eq!(
+        finished["request"]["body"],
+        r#"{"username":"u1","password":"****"}"#
+    );
+    assert_eq!(finished["logs"][0], masked_log.as_str());
+    assert_eq!(
+        test_of(finished, r#"body.data.accessToken type "string""#)["actual"],
+        "****"
+    );
+    assert_eq!(of("log")[0]["line"], masked_log.as_str());
+    let run_finished = &of("runFinished")[0]["report"]["results"][0];
+    assert_eq!(run_finished["response"]["body"], masked_body);
+    assert_eq!(run_finished["logs"][0], masked_log.as_str());
     for s in [
         "at-0123456789abcdef",
         "p@ss-word",

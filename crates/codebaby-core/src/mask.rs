@@ -9,6 +9,7 @@
 //!
 //! 所有函数都是纯函数，且幂等：打两次与打一次结果相同。
 use crate::report::{CaseReport, RunReport, TestReport};
+use crate::runner::RunEvent;
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
@@ -458,6 +459,33 @@ pub fn mask_case_fields(c: &mut CaseReport) {
         }
     }
     c.tests.iter_mut().for_each(mask_body_check);
+    c.logs.iter_mut().for_each(|l| *l = mask_fields_in_log(l));
+}
+
+/// 一行脚本日志的字段名打码：日志常带前缀（`登录返回 {…}`），所以在整行文本上找 JSON 键值，其余字节原样
+pub fn mask_fields_in_log(line: &str) -> String {
+    mask_json_fields(line)
+}
+
+/// `--json-stream` 的一条事件：与导出同一套字段名打码（凭据的基础层打码在构造报告时已经做过）。
+/// 带请求 / 响应 / 日志数据的事件返回打码后的副本；其余事件（开始、步骤、界面步骤、循环进度、提示）
+/// 不带请求体和响应体，返回 None，按原样输出
+pub fn mask_event_fields(ev: &RunEvent) -> Option<RunEvent> {
+    match ev {
+        RunEvent::CaseFinished { result } => {
+            let mut result = result.clone();
+            mask_case_fields(&mut result);
+            Some(RunEvent::CaseFinished { result })
+        }
+        RunEvent::RunFinished { report } => Some(RunEvent::RunFinished {
+            report: mask_for_export(report),
+        }),
+        RunEvent::Log { file, line } => Some(RunEvent::Log {
+            file: file.clone(),
+            line: mask_fields_in_log(line),
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -951,6 +979,57 @@ mod tests {
             !text.contains("at-0123456789abcdef") && !text.contains("pw-123456"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn field_masking_of_stream_events() {
+        let mut c = case("signin");
+        c.response = Some(response(
+            &[],
+            r#"{"accessToken":"at-1","n":1.0,"big":12345678901234567890}"#,
+        ));
+        c.logs = vec![r#"登录返回 {"accessToken":"at-1","uid":7}"#.into()];
+        let Some(RunEvent::CaseFinished { result }) =
+            mask_event_fields(&RunEvent::CaseFinished { result: c.clone() })
+        else {
+            panic!("caseFinished 应打码")
+        };
+        assert_eq!(
+            result.response.as_ref().unwrap().body,
+            r#"{"accessToken":"****","n":1.0,"big":12345678901234567890}"#
+        );
+        assert_eq!(
+            result.logs,
+            vec![r#"登录返回 {"accessToken":"****","uid":7}"#.to_string()]
+        );
+        let Some(RunEvent::RunFinished { report: r }) = mask_event_fields(&RunEvent::RunFinished {
+            report: report(vec![c]),
+        }) else {
+            panic!("runFinished 应打码")
+        };
+        assert_eq!(
+            r.results[0].response.as_ref().unwrap().body,
+            result.response.unwrap().body
+        );
+        let Some(RunEvent::Log { line, .. }) = mask_event_fields(&RunEvent::Log {
+            file: "a.json".into(),
+            line: r#"{"password":"pw","a":1}"#.into(),
+        }) else {
+            panic!("log 应打码")
+        };
+        assert_eq!(line, r#"{"password":"****","a":1}"#);
+        // 不带请求 / 响应数据的事件原样输出
+        for ev in [
+            RunEvent::CaseStarted {
+                file: "a".into(),
+                name: "b".into(),
+            },
+            RunEvent::Notice {
+                message: r#"{"token":"x"}"#.into(),
+            },
+        ] {
+            assert!(mask_event_fields(&ev).is_none());
+        }
     }
 
     #[test]

@@ -52,20 +52,10 @@ pub(crate) fn check_report_format(fmt: &str) -> Result<(), String> {
 pub(crate) fn json_stream_hook() -> runner::EventHook {
     Arc::new(|ev: &runner::RunEvent| {
         use std::io::Write;
-        let line = match ev {
-            // 事件流与导出一样按字段名给请求体 / 响应体打码（凭据已在构造报告时打过码）：
-            // caseFinished 逐个实时发出，等不到后面的用例用上登录拿到的 token
-            runner::RunEvent::CaseFinished { result } => {
-                let mut result = result.clone();
-                codebaby_core::mask::mask_case_fields(&mut result);
-                serde_json::to_string(&runner::RunEvent::CaseFinished { result })
-            }
-            runner::RunEvent::RunFinished { report } => {
-                serde_json::to_string(&runner::RunEvent::RunFinished {
-                    report: codebaby_core::mask::mask_for_export(report),
-                })
-            }
-            _ => serde_json::to_string(ev),
+        // 事件流与导出同一套字段名打码（caseFinished 逐个实时发出，等不到后面的用例用上登录拿到的 token）
+        let line = match codebaby_core::mask::mask_event_fields(ev) {
+            Some(masked) => serde_json::to_string(&masked),
+            None => serde_json::to_string(ev),
         }
         .unwrap_or_default();
         let mut out = std::io::stdout().lock();
