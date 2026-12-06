@@ -14,6 +14,7 @@ use super::proxy::ProxyPolicy;
 use super::ui::{Actionable, Artifact, Element, PageInfo, Shot, UiDriver};
 use crate::config::ui::{VncAuth, VncHost, VncKeyboard};
 use crate::config::{Locator, UiKind};
+use crate::vnc::{tag, VncError, VncErrorKind};
 use anyhow::{anyhow, bail, Context, Result};
 use rkvm::keysym;
 pub use rkvm::keysym::Keyboard;
@@ -60,7 +61,10 @@ impl Target {
     ) -> Result<Target> {
         let host = host.trim();
         if host.is_empty() {
-            bail!("vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]");
+            return Err(tag(
+                VncErrorKind::Usage,
+                "vnc.host 不能为空：写 codebaby.json 里 vnc.hosts 的名字，或 主机[:端口]",
+            ));
         }
         let opt = |o: &Option<String>| {
             o.as_ref()
@@ -69,11 +73,12 @@ impl Target {
         };
         if let Some(h) = hosts.get(host) {
             let (u, p) = (opt(&h.username_env), opt(&h.password_env));
+            let usage = |e: anyhow::Error| tag(VncErrorKind::Usage, format!("{e:#}"));
             if let Some(n) = &u {
-                check_env_name(&format!("vnc.hosts.{host}.usernameEnv"), n)?;
+                check_env_name(&format!("vnc.hosts.{host}.usernameEnv"), n).map_err(usage)?;
             }
             if let Some(n) = &p {
-                check_env_name(&format!("vnc.hosts.{host}.passwordEnv"), n)?;
+                check_env_name(&format!("vnc.hosts.{host}.passwordEnv"), n).map_err(usage)?;
             }
             return Ok(Target {
                 name: host.to_string(),
@@ -87,10 +92,13 @@ impl Target {
         }
         if !hosts.is_empty() && !host.contains(['.', ':']) && host != "localhost" {
             let names: Vec<&str> = hosts.keys().map(|s| s.as_str()).collect();
-            bail!(
-                "codebaby.json 的 vnc.hosts 里没有「{host}」：已配置 {}",
-                names.join(" / ")
-            );
+            return Err(tag(
+                VncErrorKind::Usage,
+                format!(
+                    "codebaby.json 的 vnc.hosts 里没有「{host}」：已配置 {}",
+                    names.join(" / ")
+                ),
+            ));
         }
         Ok(Target {
             name: host.to_string(),
@@ -106,7 +114,7 @@ impl Target {
         let Some(n) = name else { return Ok(None) };
         match std::env::var(n).ok().filter(|v| !v.is_empty()).or_else(|| login_shell_env(n)) {
             Some(v) => Ok(Some(v)),
-            None if self.required => bail!("环境变量 {n} 没有设置（远程桌面 {} 的{what}）：在 ~/.zshenv 里写 export {n}=…，再重新打开终端；codebaby 不保存账号密码", self.name),
+            None if self.required => Err(tag(VncErrorKind::Auth, format!("环境变量 {n} 没有设置（远程桌面 {} 的{what}）：在 ~/.zshenv 里写 export {n}=…，再重新打开终端；codebaby 不保存账号密码", self.name))),
             None => Ok(None),
         }
     }
@@ -221,7 +229,8 @@ impl Remote {
         }
         if self.client.is_none() {
             let opts = self.target.options(self.timeout)?;
-            let (host, port) = rkvm::parse_addr(&self.target.address)?;
+            let (host, port) = rkvm::parse_addr(&self.target.address)
+                .map_err(|e| tag(VncErrorKind::Usage, format!("{e:#}")))?;
             let label = format!("{host}:{port}");
             let route = self.proxy.route(&host, false);
             self.via = route
@@ -230,13 +239,20 @@ impl Remote {
                 .unwrap_or_else(|| "直连".into());
             let stream = super::proxy::connect(&self.proxy, &host, port, false, self.timeout)
                 .with_context(|| {
-                    format!(
-                        "连接远程桌面 {label} 失败（{}；远端没开屏幕共享 / VNC，或网络不通）",
-                        self.via
+                    VncError::new(
+                        VncErrorKind::Connect,
+                        format!(
+                            "连接远程桌面 {label} 失败（{}；远端没开屏幕共享 / VNC，或网络不通）",
+                            self.via
+                        ),
                     )
                 })?;
-            let c = Client::connect_stream(stream, &label, &opts)
-                .with_context(|| format!("连接远程桌面 {} 失败", self.target.address))?;
+            let c = Client::connect_stream(stream, &label, &opts).with_context(|| {
+                VncError::new(
+                    VncErrorKind::Connect,
+                    format!("连接远程桌面 {} 失败", self.target.address),
+                )
+            })?;
             self.keyboard = match self.target.keyboard {
                 Some(VncKeyboard::Mac) => Keyboard::Mac,
                 Some(VncKeyboard::Pc) => Keyboard::Pc,

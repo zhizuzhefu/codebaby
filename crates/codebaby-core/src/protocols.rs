@@ -40,7 +40,7 @@ pub fn default_proxy(root: Option<&Path>) -> Result<crate::engine::proxy::ProxyP
     }
 }
 
-fn project(root: &Path) -> crate::config::Project {
+pub(crate) fn project(root: &Path) -> crate::config::Project {
     crate::runner::discover::project_file(root)
         .and_then(|p| crate::config::load_strict(&p).ok())
         .unwrap_or_default()
@@ -101,19 +101,30 @@ pub fn grpc_describe(
 // 界面快照：列出页面 / 界面上的元素和可直接粘贴的定位（CLI `web snapshot` / `android snapshot` / `desktop snapshot`、Desktop 步骤编辑器共用）
 // ---------------------------------------------------------------------------------------------
 
+/// 元素在截图上的位置（帧缓冲像素，已除以截图缩放）；只有 OCR 识别出来的元素有
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SnapRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
 /// 快照里的一个元素
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SnapElement {
     /// 中文角色名：按钮 / 链接 / 输入框…
     pub kind: String,
     pub name: String,
     /// 可直接粘贴进步骤的定位
     pub locator: serde_json::Value,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<SnapRect>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UiSnapshot {
     /// Web：地址；Android：包名；Mac 桌面：应用名称
     pub location: String,
@@ -165,19 +176,13 @@ fn snapshot_shot(
             row: None,
         };
         let hits = ocr_match::search(&frame, &q);
-        let mut loc = serde_json::json!({ "ocr": l.text });
         // 同样的文字在屏幕上出现多次：按阅读顺序加 nth，写进步骤能定位到这一处
-        if hits.len() > 1 {
-            if let Some(k) = hits.iter().position(|h| h.line == i) {
-                loc["nth"] = serde_json::json!(k);
-            }
-        }
-        elements.push(SnapElement {
-            kind: "文字(OCR)".into(),
-            name: l.text.clone(),
-            locator: loc,
-            states: vec![format!("置信度 {:.2}", l.confidence)],
-        });
+        let nth = if hits.len() > 1 {
+            hits.iter().position(|h| h.line == i)
+        } else {
+            None
+        };
+        elements.push(ocr_element(l, scale, nth));
         marks.push(eui::Mark {
             rect: eui::Rect {
                 x: l.rect.x / scale,
@@ -193,6 +198,27 @@ fn snapshot_shot(
     let f = file("jpg");
     crate::fsx::write(&f, &jpg)?;
     Ok(Some(f))
+}
+
+/// OCR 识别出的一行文字 → 快照元素（含可直接粘贴的 `ocr` 定位；`rect` 是帧缓冲像素，已除以截图 scale）
+pub fn ocr_element(line: &crate::engine::ocr::Line, scale: f64, nth: Option<usize>) -> SnapElement {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let mut loc = serde_json::json!({ "ocr": line.text });
+    if let Some(k) = nth {
+        loc["nth"] = serde_json::json!(k);
+    }
+    SnapElement {
+        kind: "文字(OCR)".into(),
+        name: line.text.clone(),
+        locator: loc,
+        states: vec![format!("置信度 {:.2}", line.confidence)],
+        rect: Some(SnapRect {
+            x: line.rect.x / scale,
+            y: line.rect.y / scale,
+            w: line.rect.w / scale,
+            h: line.rect.h / scale,
+        }),
+    }
 }
 
 fn snapshot_dir(root: Option<&Path>) -> std::path::PathBuf {
@@ -271,6 +297,7 @@ pub fn web_snapshot(
                 name,
                 locator: loc,
                 states,
+                rect: None,
             }
         })
         .collect();
@@ -389,6 +416,7 @@ pub fn android_snapshot(root: Option<&Path>, ocr: bool) -> Result<UiSnapshot> {
             name,
             locator: loc,
             states,
+            rect: None,
         });
     }
     let shot = snapshot_shot(root, &project, &mut dev, ocr, &mut elements)?;
@@ -521,6 +549,7 @@ pub fn desktop_snapshot(
             name: shown,
             locator: loc,
             states,
+            rect: None,
         });
     }
     let shot = snapshot_shot(root, &project, &mut a, ocr, &mut elements)?;
@@ -553,7 +582,10 @@ pub fn vnc_target(
         .into_iter()
         .next()
     {
-        anyhow::bail!("远程桌面 {host} 的地址里变量 {lo} 没有值");
+        return Err(crate::vnc::tag(
+            crate::vnc::VncErrorKind::Usage,
+            format!("远程桌面 {host} 的地址里变量 {lo} 没有值"),
+        ));
     }
     Ok(t)
 }
@@ -576,12 +608,25 @@ pub fn vnc_probe(
     crate::engine::rkvm::Probe,
     std::path::PathBuf,
 )> {
+    vnc_probe_with(root, env, host, VNC_TIMEOUT)
+}
+
+/// 起点写死的连接超时
+const VNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 同 [`vnc_probe`]，超时由调用方指定
+pub fn vnc_probe_with(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+    timeout: std::time::Duration,
+) -> Result<(
+    crate::engine::rkvm::Target,
+    crate::engine::rkvm::Probe,
+    std::path::PathBuf,
+)> {
     let t = vnc_target(root, env, host)?;
-    let p = crate::engine::rkvm::probe(
-        &t,
-        &vnc_proxy(root, env)?,
-        std::time::Duration::from_secs(15),
-    )?;
+    let p = crate::engine::rkvm::probe(&t, &vnc_proxy(root, env)?, timeout)?;
     let dir = snapshot_dir(root);
     let _ = std::fs::create_dir_all(&dir);
     let f = dir.join(format!("vnc-{}.png", crate::history::now_ms()));
@@ -589,18 +634,40 @@ pub fn vnc_probe(
     Ok((t, p, f))
 }
 
-/// 远端屏幕快照：整屏截图 + （ocr 时）识别到的文字与可直接粘贴的 `ocr` 定位
-pub fn vnc_snapshot(root: Option<&Path>, env: &str, host: &str, ocr: bool) -> Result<UiSnapshot> {
+/// 解析目标、按项目代理规则连上远端并认证（会话进程与直连命令共用）
+pub fn vnc_remote(
+    root: Option<&Path>,
+    env: &str,
+    host: &str,
+    timeout: std::time::Duration,
+) -> Result<crate::engine::rkvm::Remote> {
     use crate::engine::ui::UiDriver;
     let project = root.map(project).unwrap_or_default();
+    crate::engine::ocr::set_languages(project.ocr.languages.clone());
     let t = vnc_target(root, env, host)?;
-    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
-        .with_proxy(vnc_proxy(root, env)?);
+    let mut r = crate::engine::rkvm::Remote::new(t, timeout).with_proxy(vnc_proxy(root, env)?);
     r.attach()?;
+    Ok(r)
+}
+
+/// 远端屏幕快照：整屏截图 + （ocr 时）识别到的文字与可直接粘贴的 `ocr` 定位
+pub fn vnc_snapshot(root: Option<&Path>, env: &str, host: &str, ocr: bool) -> Result<UiSnapshot> {
+    let mut r = vnc_remote(root, env, host, VNC_TIMEOUT)?;
+    vnc_snapshot_on(&mut r, root, ocr)
+}
+
+/// 在已连上的远端上取快照
+pub fn vnc_snapshot_on(
+    r: &mut crate::engine::rkvm::Remote,
+    root: Option<&Path>,
+    ocr: bool,
+) -> Result<UiSnapshot> {
+    use crate::engine::ui::UiDriver;
+    let project = root.map(project).unwrap_or_default();
     r.settle(std::time::Duration::from_secs(3));
     let info = r.page()?;
     let mut elements = vec![];
-    let shot = snapshot_shot(root, &project, &mut r, ocr, &mut elements)?;
+    let shot = snapshot_shot(root, &project, r, ocr, &mut elements)?;
     Ok(UiSnapshot {
         location: info.location,
         title: info.title,
@@ -609,8 +676,33 @@ pub fn vnc_snapshot(root: Option<&Path>, env: &str, host: &str, ocr: bool) -> Re
     })
 }
 
+/// 动作之后读屏：OCR 一次，返回 (屏幕文字快照, 缺省原因)。OCR 不可用（非 macOS）或识别失败时快照为 None、原因写明，不报错
+pub fn vnc_screen_on(
+    r: &mut crate::engine::rkvm::Remote,
+    root: Option<&Path>,
+    project: &crate::config::Project,
+) -> (Option<UiSnapshot>, Option<String>) {
+    use crate::engine::ui::UiDriver;
+    let mut go = || -> Result<UiSnapshot> {
+        let info = r.page()?;
+        let mut elements = vec![];
+        let shot = snapshot_shot(root, project, r, true, &mut elements)?;
+        Ok(UiSnapshot {
+            location: info.location,
+            title: info.title,
+            elements,
+            screenshot: shot,
+        })
+    };
+    match go() {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    }
+}
+
 /// 单步操作远端（软件 KVM）：点击屏幕文字或坐标、输入、按键、滚动
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum VncAct {
     /// 点击：屏幕文字（OCR，可加 nth）或坐标（帧缓冲像素）；button 1 左 / 3 右，count 2 = 双击
     Click {
@@ -650,11 +742,13 @@ pub fn vnc_clipboard(
     host: &str,
     set: Option<&str>,
 ) -> Result<String> {
+    let mut r = vnc_remote(root, env, host, VNC_TIMEOUT)?;
+    vnc_clipboard_on(&mut r, set)
+}
+
+/// 在已连上的远端上读 / 写剪贴板
+pub fn vnc_clipboard_on(r: &mut crate::engine::rkvm::Remote, set: Option<&str>) -> Result<String> {
     use crate::engine::ui::UiDriver;
-    let t = vnc_target(root, env, host)?;
-    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
-        .with_proxy(vnc_proxy(root, env)?);
-    r.attach()?;
     if let Some(text) = set {
         r.connect()?.set_clipboard(text)?;
         // 远端写剪贴板要一点时间，读回来确认
@@ -678,6 +772,17 @@ pub fn vnc_clipboard(
     r.clipboard()
 }
 
+/// 一步操作的结果
+#[derive(Debug, Clone)]
+pub struct VncActed {
+    /// 动作说明（与文本模式 `✔` 后的文字相同）
+    pub what: String,
+    /// click / move 实际操作的帧缓冲坐标
+    pub point: Option<(u16, u16)>,
+    /// 动作后整屏截图（PNG）
+    pub screenshot: std::path::PathBuf,
+}
+
 /// 执行一步，等画面稳定后截图；返回 (说明, 截图路径)
 pub fn vnc_act(
     root: Option<&Path>,
@@ -685,13 +790,20 @@ pub fn vnc_act(
     host: &str,
     act: VncAct,
 ) -> Result<(String, std::path::PathBuf)> {
+    let mut r = vnc_remote(root, env, host, VNC_TIMEOUT)?;
+    let done = vnc_act_on(&mut r, root, act)?;
+    Ok((done.what, done.screenshot))
+}
+
+/// 在已连上的远端上执行一步，等画面稳定后截图
+pub fn vnc_act_on(
+    r: &mut crate::engine::rkvm::Remote,
+    root: Option<&Path>,
+    act: VncAct,
+) -> Result<VncActed> {
     use crate::engine::ui::UiDriver;
-    let project = root.map(project).unwrap_or_default();
-    crate::engine::ocr::set_languages(project.ocr.languages.clone());
-    let t = vnc_target(root, env, host)?;
-    let mut r = crate::engine::rkvm::Remote::new(t, std::time::Duration::from_secs(15))
-        .with_proxy(vnc_proxy(root, env)?);
-    r.attach()?;
+    use crate::vnc::{tag, VncErrorKind};
+    let mut point = None;
     // 按文字找：截图识别，取第 nth 个
     let locate = |r: &mut crate::engine::rkvm::Remote,
                   text: &str,
@@ -705,16 +817,27 @@ pub fn vnc_act(
         let note = crate::engine::ocr_match::take_note().unwrap_or_default();
         let visible: Vec<_> = found.into_iter().filter(|e| e.visible).collect();
         let el = match (visible.len(), nth) {
-            (0, _) => anyhow::bail!("屏幕上没找到「{text}」：{note}"),
+            (0, _) => {
+                return Err(tag(
+                    VncErrorKind::NotFound,
+                    format!("屏幕上没找到「{text}」：{note}"),
+                ))
+            }
             (_, Some(i)) => visible.get(i).cloned().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "「{text}」只找到 {} 处，没有第 {i} 个（从 0 开始）",
-                    visible.len()
+                tag(
+                    VncErrorKind::NotFound,
+                    format!(
+                        "「{text}」只找到 {} 处，没有第 {i} 个（从 0 开始）",
+                        visible.len()
+                    ),
                 )
             })?,
             (1, None) => visible[0].clone(),
             (n, None) => {
-                anyhow::bail!("「{text}」找到 {n} 处：加 --nth 指定第几个（从 0 开始，按阅读顺序）")
+                return Err(tag(
+                    VncErrorKind::NotFound,
+                    format!("「{text}」找到 {n} 处：加 --nth 指定第几个（从 0 开始，按阅读顺序）"),
+                ))
             }
         };
         let (x, y) = el.rect.center();
@@ -728,7 +851,10 @@ pub fn vnc_act(
         match (text, at) {
             (Some(t), _) => locate(r, t, nth),
             (None, Some((x, y))) => Ok((x, y, format!("({x}, {y})"))),
-            (None, None) => anyhow::bail!("写要操作的屏幕文字（--text）或坐标（--at x,y）"),
+            (None, None) => Err(tag(
+                VncErrorKind::Usage,
+                "写要操作的屏幕文字（--text）或坐标（--at x,y）",
+            )),
         }
     };
     let what = match act {
@@ -739,7 +865,7 @@ pub fn vnc_act(
             button,
             count,
         } => {
-            let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
+            let (x, y, tag) = target_of(r, &text, nth, at)?;
             let btn = if button == 3 {
                 rkvm::button::RIGHT
             } else if button == 2 {
@@ -748,6 +874,7 @@ pub fn vnc_act(
                 rkvm::button::LEFT
             };
             r.connect()?.click(x, y, btn, count)?;
+            point = Some((x, y));
             format!(
                 "{}{} {tag} @ ({x}, {y})",
                 if button == 3 { "右键" } else { "" },
@@ -755,8 +882,9 @@ pub fn vnc_act(
             )
         }
         VncAct::Move { text, nth, at } => {
-            let (x, y, tag) = target_of(&mut r, &text, nth, at)?;
+            let (x, y, tag) = target_of(r, &text, nth, at)?;
             r.connect()?.pointer(x, y, 0)?;
+            point = Some((x, y));
             format!("移动到 {tag} @ ({x}, {y})")
         }
         VncAct::Type(text) => {
@@ -778,9 +906,14 @@ pub fn vnc_act(
                 "down" => (rkvm::button::WHEEL_UP, 0, -1),
                 "left" => (rkvm::button::WHEEL_RIGHT, 1, 0),
                 "right" => (rkvm::button::WHEEL_LEFT, -1, 0),
-                other => anyhow::bail!(
-                    "滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"
-                ),
+                other => {
+                    return Err(tag(
+                        VncErrorKind::Usage,
+                        format!(
+                            "滚动方向写 up / down / left / right（手指移动的方向），不认识 {other}"
+                        ),
+                    ))
+                }
             };
             let kb = r.keyboard();
             let c = r.connect()?;
@@ -820,5 +953,61 @@ pub fn vnc_act(
     let _ = std::fs::create_dir_all(&dir);
     let f = dir.join(format!("vnc-{}.png", crate::history::now_ms()));
     crate::fsx::write(&f, &png)?;
-    Ok((what, f))
+    Ok(VncActed {
+        what,
+        point,
+        screenshot: f,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ocr::Line;
+    use crate::engine::ui::Rect;
+
+    #[test]
+    fn ocr_element_has_rect() {
+        let line = Line {
+            text: "登录".into(),
+            rect: Rect {
+                x: 40.0,
+                y: 20.0,
+                w: 100.0,
+                h: 30.0,
+            },
+            confidence: 0.9,
+            glyphs: vec![],
+        };
+        // 截图是 2 倍图：rect 要除以 scale，换回帧缓冲像素
+        let el = ocr_element(&line, 2.0, Some(1));
+        let v = serde_json::to_value(&el).unwrap();
+        assert_eq!(
+            v["rect"],
+            serde_json::json!({ "x": 20.0, "y": 10.0, "w": 50.0, "h": 15.0 })
+        );
+        assert_eq!(v["locator"], serde_json::json!({ "ocr": "登录", "nth": 1 }));
+        assert_eq!(v["kind"], "文字(OCR)");
+        // scale 缺省按 1；没有 nth 就不写
+        let el = ocr_element(&line, 0.0, None);
+        assert_eq!(
+            el.rect,
+            Some(SnapRect {
+                x: 40.0,
+                y: 20.0,
+                w: 100.0,
+                h: 30.0
+            })
+        );
+        assert!(el.locator.get("nth").is_none());
+        // 非 OCR 元素没有 rect 键
+        let plain = SnapElement {
+            kind: "按钮".into(),
+            name: "确定".into(),
+            locator: serde_json::json!({ "text": "确定" }),
+            states: vec![],
+            rect: None,
+        };
+        assert!(serde_json::to_value(&plain).unwrap().get("rect").is_none());
+    }
 }

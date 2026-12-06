@@ -83,7 +83,12 @@ pub fn choose(
         if offered.contains(&p) {
             return Ok(p);
         }
-        bail!("服务端不支持 {} 认证，它提供的是：{}", p.label(), names());
+        return Err(AuthFailed(format!(
+            "服务端不支持 {} 认证，它提供的是：{}",
+            p.label(),
+            names()
+        ))
+        .into());
     }
     let has_user = cred.username.as_deref().is_some_and(|u| !u.is_empty());
     let has_pass = cred.password.is_some();
@@ -283,6 +288,15 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Apple 私有类型 33"));
+    }
+
+    #[test]
+    fn preferred_type_not_offered_is_an_auth_failure() {
+        use SecurityType as T;
+        let cred = Credentials::default();
+        let e = choose(&[T::Vnc], Some(T::Ard), &cred).unwrap_err();
+        assert!(e.downcast_ref::<AuthFailed>().is_some());
+        assert!(e.to_string().contains("服务端不支持"));
     }
 
     #[test]
