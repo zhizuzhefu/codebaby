@@ -47,6 +47,25 @@ pre{background:#1e293b;padding:8px;border-radius:6px;overflow:auto;font-size:12p
 .sub{margin:14px 0 4px;font-size:12px;color:var(--dim)}
 table.api{border-collapse:collapse;font-size:13px}
 table.api td{padding:2px 12px 2px 0}
+.desc{margin:0 0 8px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+table.checks{border-collapse:collapse;font-size:13px;width:100%}
+table.checks td{padding:3px 10px 3px 0;vertical-align:top}
+table.checks td.m{width:20px;flex:none}
+table.checks td.expr{word-break:break-all}
+table.checks td.act{color:var(--dim);word-break:break-word;white-space:pre-wrap}
+table.checks tr.fail td.act{color:var(--bad)}
+.checks-empty{font-size:12px;margin:6px 0}
+table.kv{border-collapse:collapse;font-size:12px;margin:4px 0}
+table.kv td{padding:1px 14px 1px 0;vertical-align:top;word-break:break-all}
+.req .line,.resp .line{font-size:13px;word-break:break-all}
+pre.payload{max-height:420px}
+.trunc{font-size:12px;margin:2px 0}
+.no-resp{font-size:13px;margin:10px 0 0}
+.frames{margin:6px 0}
+.frame{font-size:12px;margin:2px 0}
+.frame.sent{color:var(--accent)}.frame.recv{color:var(--fg)}
+.frame pre{margin:2px 0 4px;color:var(--fg)}
+details.curl{margin:8px 0}details.curl>summary{cursor:pointer;font-size:12px;color:var(--dim)}
 #lb{position:fixed;inset:0;background:#020617;display:none;flex-direction:column;z-index:10}
 #lb.on{display:flex}
 #lb .top,#lb .bottom{display:flex;gap:8px;align-items:center;padding:8px 14px;flex:none}
@@ -179,11 +198,38 @@ function stepsHtml(ci, ev) {
     (arts ? `<div class="sub">失败现场（页面结构 / 控制台 / 网络请求 / logcat 等，点开查看）</div><div class="env">${arts}</div>` : '');
 }
 
+// 请求 / 响应 / 检查项：所有用户数据都经 esc() 按文本输出；JSON 能解析就按 2 空格缩进，解析失败原样显示（离线单文件，不引入依赖）
+const fmtPayload = s => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return s; } };
+const kvHtml = (cls, hs) => (hs || []).length ? `<table class="kv ${cls}">${hs.map(([k, v]) => `<tr><td class="dim">${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>` : '';
+function checksHtml(r) {
+  const ts = r.tests || [];
+  if (!ts.length) return r.skipped ? '' : '<div class="checks-empty dim">没有检查项：只发出了请求，没有断言结果</div>';
+  const rows = ts.map(t => {
+    const act = t.pass ? (t.actual != null ? `实际 ${t.actual}` : '') : (t.detail || (t.actual != null ? `实际 ${t.actual}` : ''));
+    return `<tr class="check ${t.pass ? 'pass' : 'fail'}"><td class="m">${t.pass ? '✔' : '✘'}</td><td class="expr">${esc(t.expr)}</td><td class="act">${esc(act)}</td></tr>`;
+  }).join('');
+  return `<div class="sub">检查项（${ts.length}）</div><table class="checks">${rows}</table>`;
+}
+function requestHtml(r) {
+  const q = r.request;
+  return `<div class="sub">请求</div><div class="req"><div class="line">${esc(q.method)} ${esc(q.url)}</div>${kvHtml('req-h', q.headers)}` +
+    (q.body ? `<pre class="payload req-body">${esc(q.truncated ? q.body : fmtPayload(q.body))}</pre>` : '') +
+    (q.truncated ? '<div class="dim trunc">请求体较长，只保存了前一部分</div>' : '') + '</div>';
+}
+function responseHtml(r) {
+  const p = r.response;
+  const line = [r.status_text || p.status || '-', `${p.duration_ms}ms`].concat(p.size ? [`${p.size} 字节`] : []).join(' · ');
+  const frames = (p.frames || []).map(f => `<div class="frame ${f.sent ? 'sent' : 'recv'}">${f.sent ? '→' : '←'} <span class="dim">${esc(f.kind)}</span><pre>${esc(f.data)}</pre></div>`).join('');
+  return `<div class="sub">响应</div><div class="resp"><div class="line">${esc(line)}</div>${kvHtml('resp-h', p.headers)}` +
+    (p.body ? `<pre class="payload resp-body">${esc(p.truncated ? p.body : fmtPayload(p.body))}</pre>` : '') +
+    (p.truncated ? `<div class="dim trunc">内容较长，只保存了前 ${[...p.body].length} 个字符${p.size ? `（原始 ${p.size} 字节）` : ''}</div>` : '') +
+    (frames ? `<div class="frames">${frames}</div>` : '') + '</div>';
+}
+
 $('cases').innerHTML = R.results.map((r, i) => {
   const ev = evOf(r), st = state(r);
   const tag = flaky.has(r.file + '\u0000' + r.name) ? ' <span class="badge skip">不稳定</span>' : '';
-  const fails = (r.error ? `<div class="fail">${esc(r.error)}</div>` : '') +
-    (r.tests || []).filter(x => !x.pass).map(x => `<div>✘ ${esc(x.expr)}<pre>${esc(x.detail || '')}</pre></div>`).join('');
+  const err = r.error ? `<div class="fail">${esc(r.error)}</div>` : '';
   const failedStep = ev && ev.steps.find(s => s.status === 'failed');
   const jump = failedStep ? ` · <a class="fail" href="#c${i}s${failedStep.index}" onclick="event.stopPropagation()">跳到失败的一步 #${failedStep.index}</a>` : '';
   const head = ev
@@ -193,10 +239,17 @@ $('cases').innerHTML = R.results.map((r, i) => {
   const mixed = (R.sides || []).length > 1;
   const side = mixed ? `<span class="side s-${r.protocol || 'http'}">${sideName(r.protocol || 'http')}</span>` : '';
   const logs = (r.logs || []).length ? `<div class="sub">脚本输出（log(...) 打印的内容）</div><pre>${esc(r.logs.join('\n'))}</pre>` : '';
-  const api = ev ? '' : `<table class="api"><tr><td class="dim">请求</td><td>${esc(r.method)} ${esc(r.url)}</td></tr><tr><td class="dim">状态</td><td>${esc(r.status_text || r.status || '-')}</td></tr></table>`;
+  const desc = r.description ? `<div class="desc">${esc(r.description)}</div>` : '';
+  let net = '';
+  if (!ev) {
+    net = r.request ? requestHtml(r) : `<table class="api"><tr><td class="dim">请求</td><td>${esc(r.method)} ${esc(r.url)}</td></tr><tr><td class="dim">状态</td><td>${esc(r.status_text || r.status || '-')}</td></tr></table>`;
+    if (r.response) net += responseHtml(r);
+    else if (!r.skipped && r.method !== '-') net += '<div class="no-resp fail">没有收到响应</div>';
+    if (r.curl) net += `<details class="curl"><summary>等价命令</summary><pre>${esc(r.curl)}</pre></details>`;
+  }
   return `<details class="case ${st === 'fail' ? 'bad' : ''}" id="c${i}" data-state="${st}"${open}>` +
     `<summary><span class="${st}">${mark(r)}</span>${side}<h2>${esc(r.name)}${tag}</h2><span class="badge">${esc(r.method)}</span>${head}<span class="dim">${r.duration_ms}ms</span></summary>` +
-    `<div class="body"><div class="url dim">${esc(r.file)}${ev ? ' · ' + esc(r.url) : ''}${jump}</div>${fails}${api}${ev ? stepsHtml(i, ev) : ''}${logs}</div></details>`;
+    `<div class="body">${desc}<div class="url dim">${esc(r.file)}${ev ? ' · ' + esc(r.url) : ''}${jump}</div>${err}${checksHtml(r)}${net}${ev ? stepsHtml(i, ev) : ''}${logs}</div></details>`;
 }).join('');
 
 $('toc').innerHTML = [...groups].map(([g, idx]) => {
