@@ -181,6 +181,8 @@ fn api_case_details_render() {
             has("#c7 .req", "GET"),
             has("#c7 .no-resp", "没有收到响应"),
             count("#c0 .no-resp", 0),
+            // 请求没发出去（有 error、无检查项）：不显示「只发出了请求」
+            count("#c7 .checks-empty", 0),
         ],
     );
 }

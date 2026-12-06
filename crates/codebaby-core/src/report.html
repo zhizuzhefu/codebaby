@@ -203,7 +203,7 @@ const fmtPayload = s => { try { return JSON.stringify(JSON.parse(s), null, 2); }
 const kvHtml = (cls, hs) => (hs || []).length ? `<table class="kv ${cls}">${hs.map(([k, v]) => `<tr><td class="dim">${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>` : '';
 function checksHtml(r) {
   const ts = r.tests || [];
-  if (!ts.length) return r.skipped ? '' : '<div class="checks-empty dim">没有检查项：只发出了请求，没有断言结果</div>';
+  if (!ts.length) return (r.skipped || r.error) ? '' : '<div class="checks-empty dim">没有检查项：只发出了请求，没有断言结果</div>';
   const rows = ts.map(t => {
     const act = t.pass ? (t.actual != null ? `实际 ${t.actual}` : '') : (t.detail || (t.actual != null ? `实际 ${t.actual}` : ''));
     return `<tr class="check ${t.pass ? 'pass' : 'fail'}"><td class="m">${t.pass ? '✔' : '✘'}</td><td class="expr">${esc(t.expr)}</td><td class="act">${esc(act)}</td></tr>`;
