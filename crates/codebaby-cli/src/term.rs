@@ -98,12 +98,12 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
                 println!("    {CYAN}$ {}{RESET}", masker.command(cmd));
             }
             if let Some(b) = &r.body_preview {
-                println!("    {DIM}body: {b}{RESET}");
+                println!("    {DIM}body: {}{RESET}", masker.text(b));
             }
         }
         if verbose {
             for l in &r.logs {
-                println!("    {DIM}[log] {l}{RESET}");
+                println!("    {DIM}[log] {}{RESET}", masker.text(l));
             }
         }
         if let Some(e) = &r.error {

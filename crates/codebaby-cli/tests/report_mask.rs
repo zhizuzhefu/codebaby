@@ -591,3 +591,41 @@ fn terminal_output_is_masked() {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(stdout.contains(r#"--data-raw '{"t":"****"}'"#), "{stdout}");
 }
+
+#[test]
+fn verbose_body_preview_and_logs_are_masked() {
+    // [log] 行：01-login 的脚本日志打印了 token，02-me 的请求头随后用到它
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_api_fixture(d, spawn_detail_api());
+    write_case(
+        d,
+        "api/01-login.json",
+        r#"{"name":"登录","request":{"method":"POST","url":"{{baseUrl}}/login","body":{"json":{"name":"alice"}}},
+           "post":"log('拿到 ' + res.json().data.token)",
+           "expect":{"status":200},"capture":{"token":"data.token"}}"#,
+    );
+    let out = run_cli(&["run", "collections/api", "-v"], d);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("[log] 拿到 ****"), "{stdout}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+
+    // body: 预览（dry-run）：01 的请求体带着 02 请求头里用到的 token
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, 9, &format!(r#","apiTok":"{TOKEN}""#));
+    write_case(
+        d,
+        "dry/01-body.json",
+        r#"{"request":{"method":"POST","url":"{{baseUrl}}/a","body":{"json":{"t":"{{apiTok}}","n":1}}}}"#,
+    );
+    write_case(
+        d,
+        "dry/02-header.json",
+        r#"{"request":{"method":"GET","url":"{{baseUrl}}/b","headers":{"Authorization":"Bearer {{apiTok}}"}}}"#,
+    );
+    let out = run_cli(&["run", "collections/dry", "--dry-run", "-v"], d);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains(r#"body: {"t":"****","n":1}"#), "{stdout}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+}
