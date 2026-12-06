@@ -10,6 +10,7 @@ struct Check {
     css: &'static str,
     has_text: Option<&'static str>,
     count: Option<u32>,
+    click: bool,
 }
 
 fn has(css: &'static str, text: &'static str) -> Check {
@@ -17,6 +18,7 @@ fn has(css: &'static str, text: &'static str) -> Check {
         css,
         has_text: Some(text),
         count: None,
+        click: false,
     }
 }
 
@@ -25,6 +27,17 @@ fn count(css: &'static str, n: u32) -> Check {
         css,
         has_text: None,
         count: Some(n),
+        click: false,
+    }
+}
+
+/// 点一下（如展开折叠的等价命令）
+fn click(css: &'static str) -> Check {
+    Check {
+        css,
+        has_text: None,
+        count: None,
+        click: true,
     }
 }
 
@@ -43,6 +56,10 @@ fn assert_in_browser(report: &Path, checks: &[Check]) {
     std::fs::write(d.join("codebaby.json"), r#"{"version":1}"#).unwrap();
     let mut steps = vec![json!({"click": {"css": "#f-open"}})];
     for c in checks {
+        if c.click {
+            steps.push(json!({"click": {"css": c.css}}));
+            continue;
+        }
         let mut e = json!({"css": c.css});
         if let Some(t) = c.has_text {
             e["hasText"] = json!(t);
@@ -246,6 +263,139 @@ fn frames_and_legacy_render() {
             count("#c4 .no-resp", 0),
             // 新格式的失败用例仍然默认展开（展开全部之后也在），工具栏照常
             has("#c2 tr.check.fail", "期望 43，实际 42"),
+        ],
+    );
+}
+
+/// 本文件自带的测试接口：/num 返回带大整数、重复键、`1.0` 的 JSON；/evil 返回带标签文字的头和体
+fn evil_api(raw: &[u8]) -> TestResponse {
+    let text = String::from_utf8_lossy(raw);
+    let target = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+    match path {
+        "/num" => (
+            200,
+            "application/json".into(),
+            vec![],
+            br#"{"id":12345678901234567890,"b":1,"a":1.0,"a":2}"#.to_vec(),
+        ),
+        "/evil" => (
+            200,
+            "application/json".into(),
+            vec![
+                ("X-Evil".into(), "<b/class=pwn>h</b>".into()),
+                ("X-<b/class=pwn>n</b>".into(), "v".into()),
+            ],
+            br#"{"k":"<b/class=pwn>r</b></script><b/class=pwn>s</b>"}"#.to_vec(),
+        ),
+        _ => (404, "application/json".into(), vec![], b"{}".to_vec()),
+    }
+}
+
+#[test]
+fn json_is_reformatted_losslessly() {
+    if !browser_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, spawn_server(evil_api), "");
+    write_case(
+        d,
+        "api/01-num.json",
+        r#"{"name":"数字","request":{"method":"GET","url":"{{baseUrl}}/num"},"expect":{"status":200}}"#,
+    );
+    run_cli(&["run", "collections/api", "--report", "json"], d);
+    let html = export_html(d, &record_id(&latest_record(d)));
+    assert_in_browser(
+        &html,
+        &[
+            // 大整数、`1.0`、重复键、键序都原样保留，只是重排了缩进
+            has("#c0 pre.resp-body", "12345678901234567890"),
+            has("#c0 pre.resp-body", "\"a\": 1.0"),
+            has("#c0 pre.resp-body", "\"a\": 2"),
+            has("#c0 pre.resp-body", "\"b\": 1,\n  \"a\": 1.0,\n  \"a\": 2"),
+        ],
+    );
+}
+
+#[test]
+fn user_data_is_escaped_everywhere() {
+    if !browser_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, spawn_server(evil_api), "");
+    // 失败的检查：expr / detail 带标签文字；通过的检查：actual 带标签文字
+    write_case(
+        d,
+        "api/01-evil.json",
+        r#"{"name":"恶意","request":{"method":"POST","url":"{{baseUrl}}/evil?q=<b/class=pwn>u</b>",
+            "headers":{"X-Evil":"<b/class=pwn>q</b>"},"body":{"json":{"msg":"<b/class=pwn>m</b>"}}},
+            "expect":{"body":{"k":"<b/class=pwn>x</b>"}}}"#,
+    );
+    write_case(
+        d,
+        "api/02-evil-pass.json",
+        r#"{"name":"恶意通过","request":{"method":"GET","url":"{{baseUrl}}/evil"},
+            "expect":{"body":{"k":{"contains":"<b/class=pwn>r"}}}}"#,
+    );
+    run_cli(&["run", "collections/api", "--report", "json"], d);
+
+    // 请求没发出去的错误文字、消息时间线、等价命令、脚本输出：用手写运行记录带入
+    let path = latest_record(d);
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rec["results"].as_array_mut().unwrap().push(json!({
+        "file": "collections/ws/<b/class=pwn>f</b>.json", "name": "<b/class=pwn>n</b>", "method": "WS",
+        "url": "ws://127.0.0.1:9/<b/class=pwn>w</b>", "protocol": "ws", "status": 101,
+        "duration_ms": 5, "skipped": false, "passed": false,
+        "error": "<b/class=pwn>err</b>", "curl": "curl '<b/class=pwn>c</b>'", "logs": ["<b/class=pwn>l</b>"],
+        "request": {"method": "WS", "url": "ws://127.0.0.1:9/<b/class=pwn>w</b>",
+            "headers": [["<b/class=pwn>hn</b>", "<b/class=pwn>hv</b>"]]},
+        "response": {"status": 101, "headers": [], "body": "", "duration_ms": 5, "protocol": "ws",
+            "frames": [
+                {"sent": true, "kind": "<b/class=pwn>k</b>", "data": "<b/class=pwn>fs</b>", "atMs": 1},
+                {"sent": false, "kind": "text", "data": "</script><b/class=pwn>fr</b>", "atMs": 3}
+            ]},
+        "tests": [{"expr": "<b/class=pwn>e</b>", "pass": true, "actual": "<b/class=pwn>a</b>"}]
+    }));
+    std::fs::write(&path, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+    let html = export_html(d, &record_id(&path));
+
+    assert_in_browser(
+        &html,
+        &[
+            // 请求：URL、头值、体
+            has("#c0 .req .line", "/evil?q=<b/class=pwn>u</b>"),
+            has("#c0 table.req-h", "<b/class=pwn>q</b>"),
+            has("#c0 pre.req-body", "<b/class=pwn>m</b>"),
+            // 响应：头名、头值、体（含 </script>）
+            has("#c0 table.resp-h", "X-<b/class=pwn>n</b>"),
+            has("#c0 table.resp-h", "<b/class=pwn>h</b>"),
+            has("#c0 pre.resp-body", "</script><b/class=pwn>s</b>"),
+            // 检查项：expr、detail（失败）、actual（通过）
+            has("#c0 td.expr", "<b/class=pwn>x</b>"),
+            has("#c0 td.act", "<b/class=pwn>r</b>"),
+            has("#c1 td.act", "<b/class=pwn>r"),
+            // 手写记录：名称、错误、消息时间线（kind 与内容）、等价命令、脚本输出、检查项
+            has("#c2 h2", "<b/class=pwn>n</b>"),
+            has("#c2 .body", "<b/class=pwn>err</b>"),
+            has("#c2 .req-h", "<b/class=pwn>hn</b>"),
+            has("#c2 .frame.sent", "<b/class=pwn>k</b>"),
+            has("#c2 .frame.sent", "<b/class=pwn>fs</b>"),
+            has("#c2 .frame.recv", "</script><b/class=pwn>fr</b>"),
+            click("#c2 details.curl > summary"),
+            has("#c2 details.curl", "<b/class=pwn>c</b>"),
+            has("#c2 .body", "<b/class=pwn>l</b>"),
+            has("#c2 td.expr", "<b/class=pwn>e</b>"),
+            has("#c2 td.act", "<b/class=pwn>a</b>"),
+            // 没有任何一处被当成标签解析
+            count("b.pwn", 0),
         ],
     );
 }

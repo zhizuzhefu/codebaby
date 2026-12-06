@@ -199,7 +199,33 @@ function stepsHtml(ci, ev) {
 }
 
 // 请求 / 响应 / 检查项：所有用户数据都经 esc() 按文本输出；JSON 能解析就按 2 空格缩进，解析失败原样显示（离线单文件，不引入依赖）
-const fmtPayload = s => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return s; } };
+const fmtPayload = s => {
+  // 无损缩进：JSON.parse 只用来确认是合法 JSON；展示时逐字符扫描，只在字符串字面量之外的 { } [ ] , : 处换行缩进，
+  // 数字字面量、键序、重复键、字符串转义都原样保留；非法 JSON 原样显示
+  try { JSON.parse(s); } catch (e) { return s; }
+  const n = s.length, blank = c => c === ' ' || c === '\n' || c === '\r' || c === '\t';
+  let out = '', ind = 0, i = 0;
+  const nl = () => '\n' + '  '.repeat(ind);
+  while (i < n) {
+    const c = s[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < n && s[j] !== '"') j += s[j] === '\\' ? 2 : 1;
+      out += s.slice(i, j + 1); i = j + 1; continue;
+    }
+    if (c === '{' || c === '[') {
+      let j = i + 1;
+      while (j < n && blank(s[j])) j++;
+      if (s[j] === (c === '{' ? '}' : ']')) { out += c + s[j]; i = j + 1; continue; }
+      ind++; out += c + nl();
+    } else if (c === '}' || c === ']') { ind--; out += nl() + c; }
+    else if (c === ',') out += ',' + nl();
+    else if (c === ':') out += ': ';
+    else if (!blank(c)) out += c;
+    i++;
+  }
+  return out;
+};
 const kvHtml = (cls, hs) => (hs || []).length ? `<table class="kv ${cls}">${hs.map(([k, v]) => `<tr><td class="dim">${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>` : '';
 function checksHtml(r) {
   const ts = r.tests || [];
