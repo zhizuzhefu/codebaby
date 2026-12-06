@@ -1207,6 +1207,7 @@ impl Runner {
                 expr: format!("#0 {open_title}"),
                 pass: false,
                 detail: Some(why),
+                ..Default::default()
             });
             ev.artifacts = d.failure_scene(dir);
             return (outcomes, ev);
@@ -1331,6 +1332,7 @@ impl Runner {
                         expr: format!("#{n} 重复的 until 条件"),
                         pass: false,
                         detail: Some(e),
+                        ..Default::default()
                     });
                     failed = true;
                     break 'run;
@@ -1999,6 +2001,7 @@ impl Runner {
                             expr: format!("#{n} {title}"),
                             pass: true,
                             detail: None,
+                            ..Default::default()
                         });
                     }
                     (
@@ -2023,6 +2026,7 @@ impl Runner {
                         expr: format!("#{n} {title}"),
                         pass: false,
                         detail: Some(f.why.clone()),
+                        ..Default::default()
                     });
                     failed = true;
                     ocr_failed = step_ocr;
@@ -2472,11 +2476,13 @@ mod tests {
                 expr: "前".into(),
                 pass: true,
                 detail: None,
+                ..Default::default()
             },
             TestOutcome {
                 expr: "本轮".into(),
                 pass: true,
                 detail: None,
+                ..Default::default()
             },
         ];
         // 本轮从第 2 条记录、第 1 条断言开始

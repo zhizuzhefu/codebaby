@@ -42,7 +42,36 @@ pub struct RunOptions {
     pub headed: bool,
 }
 
-/// 响应快照（进报告与运行历史：失败用例保留 4000 字符辅助 AI 自修复，通过的保留 2000 字符供回看）
+/// 响应快照里响应体的字符上限：用例通过
+pub const SNAPSHOT_BODY_CHARS_PASSED: usize = 8_000;
+/// 响应快照里响应体的字符上限：用例失败（保留更多现场，辅助 AI 自修复）
+pub const SNAPSHOT_BODY_CHARS_FAILED: usize = 16_000;
+/// 请求快照里请求体的字符上限
+pub const REQUEST_BODY_CHARS: usize = 8_000;
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// 请求快照：实际发出的请求（变量已替换、pre 脚本已改写、自动 Cookie 已加入；secret 变量值已脱敏）
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RequestSnapshot {
+    /// HTTP 方法 / "GRPC" / "WS"
+    pub method: String,
+    /// HTTP·WS 地址；gRPC 为「地址/包.服务/方法」
+    pub url: String,
+    /// HTTP 头 / gRPC 元数据 / WS 握手头
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    /// 请求体文本（multipart 每个字段一行；gRPC 流式输入为 JSON 数组；WS 为空）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// body 被截断
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// 响应快照（进报告与运行历史：通过的保留 8000 字符供回看，失败的保留 16000 字符辅助 AI 自修复）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResponseSnapshot {
     pub status: u16,
@@ -52,6 +81,9 @@ pub struct ResponseSnapshot {
     /// body 被截断（完整响应需重新发送）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// 响应体原始字节数
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub size: u64,
     #[serde(default, skip_serializing_if = "Protocol::is_http")]
     pub protocol: Protocol,
     /// 消息时间线（WebSocket / gRPC；条数与每条长度有上限）
@@ -136,6 +168,9 @@ pub struct CaseResult {
     pub tests: Vec<TestOutcome>,
     /// 编译出的 curl 命令（dry-run / -v 展示）
     pub curl_cmd: Option<String>,
+    /// 实际发出的请求（dry-run 与发送失败也有）
+    #[serde(default)]
+    pub request: Option<RequestSnapshot>,
     /// body 内容预览（dry-run 展示用，截断）
     pub body_preview: Option<String>,
     /// 失败时的响应快照
@@ -198,6 +233,7 @@ impl CaseResult {
             error,
             tests: vec![],
             curl_cmd: None,
+            request: None,
             body_preview: None,
             response_snapshot: None,
             full_response: None,
@@ -845,6 +881,7 @@ impl Runner {
             error: Some(msg),
             tests: vec![],
             curl_cmd: None,
+            request: None,
             body_preview: None,
             response_snapshot: None,
             full_response: None,
@@ -881,6 +918,7 @@ impl Runner {
             error: None,
             tests: vec![],
             curl_cmd: None,
+            request: None,
             body_preview: None,
             response_snapshot: None,
             full_response: None,
@@ -919,6 +957,8 @@ impl Runner {
             outcomes: step_outcomes,
         }) = exchanged
         else {
+            // 发送失败 / 校验失败等分支没有走 finalize_result：这里补一次脱敏（幂等）
+            self.redact_result(&mut result);
             return result;
         };
         result.status = resp_data.status;
@@ -1143,6 +1183,23 @@ impl Runner {
             }
         };
         result.curl_cmd = Some(inv.shell());
+        let body_text = match (&req.body, req.multipart.is_empty()) {
+            (_, false) => req
+                .multipart
+                .iter()
+                .map(|p| match &p.value {
+                    PartValue::Text(t) => format!("{}={t}", p.name),
+                    PartValue::File { path, .. } => {
+                        format!("{}=@{}", p.name, path.to_string_lossy())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (Some(b), true) => b.clone(),
+            (None, true) => String::new(),
+        };
+        result.request =
+            Some(self.request_snapshot(&req.method, &req.url, &req.headers, &body_text));
 
         if opts.dry_run {
             if let Some(content) = &inv.body {
@@ -1362,6 +1419,13 @@ impl Runner {
             proxy: self.ctx.proxy.clone(),
         };
         result.curl_cmd = Some(grpc::grpcurl_command(&call, root.as_deref()));
+        let grpc_body = if streaming_input {
+            format!("[{}]", call.messages.join(","))
+        } else {
+            call.messages.first().cloned().unwrap_or_default()
+        };
+        result.request =
+            Some(self.request_snapshot("GRPC", &result.url, &call.metadata, &grpc_body));
 
         if opts.dry_run {
             result.body_preview = Some(clip_preview(&call.messages.join("\n")));
@@ -1491,6 +1555,7 @@ impl Runner {
             .filter_map(|s| s.send.as_ref().map(|v| render_ws_send(v, vars)))
             .collect();
         result.curl_cmd = Some(ws::websocat_command(&conn, &sends));
+        result.request = Some(self.request_snapshot("WS", &conn.url, &conn.headers, ""));
         if opts.dry_run {
             result.body_preview = Some(clip_preview(
                 &spec
@@ -1545,6 +1610,7 @@ impl Runner {
                             format!("（{first}）")
                         }
                     )),
+                    ..Default::default()
                 }]
             } else {
                 vec![]
@@ -1581,6 +1647,7 @@ impl Runner {
                 expr,
                 pass: false,
                 detail: Some(detail),
+                ..Default::default()
             };
             let Some(action) = step.action() else {
                 outcomes.push(fail(
@@ -1699,6 +1766,7 @@ impl Runner {
                                 expr: label,
                                 pass: true,
                                 detail: None,
+                                ..Default::default()
                             });
                             let _ = checks;
                             if !step.capture.is_empty() {
@@ -1789,7 +1857,11 @@ impl Runner {
             result.full_response = Some(resp_data.clone());
         }
         // 快照：失败的多留一些给 AI 自修复；通过的也留，历史里能回看「当时返回了什么」
-        let limit = if result.passed() { 2000 } else { 4000 };
+        let limit = if result.passed() {
+            SNAPSHOT_BODY_CHARS_PASSED
+        } else {
+            SNAPSHOT_BODY_CHARS_FAILED
+        };
         let binary = is_binary(&resp_data.headers, resp_data.body.as_bytes())
             || resp_data.body.contains('\u{FFFD}');
         let body = if binary {
@@ -1805,6 +1877,7 @@ impl Runner {
             headers: resp_data.headers.clone(),
             truncated: !binary && resp_data.body.chars().count() > limit,
             body,
+            size: resp_data.size,
             duration_ms: resp_data.time_ms,
             protocol: resp_data.protocol,
             // 时间线进历史：最多 200 条，每条 500 字符
@@ -1892,6 +1965,32 @@ impl Runner {
         });
     }
 
+    /// 请求快照：先按 secret 变量脱敏、再截断（避免密值被截断点劈开后漏出半截）
+    fn request_snapshot(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+    ) -> RequestSnapshot {
+        let body = self.redact_str(body);
+        let truncated = body.chars().count() > REQUEST_BODY_CHARS;
+        RequestSnapshot {
+            method: method.to_string(),
+            url: self.redact_str(url),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.clone(), self.redact_str(v)))
+                .collect(),
+            body: if truncated {
+                body.chars().take(REQUEST_BODY_CHARS).collect()
+            } else {
+                body
+            },
+            truncated,
+        }
+    }
+
     /// 单段文本脱敏
     pub fn redact_str(&self, s: &str) -> String {
         let mut out = s.to_string();
@@ -1911,6 +2010,13 @@ impl Runner {
         result.url = self.redact_str(&result.url);
         if let Some(c) = &mut result.curl_cmd {
             *c = self.redact_str(c);
+        }
+        if let Some(r) = &mut result.request {
+            r.url = self.redact_str(&r.url);
+            for (_k, v) in &mut r.headers {
+                *v = self.redact_str(v);
+            }
+            r.body = self.redact_str(&r.body);
         }
         if let Some(b) = &mut result.body_preview {
             *b = self.redact_str(b);

@@ -59,11 +59,14 @@ impl RespData {
 }
 
 /// 单条断言结果
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TestOutcome {
     pub expr: String,
     pub pass: bool,
     pub detail: Option<String>,
+    /// 实际取到的值（仅声明式断言有；截到 120 字符）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 /// 脚本执行统一产出：回写数据 + 日志 + 错误

@@ -245,6 +245,7 @@ mod tests {
             passed,
             error: None,
             curl: None,
+            request: None,
             response: None,
             tests: vec![],
             logs: vec![],
@@ -273,6 +274,7 @@ mod tests {
             body: String::new(),
             duration_ms: dur,
             truncated: false,
+            size: 0,
             protocol: p,
             frames: vec![],
             evidence: Some(UiEvidence {

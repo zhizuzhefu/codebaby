@@ -111,9 +111,12 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
                     .find(|(k, _)| actual.protocol == Protocol::Grpc && k == "grpc-message")
                     .map(|(_, v)| format!("：{v}"))
                     .unwrap_or_default();
-                out.push(outcome(
-                    expr,
-                    (!pass).then(|| format!("实际 {}{why}", show(&actual.status))),
+                out.push(with_actual(
+                    outcome(
+                        expr,
+                        (!pass).then(|| format!("实际 {}{why}", show(&actual.status))),
+                    ),
+                    Some(clip(&show(&actual.status), 120)),
                 ));
             }
             Err(e) => out.push(outcome(
@@ -140,9 +143,13 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
             .collect();
         let got = (!values.is_empty()).then(|| Value::String(values.join(", ")));
         let detail = check(got.as_ref(), &want, false).err();
-        out.push(outcome(
-            format!("header {name} {}", describe(&want)),
-            detail,
+        let shown = match &got {
+            Some(Value::String(s)) => clip(s, 120),
+            _ => "不存在".to_string(),
+        };
+        out.push(with_actual(
+            outcome(format!("header {name} {}", describe(&want)), detail),
+            Some(shown),
         ));
     }
     if expect.body.is_empty() {
@@ -164,9 +171,33 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
                 continue;
             }
         };
-        out.push(outcome(expr, check_path(&root, path, &want, loose).err()));
+        let detail = check_path(&root, path, &want, loose).err();
+        out.push(with_actual(outcome(expr, detail), actual_at(&root, path)));
     }
     out
+}
+
+/// 路径实际取到的值（JSON 文本，字符串带引号，截到 120 字符）；路径不存在为「不存在」；
+/// `[*]` 为取到的值组成的 JSON 数组文本；路径本身写错时没有实际值
+fn actual_at(root: &Value, path: &str) -> Option<String> {
+    let sel = select(root, path).ok()?;
+    if sel.wildcard {
+        let items: Vec<Value> = sel
+            .items
+            .iter()
+            .filter_map(|(_, v)| (*v).cloned())
+            .collect();
+        return Some(show(&Value::Array(items)));
+    }
+    Some(match sel.items.first().and_then(|(_, v)| *v) {
+        Some(v) => show(v),
+        None => "不存在".to_string(),
+    })
+}
+
+fn with_actual(mut o: TestOutcome, actual: Option<String>) -> TestOutcome {
+    o.actual = actual;
+    o
 }
 
 /// 一组「路径 → 期望」的简短描述（WebSocket 步骤标题用）：`type = "joined"，data.room = 1`
@@ -882,6 +913,7 @@ fn outcome(expr: String, detail: Option<String>) -> TestOutcome {
         expr,
         pass: detail.is_none(),
         detail,
+        actual: None,
     }
 }
 
@@ -1151,6 +1183,120 @@ mod tests {
 
     const BODY: &str = r#"{"code":0,"msg":"ok","data":{"total":2,"big":9223372036854775806,"url":"http://h/x?expires=3600",
         "items":[{"id":1,"price":9.5,"tags":["a"]},{"id":2,"price":0,"tags":[]}],"empty":null}}"#;
+
+    fn actuals(out: &[TestOutcome]) -> Vec<Option<&str>> {
+        out.iter().map(|t| t.actual.as_deref()).collect()
+    }
+
+    #[test]
+    fn actual_status_header_and_body_paths() {
+        let out = run(
+            json!({"status": 200, "headers": {"x-trace-id": "t-9", "x-none": {"exists": false}, "X-Gone": "a"},
+                "body": {"code": 0, "msg": "ok", "data.total": 2, "data.items[0].price": 9.5,
+                         "data.empty": null, "data.nope": {"exists": false}, "data.items": {"len": 2}}}),
+            BODY,
+            &Vars::new(),
+        );
+        assert_eq!(
+            actuals(&out),
+            vec![
+                Some("200"),
+                Some("t-9"),
+                Some("不存在"),
+                Some("不存在"),
+                Some("0"),
+                Some("\"ok\""),
+                Some("2"),
+                Some("9.5"),
+                Some("null"),
+                Some("不存在"),
+                Some(r#"[{"id":1,"price":9.5,"tags":["a"]},{"id":2,"price":0,"tags":[]}]"#),
+            ]
+        );
+        // 通过与失败的断言都带 actual；detail 文案不变
+        assert!(out[0].pass && out[0].detail.is_none());
+        let bad = run(json!({"body": {"data.total": 3}}), BODY, &Vars::new());
+        assert_eq!(bad[0].detail.as_deref(), Some("期望 3，实际 2"));
+        assert_eq!(bad[0].actual.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn actual_wildcard_status_lists_and_clipping() {
+        let out = run(
+            json!({"status": [200, 201], "body": {"data.items[*].price": {"gt": -1}, "data.items[*].id": {"values": [1, 2]}, "data.none[*]": {"exists": false}}}),
+            BODY,
+            &Vars::new(),
+        );
+        assert_eq!(
+            actuals(&out),
+            vec![Some("200"), Some("[9.5,0]"), Some("[1,2]"), Some("[]")]
+        );
+        // 响应头多个值用 ", " 连接
+        let e: Expect =
+            serde_json::from_value(json!({"headers": {"set-cookie": {"contains": "a"}}})).unwrap();
+        let headers = vec![
+            ("Set-Cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ];
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &headers,
+                body: "",
+                protocol: Protocol::Http,
+            },
+            &Vars::new(),
+        );
+        assert_eq!(out[0].actual.as_deref(), Some("a=1, b=2"));
+        // 超过 120 字符截断
+        let long = format!(r#"{{"v":"{}"}}"#, "y".repeat(300));
+        let out = run(
+            json!({"body": {"v": {"exists": true}}}),
+            &long,
+            &Vars::new(),
+        );
+        let a = out[0].actual.clone().unwrap();
+        assert_eq!(a.chars().count(), 121, "{a}");
+        assert!(a.starts_with("\"yyy") && a.ends_with('…'));
+    }
+
+    #[test]
+    fn actual_grpc_status_name_and_non_json_body() {
+        let e: Expect = serde_json::from_value(json!({"status": "OK", "body": {"id": 1}})).unwrap();
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 5,
+                headers: &[],
+                body: r#"{"id":1}"#,
+                protocol: Protocol::Grpc,
+            },
+            &Vars::new(),
+        );
+        assert_eq!(actuals(&out), vec![Some("NOT_FOUND"), Some("1")]);
+        // 响应体不是 JSON：路径断言没有 actual，detail 不变；`$` 取整个文本
+        let e: Expect = serde_json::from_value(json!({"body": {"code": 0, "$": "pong"}})).unwrap();
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: "pong",
+                protocol: Protocol::Http,
+            },
+            &Vars::new(),
+        );
+        assert_eq!(out[0].actual, None);
+        assert!(out[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("响应体不是 JSON"));
+        assert_eq!(out[1].actual.as_deref(), Some("\"pong\""));
+        // JSON 里不输出空的 actual
+        assert!(!serde_json::to_string(&out[0]).unwrap().contains("actual"));
+    }
 
     #[test]
     fn literals_paths_and_wildcards() {

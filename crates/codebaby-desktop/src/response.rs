@@ -258,6 +258,7 @@ impl ResponsePanel {
                     expr: t.expr.clone(),
                     pass: t.pass,
                     detail: t.detail.clone(),
+                    actual: t.actual.clone(),
                 })
                 .collect(),
             curl: r.curl_cmd.clone(),

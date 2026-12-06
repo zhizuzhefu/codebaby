@@ -11,6 +11,9 @@ pub struct TestReport {
     pub pass: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 实际取到的值（声明式断言才有；旧记录没有）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 /// 单用例结果（协议形态）
@@ -36,6 +39,9 @@ pub struct CaseReport {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curl: Option<String>,
+    /// 实际发出的请求（结构化；旧记录没有）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<crate::runner::RequestSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponseSnapshot>,
     #[serde(default)]
@@ -82,6 +88,7 @@ impl CaseReport {
             } else {
                 None
             },
+            request: r.request.clone(),
             response: r.response_snapshot.clone(),
             tests: r
                 .tests
@@ -90,6 +97,7 @@ impl CaseReport {
                     expr: t.expr.clone(),
                     pass: t.pass,
                     detail: t.detail.clone(),
+                    actual: t.actual.clone(),
                 })
                 .collect(),
             logs: r.logs.clone(),
@@ -734,6 +742,7 @@ mod tests {
             expr: "body.code".into(),
             pass: false,
             detail: Some("期望 0，实际 \"4030001\"".into()),
+            actual: None,
         }];
         let mut err = case("c", "http://x/c", false);
         err.file = "collections/web/01-c.json".into();
@@ -788,6 +797,7 @@ mod tests {
             passed,
             error: None,
             curl: None,
+            request: None,
             response: None,
             tests: vec![],
             logs: vec![],
@@ -805,11 +815,13 @@ mod tests {
                 expr: "res.status === 200".into(),
                 pass: false,
                 detail: Some("实际 500".into()),
+                actual: None,
             },
             TestReport {
                 expr: "true".into(),
                 pass: true,
                 detail: None,
+                actual: None,
             },
         ];
         let mut report =

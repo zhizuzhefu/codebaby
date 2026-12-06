@@ -562,6 +562,7 @@ mod tests {
             passed,
             error: None,
             curl: None,
+            request: None,
             response: None,
             tests: vec![],
             logs: vec![],
