@@ -265,6 +265,32 @@ fn streams_and_files_are_masked() {
     assert!(!stdout.contains(SESSION), "{stdout}");
 }
 
+#[test]
+fn output_files_mask_secret_variable_echoed_in_body() {
+    const SECRET: &str = "codebaby-secret-42";
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(
+        d,
+        spawn_detail_api(),
+        r#","secretKey":{"value":"codebaby-secret-42","secret":true}"#,
+    );
+    write_case(
+        d,
+        "sec/01-echo.json",
+        r#"{"request":{"method":"GET","url":"{{baseUrl}}/me","headers":{"Authorization":"Bearer {{secretKey}}"}},"expect":{"status":200}}"#,
+    );
+    let resp_dir = d.join("resp");
+    run_cli(
+        &["run", "collections/sec", "-o", resp_dir.to_str().unwrap()],
+        d,
+    );
+    let file = find_file(&resp_dir, "01-echo.resp.json").expect("01-echo.resp.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(text.contains("Bearer ****"), "{text}");
+}
+
 /// 旧版本写下的、没打码的历史记录：没有 request，curl 和 URL 里是原文凭据，响应体回显了 token
 fn write_legacy_record(d: &Path) {
     write_project(d, 9, "");

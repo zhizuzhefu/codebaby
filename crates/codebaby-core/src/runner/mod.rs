@@ -1906,7 +1906,7 @@ impl Runner {
             if let Some(parent) = file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            // 落盘也打码：响应头按头名；响应体与消息里出现的本用例请求凭据换成 ****
+            // 落盘也打码：先按 secret 变量值脱敏（请求快照里的头值已是 ****，收不到原文），再按响应头名、本用例请求凭据替换成 ****
             let secrets = result
                 .request
                 .as_ref()
@@ -1915,13 +1915,18 @@ impl Runner {
             let headers: Vec<(String, String)> = resp_data
                 .headers
                 .iter()
-                .map(|(k, v)| (k.clone(), crate::mask::mask_header_value(k, v).0))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        self.redact_str(&crate::mask::mask_header_value(k, v).0),
+                    )
+                })
                 .collect();
             let frames: Vec<crate::engine::Frame> = resp_data
                 .frames
                 .iter()
                 .map(|f| crate::engine::Frame {
-                    data: crate::mask::replace_secrets(&f.data, &secrets),
+                    data: crate::mask::replace_secrets(&self.redact_str(&f.data), &secrets),
                     ..f.clone()
                 })
                 .collect();
@@ -1931,7 +1936,7 @@ impl Runner {
                 "status": resp_data.status,
                 "durationMs": resp_data.time_ms,
                 "headers": headers,
-                "body": crate::mask::replace_secrets(&resp_data.body, &secrets),
+                "body": crate::mask::replace_secrets(&self.redact_str(&resp_data.body), &secrets),
                 "frames": frames,
                 "evidence": resp_data.evidence,
             });
