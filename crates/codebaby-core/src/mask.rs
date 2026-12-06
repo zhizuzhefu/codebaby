@@ -64,10 +64,11 @@ fn header_arg_re() -> &'static Regex {
     regex(&RE, r"-H '([^':]+): ([^']*)'")
 }
 
-/// 命令里的地址（只在地址里找 URL 参数，不碰请求体）
+/// 命令里的地址（只在地址里找 URL 参数）：遇到引号、尖括号、反斜杠就截止，
+/// 请求体 JSON 里的地址只取到字符串结束，不会延伸进后面的字段
 fn url_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    regex(&RE, r"(?:https?|wss?)://[^\s']+")
+    regex(&RE, r#"(?:https?|wss?)://[^\s'"<>\\]+"#)
 }
 
 /// JSON（含被截断的 JSON）里「键: 标量值」
@@ -165,7 +166,8 @@ fn mask_query(url: &str, found: &mut Vec<String>) -> String {
         return url.to_string();
     };
     let (head, rest) = url.split_at(q + 1);
-    let (query, frag) = match rest.find('#') {
+    // 参数到 `#` 为止；遇到 `"` 也截止（地址嵌在 JSON 文本里时不吞掉后面的内容）
+    let (query, frag) = match rest.find(['#', '"']) {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
@@ -364,11 +366,33 @@ fn mask_form_fields(text: &str) -> String {
         .join("&")
 }
 
-/// 对一段文本（JSON / 截断的 JSON / 表单）做字段名打码；其它文本原样返回
+/// multipart 请求快照：多行，每行 `名=值`（文件为 `名=@路径`）
+fn looks_like_multipart(text: &str) -> bool {
+    text.contains('\n')
+        && text.lines().all(|l| {
+            l.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-.[]%+".contains(c))
+            })
+        })
+}
+
+/// multipart 请求快照逐行打码（与命令里的 `-F` 同一规则）
+fn mask_multipart_lines(text: &str) -> String {
+    text.split('\n')
+        .map(mask_form_field)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 对一段文本（JSON / 截断的 JSON / 表单 / multipart 请求快照）做字段名打码；其它文本原样返回
 pub fn mask_fields_in_text(text: &str, form: bool) -> String {
     let t = text.trim_start();
     if t.starts_with('{') || t.starts_with('[') {
         mask_json_fields(text)
+    } else if looks_like_multipart(text) {
+        mask_multipart_lines(text)
     } else if (form && text.contains('=')) || looks_like_form(text) {
         mask_form_fields(text)
     } else {
@@ -376,38 +400,71 @@ pub fn mask_fields_in_text(text: &str, form: bool) -> String {
     }
 }
 
-/// 命令里的请求体参数（`--data-raw` / `-d` / `-F`）做字段名打码：命令里带着整个请求体
+/// 一个 shell 参数（单引号包裹，或不含空白和引号）
+fn shell_arg_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r#"^(?:'(?:[^']|'\\'')*'|[^\s']+)"#)
+}
+
+/// 对一个 shell 参数的内容做打码：保留原来的引号写法；打码后含 *，没引号的一律用单引号包裹，复制到 shell 里不会被展开
+fn mask_shell_arg(arg: &str, f: impl Fn(&str) -> String) -> String {
+    let quoted = arg.len() >= 2 && arg.starts_with('\'') && arg.ends_with('\'');
+    let inner = if quoted { &arg[1..arg.len() - 1] } else { arg };
+    let masked = f(inner);
+    if masked == inner {
+        arg.to_string()
+    } else if quoted {
+        format!("'{masked}'")
+    } else {
+        format!("'{}'", masked.replace('\'', "'\\''"))
+    }
+}
+
+/// 表单字段一行 `名=值`：名字敏感、值非空且不是文件（`@路径`）时值换成 `****`
+fn mask_form_field(field: &str) -> String {
+    match field.split_once('=') {
+        Some((k, v)) if !v.is_empty() && !v.starts_with('@') && is_sensitive_field(k.trim()) => {
+            format!("{k}={MASK}")
+        }
+        _ => field.to_string(),
+    }
+}
+
+/// websocat 等价命令开头的 `printf '%s\n' <消息…> | `：每条要发送的消息按请求体规则打码（与 frames 一致）
+fn mask_printf_messages(cmd: &str) -> String {
+    const HEAD: &str = "printf '%s\\n' ";
+    let Some(mut rest) = cmd.strip_prefix(HEAD) else {
+        return cmd.to_string();
+    };
+    let mut out = String::from(HEAD);
+    while let Some(m) = shell_arg_re().find(rest) {
+        if m.as_str() == "|" {
+            break;
+        }
+        out.push_str(&mask_shell_arg(m.as_str(), |s| {
+            mask_fields_in_text(s, false)
+        }));
+        rest = &rest[m.end()..];
+        let spaces = rest.len() - rest.trim_start_matches(' ').len();
+        out.push_str(&rest[..spaces]);
+        rest = &rest[spaces..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 命令里的请求体做字段名打码：`--data-raw` / `-d` / `-F` 参数，以及 websocat 命令前 printf 的消息
 fn mask_fields_in_command(cmd: &str) -> String {
+    let cmd = mask_printf_messages(cmd);
     data_arg_re()
-        .replace_all(cmd, |c: &Captures| {
-            let lead = &c[1];
-            let flag = &c[2];
-            let arg = &c[3];
-            let quoted = arg.starts_with('\'');
-            let inner = if quoted { &arg[1..arg.len() - 1] } else { arg };
-            let masked = if flag == "-F" {
-                match inner.split_once('=') {
-                    Some((k, v))
-                        if !v.is_empty() && !v.starts_with('@') && is_sensitive_field(k) =>
-                    {
-                        format!("{k}={MASK}")
-                    }
-                    _ => inner.to_string(),
-                }
+        .replace_all(&cmd, |c: &Captures| {
+            let (lead, flag) = (&c[1], &c[2]);
+            let arg = if flag == "-F" {
+                mask_shell_arg(&c[3], mask_form_field)
             } else {
-                mask_fields_in_text(inner, false)
+                mask_shell_arg(&c[3], |s| mask_fields_in_text(s, false))
             };
-            if masked == inner {
-                c[0].to_string()
-            } else {
-                // 打码后含 *，一律用单引号包裹，复制到 shell 里不会被展开
-                let masked = if quoted {
-                    masked
-                } else {
-                    masked.replace('\'', "'\\''")
-                };
-                format!("{lead}{flag} '{masked}'")
-            }
+            format!("{lead}{flag} {arg}")
         })
         .into_owned()
 }
@@ -444,10 +501,16 @@ fn mask_body_check(t: &mut TestReport) {
 /// 只做字段名打码，凭据的基础层打码由调用方保证已经做过
 pub fn mask_case_fields(c: &mut CaseReport) {
     if let Some(req) = &mut c.request {
-        let form = req.headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("content-type") && v.to_lowercase().contains("form-urlencoded")
-        });
-        req.body = mask_fields_in_text(&req.body, form);
+        let content_type = |part: &str| {
+            req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("content-type") && v.to_lowercase().contains(part)
+            })
+        };
+        req.body = if content_type("multipart/") {
+            mask_multipart_lines(&req.body)
+        } else {
+            mask_fields_in_text(&req.body, content_type("form-urlencoded"))
+        };
     }
     if let Some(cmd) = &mut c.curl {
         *cmd = mask_fields_in_command(cmd);
@@ -485,6 +548,62 @@ pub fn mask_event_fields(ev: &RunEvent) -> Option<RunEvent> {
             line: mask_fields_in_log(line),
         }),
         _ => None,
+    }
+}
+
+/// 地址里名字敏感的查询参数打码
+pub fn mask_url(url: &str) -> String {
+    mask_query(url, &mut vec![])
+}
+
+/// 终端输出的凭据打码：与报告基础层同一套规则。先从整批结果（未打码的 `CaseResult`）的请求头、响应头、
+/// 命令 `-H` 和地址参数里收集原文密值，再逐行打码（按名字 + 长度 ≥ MIN_SECRET_LEN 的密值替换）
+pub struct Masker {
+    secrets: Vec<String>,
+}
+
+impl Masker {
+    pub fn for_results(results: &[crate::runner::CaseResult]) -> Self {
+        let mut found = vec![];
+        for r in results {
+            mask_query(&r.url, &mut found);
+            if let Some(cmd) = &r.curl_cmd {
+                mask_command_collect(cmd, &mut found);
+            }
+            if let Some(req) = &r.request {
+                mask_query(&req.url, &mut found);
+                found.extend(
+                    req.headers
+                        .iter()
+                        .flat_map(|(k, v)| mask_header_value(k, v).1),
+                );
+            }
+            if let Some(resp) = &r.response_snapshot {
+                found.extend(
+                    resp.headers
+                        .iter()
+                        .flat_map(|(k, v)| mask_header_value(k, v).1),
+                );
+            }
+        }
+        Self {
+            secrets: prepare(found),
+        }
+    }
+
+    /// `$ curl …` 行：-H 头、地址参数，再替换密值
+    pub fn command(&self, cmd: &str) -> String {
+        replace_secrets(&mask_command(cmd), &self.secrets)
+    }
+
+    /// 结果表的地址列
+    pub fn url(&self, url: &str) -> String {
+        replace_secrets(&mask_url(url), &self.secrets)
+    }
+
+    /// 错误、检查表达式与失败详情等其余文字
+    pub fn text(&self, text: &str) -> String {
+        replace_secrets(text, &self.secrets)
     }
 }
 
@@ -1061,5 +1180,134 @@ mod tests {
             out.results[0].curl.as_deref(),
             Some(r#"grpcurl -plaintext -d '{"id":1,"apiKey":"****"}' 127.0.0.1:9 a.B/C"#)
         );
+    }
+
+    #[test]
+    fn field_masking_in_websocat_messages() {
+        let mut c = case("ws");
+        c.curl = Some(
+            r#"printf '%s\n' '{"type":"auth","token":"tk-0123456789"}' hello '{"password":"it'\''s"}' | websocat -H 'X-Id: 1' ws://127.0.0.1:9/chat"#
+                .into(),
+        );
+        let mut resp = response(&[], "");
+        resp.frames = vec![crate::engine::Frame {
+            sent: true,
+            kind: "text".into(),
+            data: r#"{"type":"auth","token":"tk-0123456789"}"#.into(),
+            at_ms: 0,
+        }];
+        c.response = Some(resp);
+        let out = mask_for_export(&report(vec![c]));
+        let c = &out.results[0];
+        assert_eq!(
+            c.curl.as_deref(),
+            Some(
+                r#"printf '%s\n' '{"type":"auth","token":"****"}' hello '{"password":"****"}' | websocat -H 'X-Id: 1' ws://127.0.0.1:9/chat"#
+            )
+        );
+        assert_eq!(
+            c.response.as_ref().unwrap().frames[0].data,
+            r#"{"type":"auth","token":"****"}"#,
+            "与 frames 一致"
+        );
+    }
+
+    #[test]
+    fn field_masking_multipart_lines() {
+        // multipart 的请求快照：每个字段一行「名=值」，文件为「名=@路径」
+        let body = "user=u1\npassword=pw-123456\napi_key=k\navatar=@fixtures/a.png";
+        let want = "user=u1\npassword=****\napi_key=****\navatar=@fixtures/a.png";
+        let mut c = case("mp");
+        c.request = Some(request(&[], body));
+        let out = mask_for_export(&report(vec![c.clone()]));
+        assert_eq!(out.results[0].request.as_ref().unwrap().body, want);
+        // 显式的 multipart Content-Type 也一样
+        c.request = Some(request(
+            &[("Content-Type", "multipart/form-data; boundary=x")],
+            body,
+        ));
+        let out = mask_for_export(&report(vec![c]));
+        assert_eq!(out.results[0].request.as_ref().unwrap().body, want);
+        // 文件字段名即使敏感也不改（值是路径）
+        assert_eq!(
+            mask_fields_in_text("secret=@k.pem\nname=x", false),
+            "secret=@k.pem\nname=x"
+        );
+        // 多行但不是「名=值」的纯文本不动
+        assert_eq!(
+            mask_fields_in_text("password=x\nhello world", false),
+            "password=x\nhello world"
+        );
+    }
+
+    #[test]
+    fn urls_inside_request_bodies_keep_json_intact() {
+        let body = r#"{"cb":"https://a/b?token=abcdefgh1","n":1}"#;
+        let mut c = case("cb");
+        c.request = Some(request(&[], body));
+        c.curl = Some(format!(
+            "curl -X POST http://127.0.0.1:9/x --data-raw '{body}'"
+        ));
+        c.response = Some(response(&[], body));
+        let mut r = report(vec![c]);
+        mask_report(&mut r);
+        let c = &r.results[0];
+        let masked = r#"{"cb":"https://a/b?token=****","n":1}"#;
+        assert_eq!(
+            c.curl.as_deref(),
+            Some(format!("curl -X POST http://127.0.0.1:9/x --data-raw '{masked}'").as_str())
+        );
+        // 只有参数值被替换，JSON 结构逐字节不变
+        assert_eq!(c.request.as_ref().unwrap().body, masked);
+        assert_eq!(c.response.as_ref().unwrap().body, masked);
+        assert_eq!(
+            mask_command(r#"x "https://a/b?token=abc" y"#),
+            r#"x "https://a/b?token=****" y"#
+        );
+    }
+
+    #[test]
+    fn terminal_masker_uses_report_rules() {
+        use crate::runner::CaseResult;
+        let mut me = CaseResult::placeholder("collections/api/02-me.json", "查询", None);
+        me.url = "http://127.0.0.1:9/me?access_token=abcdefgh123&page=2".into();
+        me.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: me.url.clone(),
+            headers: vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
+            body: format!(r#"{{"t":"{TOKEN}"}}"#),
+            truncated: false,
+        });
+        me.curl_cmd = Some(format!(
+            "curl -X POST 'http://127.0.0.1:9/me?access_token=abcdefgh123&page=2' -H 'Authorization: Bearer {TOKEN}' --data-raw '{{\"t\":\"{TOKEN}\"}}'"
+        ));
+        // 03 只在请求体里带着 02 头里用过的 token：跨用例收集
+        let mut other = CaseResult::placeholder("collections/api/03-x.json", "其它", None);
+        other.curl_cmd = Some(format!(
+            "curl -X POST http://127.0.0.1:9/x --data-raw '{{\"t\":\"{TOKEN}\"}}'"
+        ));
+        let m = Masker::for_results(&[me, other]);
+        assert_eq!(
+            m.command(&format!(
+                "curl -X POST 'http://127.0.0.1:9/me?access_token=abcdefgh123&page=2' -H 'Authorization: Bearer {TOKEN}' --data-raw '{{\"t\":\"{TOKEN}\"}}'"
+            )),
+            "curl -X POST 'http://127.0.0.1:9/me?access_token=****&page=2' -H 'Authorization: Bearer ****' --data-raw '{\"t\":\"****\"}'"
+        );
+        assert_eq!(
+            m.command(&format!(
+                "curl -X POST http://127.0.0.1:9/x --data-raw '{{\"t\":\"{TOKEN}\"}}'"
+            )),
+            "curl -X POST http://127.0.0.1:9/x --data-raw '{\"t\":\"****\"}'"
+        );
+        assert_eq!(
+            m.url("http://127.0.0.1:9/me?access_token=abcdefgh123&page=2"),
+            "http://127.0.0.1:9/me?access_token=****&page=2"
+        );
+        assert_eq!(
+            m.text(&format!("期望 \"x\"，实际 \"Bearer {TOKEN}\"")),
+            "期望 \"x\"，实际 \"Bearer ****\""
+        );
+        // 短值、无关文本不动
+        assert_eq!(m.text("期望 43，实际 42"), "期望 43，实际 42");
     }
 }

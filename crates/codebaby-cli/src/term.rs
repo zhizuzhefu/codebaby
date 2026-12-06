@@ -57,7 +57,12 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
         .max()
         .unwrap_or(0)
         .max(4);
-    let urls: Vec<String> = results.iter().map(|r| display_url(&r.url)).collect();
+    // 与 --report json 同一套凭据打码：地址参数、命令、错误、检查详情（跨用例收集密值）
+    let masker = codebaby_core::mask::Masker::for_results(results);
+    let urls: Vec<String> = results
+        .iter()
+        .map(|r| display_url(&masker.url(&r.url)))
+        .collect();
     let url_w = urls.iter().map(|u| display_width(u)).max().unwrap_or(3);
 
     for (r, url) in results.iter().zip(urls.iter()) {
@@ -90,10 +95,7 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
 
         if verbose {
             if let Some(cmd) = &r.curl_cmd {
-                println!(
-                    "    {CYAN}$ {}{RESET}",
-                    codebaby_core::mask::mask_command(cmd)
-                );
+                println!("    {CYAN}$ {}{RESET}", masker.command(cmd));
             }
             if let Some(b) = &r.body_preview {
                 println!("    {DIM}body: {b}{RESET}");
@@ -105,7 +107,7 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
             }
         }
         if let Some(e) = &r.error {
-            println!("    {RED}↳ {e}{RESET}");
+            println!("    {RED}↳ {}{RESET}", masker.text(e));
         }
         let evidence = r
             .response_snapshot
@@ -123,9 +125,12 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
             } else {
                 (RED, RED.to_string())
             };
-            println!("    {sym}{sym}{RESET} {c}[{i}] {}{RESET}", t.expr);
+            println!(
+                "    {sym}{sym}{RESET} {c}[{i}] {}{RESET}",
+                masker.text(&t.expr)
+            );
             if let Some(d) = &t.detail {
-                let d = d.replace('\n', " ");
+                let d = masker.text(d).replace('\n', " ");
                 println!("      {DIM}↳ {d}{RESET}");
             }
         }

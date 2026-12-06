@@ -466,3 +466,128 @@ fn history_json_masks_legacy_records() {
     assert_eq!(h[0]["meta"]["id"], "1700000000000-cli-1");
     assert_eq!(c["tests"][0]["expr"], "status = 200");
 }
+
+/// 任意请求都回 200 `{"ok":true}`
+fn ok_api(_raw: &[u8]) -> TestResponse {
+    (
+        200,
+        "application/json".into(),
+        vec![],
+        br#"{"ok":true}"#.to_vec(),
+    )
+}
+
+#[test]
+fn websocat_messages_masked_in_stream() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, 9, r#","wsBase":"ws://127.0.0.1:9""#);
+    write_case(
+        d,
+        "ws/01-auth.json",
+        r#"{"ws":{"url":"{{wsBase}}/chat","steps":[{"send":{"type":"auth","token":"tk-0123456789"}}]}}"#,
+    );
+    let out = run_cli(&["run", "collections/ws", "--dry-run", "--json-stream"], d);
+    let stream = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!stream.contains("tk-0123456789"), "{stream}");
+    let finished: Value = stream
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["event"] == "caseFinished")
+        .unwrap();
+    let curl = finished["result"]["curl"].as_str().unwrap();
+    assert!(
+        curl.starts_with(r#"printf '%s\n' '{"type":"auth","token":"****"}' | websocat"#),
+        "{curl}"
+    );
+}
+
+#[test]
+fn multipart_password_masked_on_export() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, spawn_server(ok_api), "");
+    write_case(
+        d,
+        "mp/01-upload.json",
+        r#"{"request":{"method":"POST","url":"{{baseUrl}}/upload","body":{"multipart":{"user":"u1","password":"pw-123456"}}},"expect":{"status":200}}"#,
+    );
+    let out = run_cli(&["run", "collections/mp", "--report", "json"], d);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = export(d, &["-f", "json"], "o.json");
+    let r: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        find(&r, "01-upload.json")["request"]["body"],
+        "password=****\nuser=u1",
+        "multipart 字段按名字排序，每行「名=值」"
+    );
+    let html = export(d, &["-f", "html"], "o.html");
+    for (name, body) in [("json", &json), ("html", &html)] {
+        assert!(!body.contains("pw-123456"), "{name} 含密码");
+    }
+}
+
+#[test]
+fn request_body_urls_keep_history_json_intact() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_project(d, spawn_server(ok_api), "");
+    write_case(
+        d,
+        "cb/01-hook.json",
+        r#"{"request":{"method":"POST","url":"{{baseUrl}}/hook","body":{"text":"{\"cb\":\"https://a/b?token=abcdefgh1\",\"n\":1}"}},"expect":{"status":200}}"#,
+    );
+    let out = run_cli(&["run", "collections/cb", "--report", "json", "-v"], d);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let masked = r#"{"cb":"https://a/b?token=****","n":1}"#;
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let c = find(&r, "01-hook.json");
+    // 只有 URL 参数值被替换，JSON 结构逐字节不变（stdout 与历史）
+    assert_eq!(c["request"]["body"], masked, "{c:#}");
+    assert!(c["curl"].as_str().unwrap().contains(masked), "{c:#}");
+    let hist = std::fs::read_to_string(&history_files(d)[0]).unwrap();
+    let hist: Value = serde_json::from_str(&hist).unwrap();
+    assert_eq!(find(&hist, "01-hook.json")["request"]["body"], masked);
+}
+
+#[test]
+fn terminal_output_is_masked() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    write_api_fixture(d, spawn_detail_api());
+    // 带敏感查询参数、请求体里也带 token、失败检查的 detail 回显 token
+    write_case(
+        d,
+        "api/04-echo.json",
+        r#"{"name":"回显","request":{"method":"POST","url":"{{baseUrl}}/me?access_token=abcdefgh123&page=2","headers":{"Authorization":"Bearer {{token}}"},"body":{"json":{"t":"{{token}}"}}},
+           "expect":{"body":{"data.auth":"x"}}}"#,
+    );
+    for args in [
+        &["run", "collections/api"][..],
+        &["run", "collections/api", "-v"][..],
+    ] {
+        let out = run_cli(args, d);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(!stdout.contains(TOKEN), "{args:?}: {stdout}");
+        assert!(!stdout.contains(SESSION), "{args:?}: {stdout}");
+        assert!(!stdout.contains("abcdefgh123"), "{args:?}: {stdout}");
+        assert!(stdout.contains("access_token=****"), "{args:?}: {stdout}");
+        assert!(
+            stdout.contains("实际 \"Bearer ****\""),
+            "{args:?}: {stdout}"
+        );
+    }
+    let out = run_cli(&["run", "collections/api", "-v"], d);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains(r#"--data-raw '{"t":"****"}'"#), "{stdout}");
+}
