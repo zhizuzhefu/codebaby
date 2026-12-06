@@ -1,5 +1,6 @@
 //! 项目与文件脚手架：`codebaby init` / `codebaby new` 与 Desktop 的新建、重命名、删除共用。
 use anyhow::{anyhow, bail, Context, Result};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// 脚手架写入结果
@@ -132,6 +133,91 @@ pub fn ensure_local_env_ignored(root: &Path) -> Result<()> {
     text.push_str(LOCAL_IGNORE);
     text.push('\n');
     crate::fsx::write(&path, text).with_context(|| format!("写入失败: {}", path.display()))
+}
+
+/// 用户级根目录的环境变量
+pub const HOME_ENV: &str = "CODEBABY_HOME";
+
+/// 用户级根目录：`$CODEBABY_HOME`（非空；相对路径按 cwd 解析）→ `$HOME/.codebaby` → `None`
+pub fn codebaby_home() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    codebaby_home_from(
+        std::env::var_os(HOME_ENV).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        &cwd,
+    )
+}
+
+/// [`codebaby_home`] 的可测版本：环境由参数注入
+pub fn codebaby_home_from(
+    codebaby_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(h) = codebaby_home.filter(|h| !h.is_empty()) {
+        let p = PathBuf::from(h);
+        return Some(if p.is_absolute() { p } else { cwd.join(p) });
+    }
+    home.filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".codebaby"))
+}
+
+/// 用户级项目目录 `<根>/projects`
+pub fn user_projects_dir() -> Option<PathBuf> {
+    codebaby_home().map(|h| h.join("projects"))
+}
+
+/// `root` 规范化后是否位于 [`user_projects_dir`] 之下
+pub fn is_user_project(root: &Path) -> bool {
+    let Some(base) = user_projects_dir() else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(root).starts_with(canon(&base))
+}
+
+/// `init` 的目标目录落在哪
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitPlace {
+    /// 显式写了路径
+    Explicit,
+    /// 当前目录（缺省行为）
+    Cwd,
+    /// `--name`：用户级目录
+    UserNamed,
+    /// 在 Git 仓库里且当前目录不是项目：用户级目录，名字取自仓库名
+    UserFromGit { repo: PathBuf },
+}
+
+/// 解析 `init` 的目标目录。顺序：path 显式 → name → cwd 已有 codebaby.json → 在 Git 仓库里（改到用户级目录）→ cwd
+pub fn resolve_init_dir(
+    path: Option<&str>,
+    name: Option<&str>,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<(PathBuf, InitPlace)> {
+    const NO_HOME: &str = "找不到用户目录：设置 CODEBABY_HOME，或写路径 codebaby init <路径>";
+    if let Some(p) = path {
+        return Ok((PathBuf::from(p), InitPlace::Explicit));
+    }
+    if let Some(n) = name {
+        check_name(n)?;
+        let home = home.ok_or_else(|| anyhow!(NO_HOME))?;
+        return Ok((home.join("projects").join(n.trim()), InitPlace::UserNamed));
+    }
+    if cwd.join(crate::runner::discover::PROJECT_FILE).exists() {
+        return Ok((PathBuf::from("."), InitPlace::Cwd));
+    }
+    if let Some(repo) = crate::guide::find_git_root(cwd) {
+        let home = home.ok_or_else(|| anyhow!(NO_HOME))?;
+        let base = repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = home.join("projects").join(slug(&base));
+        return Ok((dir, InitPlace::UserFromGit { repo }));
+    }
+    Ok((PathBuf::from("."), InitPlace::Cwd))
 }
 
 /// 初始化项目脚手架（已存在的文件跳过，不覆盖）
@@ -576,6 +662,80 @@ pub fn delete(path: &Path) -> Result<Deleted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_home_resolution_order() {
+        use std::ffi::OsStr;
+        let cwd = Path::new("/work/cwd");
+        let o = |s: &'static str| Some(OsStr::new(s));
+        assert_eq!(
+            codebaby_home_from(o("/data/cb"), o("/home/u"), cwd),
+            Some(PathBuf::from("/data/cb"))
+        );
+        assert_eq!(
+            codebaby_home_from(o("rel/cb"), o("/home/u"), cwd),
+            Some(PathBuf::from("/work/cwd/rel/cb"))
+        );
+        assert_eq!(
+            codebaby_home_from(o(""), o("/home/u"), cwd),
+            Some(PathBuf::from("/home/u/.codebaby"))
+        );
+        assert_eq!(
+            codebaby_home_from(None, o("/home/u"), cwd),
+            Some(PathBuf::from("/home/u/.codebaby"))
+        );
+        assert_eq!(codebaby_home_from(None, None, cwd), None);
+        assert_eq!(codebaby_home_from(o(""), o(""), cwd), None);
+    }
+
+    #[test]
+    fn resolve_init_dir_branches() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let plain = t.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let repo = t.path().join("My Repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let proj = repo.join("e2e");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("codebaby.json"), "{}").unwrap();
+
+        // 显式路径，哪怕在仓库里
+        assert_eq!(
+            resolve_init_dir(Some("e2e"), None, &repo, Some(&home)).unwrap(),
+            (PathBuf::from("e2e"), InitPlace::Explicit)
+        );
+        // --name
+        assert_eq!(
+            resolve_init_dir(None, Some("shop-api"), &plain, Some(&home)).unwrap(),
+            (home.join("projects/shop-api"), InitPlace::UserNamed)
+        );
+        // 已是项目：留在当前目录
+        assert_eq!(
+            resolve_init_dir(None, None, &proj, Some(&home)).unwrap(),
+            (PathBuf::from("."), InitPlace::Cwd)
+        );
+        // 在仓库里且不是项目：用户级目录，名字 = slug(仓库名)
+        let (dir, place) = resolve_init_dir(None, None, &repo, Some(&home)).unwrap();
+        assert_eq!(dir, home.join("projects/my-repo"));
+        assert!(matches!(place, InitPlace::UserFromGit { .. }));
+        // 不在仓库里：当前目录
+        assert_eq!(
+            resolve_init_dir(None, None, &plain, Some(&home)).unwrap(),
+            (PathBuf::from("."), InitPlace::Cwd)
+        );
+        // 需要用户目录却没有
+        let e = resolve_init_dir(None, Some("x"), &plain, None).unwrap_err();
+        assert!(format!("{e}").contains("CODEBABY_HOME"), "{e}");
+        assert!(resolve_init_dir(None, None, &repo, None).is_err());
+        // 不合法名字
+        for bad in ["", "a/b", "a\\b", ".hidden"] {
+            assert!(
+                resolve_init_dir(None, Some(bad), &plain, Some(&home)).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     /// DevTools「Copy as cURL」原样粘贴：续行、$'…'、-b、--data-raw JSON
     #[test]

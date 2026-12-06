@@ -632,7 +632,11 @@ fn write_agent_entry_in(
     past: &[&str],
 ) -> Result<Vec<ScaffoldEntry>> {
     let git_root = find_git_root(root);
-    if claude_rules || is_host_git_repo(root, git_root.as_deref(), past) {
+    // 用户级项目（<CODEBABY_HOME>/projects 之下）永远是独立仓：即使用户目录本身在某个 Git 仓库里，
+    // 也不往那个仓库的 .claude/rules 写；显式 --claude-rules 仍按要求写
+    let host = !crate::scaffold::is_user_project(root)
+        && is_host_git_repo(root, git_root.as_deref(), past);
+    if claude_rules || host {
         let (path, rel) = claude_rule_target(root);
         let content = claude_rule_content(rel.as_deref());
         let stale = update
@@ -724,8 +728,8 @@ mod tests {
     #[test]
     fn quickstart_is_small_and_topics_resolve() {
         assert!(
-            QUICKSTART.len() <= 6 * 1024,
-            "速查卡应保持在 6KB 内：{} 字节",
+            QUICKSTART.len() <= 6 * 1024 + 512,
+            "速查卡应保持在 6.5KB 内：{} 字节",
             QUICKSTART.len()
         );
         for (key, alias, _, _) in TOPICS {

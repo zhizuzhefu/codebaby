@@ -127,8 +127,8 @@ make mac-app && make install-mac                            # macOS 桌面端，
 ## 快速上手
 
 ```bash
-codebaby init myapi --base-url http://localhost:8080     # 生成项目：dev / prod 环境、示例用例；被测服务地址写进 dev
-cd myapi                                                    # 地址以后要改：codebaby vars set baseUrl <地址> -e dev
+codebaby init --name myapi --base-url http://localhost:8080   # 生成项目到 ~/.codebaby/projects/myapi：dev / prod 环境、示例用例；被测服务地址写进 dev
+cd ~/.codebaby/projects/myapi                               # 地址以后要改：codebaby vars set baseUrl <地址> -e dev
 codebaby new case collections/orders 创建订单 -m post    # 新建一个用例
 codebaby send collections/orders/01-创建订单.json --suggest   # 发一次，看真实响应，并给出断言建议
 codebaby run                                             # 跑全部用例
@@ -211,7 +211,8 @@ codebaby run --report junit > junit.xml        # 退出码照常：0 通过 / 1 
 
 `codebaby init` / `codebaby guide --init` 会自动按仓库类型写入精简 AI 规则（包含覆盖清单、禁止改 `expect` 迎合报错、证据驱动交付等铁律）：
 - **独立测试仓库**：写入根目录 `AGENTS.md` 和 `CLAUDE.md`
-- **业务 Git 仓库**（推荐放子目录，如 `codebaby init e2e`）：自动写入 `<git 根>/.claude/rules/codebaby.md`，绝不触碰业务仓库原有的 `CLAUDE.md` / `AGENTS.md`，并对 `.gitignore` 幂等补齐 `.codebaby/` 和 `envs/*.local.json`
+- **用户目录（默认）**：`codebaby init --name <项目>` 建到 `~/.codebaby/projects/<项目>`（`CODEBABY_HOME` 可改根目录），按独立仓写 `AGENTS.md` 和 `CLAUDE.md`。在业务 Git 仓库里不写路径直接 `codebaby init`，也会改建到这里，仓库里不会多出任何文件
+- **业务 Git 仓库**（需要放进仓库时显式写路径，如 `codebaby init e2e`）：自动写入 `<git 根>/.claude/rules/codebaby.md`，绝不触碰业务仓库原有的 `CLAUDE.md` / `AGENTS.md`，并对 `.gitignore` 幂等补齐 `.codebaby/` 和 `envs/*.local.json`
 
 AI 写完之后，按 `codebaby fmt --fix` → `codebaby validate --report json` → `codebaby verify --plan` → `codebaby verify --report json` 闭环验收。
 

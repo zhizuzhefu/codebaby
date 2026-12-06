@@ -12,6 +12,10 @@
 | 断言 | 响应应该是什么样 | 用例的 `expect` |
 | 流程 | 按顺序跑几个集合 / 用例；API / Web / Android / Mac 可混在一个流程 | `codebaby.json` 的 `workflows` |
 
+## 新建项目放哪
+
+`codebaby init --name <项目>` 建到 `~/.codebaby/projects/<项目>`（`CODEBABY_HOME` 可改根目录）。不要在业务仓库里建项目，除非用户要求；要放进仓库，写路径：`codebaby init e2e`。之后 `cd` 进项目目录再写用例。
+
 ## 一个完整的用例
 
 ```json case

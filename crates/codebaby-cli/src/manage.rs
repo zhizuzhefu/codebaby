@@ -2,8 +2,13 @@
 
 use super::*;
 
-pub(crate) fn cmd_init(path: Option<&str>, base_url: Option<&str>) -> u8 {
-    let dir = PathBuf::from(path.unwrap_or("."));
+pub(crate) fn cmd_init(path: Option<&str>, name: Option<&str>, base_url: Option<&str>) -> u8 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (dir, place) =
+        match scaffold::resolve_init_dir(path, name, &cwd, scaffold::codebaby_home().as_deref()) {
+            Ok(r) => r,
+            Err(e) => return fatal(format!("{e:#}")),
+        };
     match scaffold::init_project_with(&dir, base_url) {
         Ok(entries) => {
             for e in entries {
@@ -13,19 +18,34 @@ pub(crate) fn cmd_init(path: Option<&str>, base_url: Option<&str>) -> u8 {
                     eprintln!("跳过已存在: {}", e.path.display());
                 }
             }
-            let cd = path
-                .filter(|p| *p != ".")
-                .map(|p| format!("cd {p} && "))
-                .unwrap_or_default();
-            println!("\n完成。下一步：");
+            let abs = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                cwd.join(&dir)
+            };
+            let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let abs_s = abs.display().to_string();
+            println!("\n项目位置: {abs_s}");
+            if let scaffold::InitPlace::UserFromGit { repo } = &place {
+                println!(
+                    "  当前目录在 Git 仓库（{}）里，项目建在用户目录，不改动仓库。要放进仓库请写路径，如 codebaby init e2e",
+                    repo.display()
+                );
+            }
+            let cd = if dir == std::path::Path::new(".") {
+                String::new()
+            } else {
+                format!("cd '{abs_s}' && ")
+            };
+            println!("完成。下一步：");
             if base_url.is_none() {
                 println!("  1. 告诉它被测服务在哪（示例用例会请求 http://localhost:8080，没有这个服务时先改成你的）：");
                 println!("       {cd}codebaby vars set baseUrl http://主机:端口 -e dev");
-                println!("  2. 跑一遍：codebaby run");
+                println!("  2. 跑一遍：{cd}codebaby run");
             } else {
                 println!("  跑一遍（被测服务要先启动）：{cd}codebaby run");
             }
-            println!("  新建自己的用例：codebaby new case collections/<目录> <名字>；写法速查：codebaby guide");
+            println!("  新建自己的用例：{cd}codebaby new case collections/<目录> <名字>；写法速查：codebaby guide");
             0
         }
         Err(e) => err(format!("{e:#}")),

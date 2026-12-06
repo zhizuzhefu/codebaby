@@ -85,8 +85,12 @@ codebaby verify --workflow smoke -e test --report json \
 
 ## 其他
 
+`CODEBABY_HOME` 指定用户级根目录，项目建在 `<根>/projects/<名字>`；没设置时用 `~/.codebaby`。
+
 ```bash
-codebaby init                          # 项目骨架 + AI 入口（独立仓 AGENTS.md/CLAUDE.md；业务 Git 仓自动写 .claude/rules/codebaby.md）
+codebaby init --name myapi             # 项目建到 ~/.codebaby/projects/myapi（骨架 + 独立仓 AGENTS.md/CLAUDE.md），当前目录不动
+codebaby init                          # 缺省建在当前目录；在 Git 仓库里且当前目录不是项目时，改建到 ~/.codebaby/projects/<仓库名>，仓库里不写任何文件
+codebaby init e2e                      # 写了路径就建在该路径，包括 Git 仓库内（业务 Git 仓自动写 .claude/rules/codebaby.md）
 codebaby guide --init                  # 已有项目补 AI 入口（加 --claude-rules 强制写 .claude/rules/codebaby.md；--update 更新旧版）
 codebaby schema --all                  # 四类配置文件的 JSON Schema
 codebaby about                         # 版本、官网、源码、文档与反馈地址

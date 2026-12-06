@@ -28,7 +28,11 @@ fn main() -> ExitCode {
         std::env::set_var(codebaby_core::engine::proxy::ENV_OVERRIDE, p);
     }
     let code = match cli.cmd {
-        Cmd::Init { path, base_url } => cmd_init(path.as_deref(), base_url.as_deref()),
+        Cmd::Init {
+            path,
+            name,
+            base_url,
+        } => cmd_init(path.as_deref(), name.as_deref(), base_url.as_deref()),
         Cmd::New { what } => cmd_new(what),
         Cmd::Grpc { action } => cmd_grpc(action),
         Cmd::Web { action } => cmd_web(action),

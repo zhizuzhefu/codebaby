@@ -908,7 +908,7 @@ fn init_in_host_git_repo_avoids_conflicts_and_appends_gitignore() {
     std::fs::write(root.join("package.json"), "{}\n").unwrap();
     std::fs::write(root.join("CLAUDE.md"), "# host claude\n").unwrap();
     std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
-    assert!(run_cli(&["init"], root).status.success());
+    assert!(run_cli(&["init", "."], root).status.success());
     assert_eq!(
         std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
         "# host claude\n"
@@ -922,11 +922,178 @@ fn init_in_host_git_repo_avoids_conflicts_and_appends_gitignore() {
         "{gi}"
     );
     // 再次 init 不重复追加 .gitignore
-    assert!(run_cli(&["init"], root).status.success());
+    assert!(run_cli(&["init", "."], root).status.success());
     assert_eq!(
         std::fs::read_to_string(root.join(".gitignore")).unwrap(),
         gi
     );
+}
+
+/// 带 CODEBABY_HOME 的调用：测试绝不写真实的 ~/.codebaby
+fn run_cli_home(
+    args: &[&str],
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+) -> std::process::Output {
+    Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("NO_COLOR")
+        .env("CODEBABY_HOME", home)
+        .output()
+        .expect("启动 codebaby 失败")
+}
+
+/// 递归列出目录下所有文件及内容（用来断言「一个字节都没动」）
+fn snapshot_tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut ents: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        ents.sort();
+        for p in ents {
+            let rel = p.strip_prefix(base).unwrap().display().to_string();
+            if p.is_dir() {
+                out.push((format!("{rel}/"), vec![]));
+                walk(base, &p, out);
+            } else {
+                out.push((rel, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn init_name_creates_user_level_project() {
+    let cwd = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let o = run_cli_home(
+        &[
+            "init",
+            "--name",
+            "shop-api",
+            "--base-url",
+            "http://localhost:9",
+        ],
+        cwd.path(),
+        home.path(),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let proj = home.path().join("projects/shop-api");
+    let proj_abs = std::fs::canonicalize(&proj).unwrap();
+    for f in [
+        "codebaby.json",
+        "envs/dev.json",
+        "collections/demo/collection.json",
+        ".gitignore",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ] {
+        assert!(proj.join(f).exists(), "{f}");
+    }
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "当前目录不应生成任何文件"
+    );
+    let out = strip_ansi(&String::from_utf8_lossy(&o.stdout));
+    let first = out
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("创建"))
+        .unwrap_or("");
+    assert!(first.starts_with("项目位置: "), "{out}");
+    assert!(
+        out.contains(&format!("cd '{}' && ", proj_abs.display())),
+        "{out}"
+    );
+    assert!(!out.contains("不改动仓库"), "{out}");
+
+    // 不合法名字：退出码 2，什么都不创建
+    for bad in ["a/b", "a\\b", ".hidden", ""] {
+        let h2 = TempDir::new().unwrap();
+        let o = run_cli_home(&["init", "--name", bad], cwd.path(), h2.path());
+        assert_eq!(o.status.code(), Some(2), "{bad}");
+        assert!(
+            !String::from_utf8_lossy(&o.stderr).trim().is_empty(),
+            "{bad}"
+        );
+        assert_eq!(std::fs::read_dir(h2.path()).unwrap().count(), 0, "{bad}");
+    }
+    // PATH 与 --name 冲突
+    let o = run_cli_home(&["init", "p", "--name", "x"], cwd.path(), home.path());
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn init_in_git_repo_defaults_to_user_dir() {
+    let repo_dir = TempDir::new().unwrap();
+    let repo = repo_dir.path().join("Biz Repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("package.json"), "{}\n").unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "# host\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    let home = TempDir::new().unwrap();
+    let before = snapshot_tree(&repo);
+    let o = run_cli_home(&["init"], &repo, home.path());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(snapshot_tree(&repo), before, "仓库里不能新增或修改任何文件");
+    let proj = home.path().join("projects/biz-repo");
+    assert!(proj.join("codebaby.json").exists());
+    let proj = std::fs::canonicalize(&proj).unwrap();
+    let out = strip_ansi(&String::from_utf8_lossy(&o.stdout));
+    assert!(
+        out.contains(&format!("项目位置: {}", proj.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains("不改动仓库") && out.contains("codebaby init e2e"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("cd '{}' && ", proj.display())),
+        "{out}"
+    );
+    // 再跑一次：成功，结果相同
+    let o2 = run_cli_home(&["init"], &repo, home.path());
+    assert!(o2.status.success());
+    assert_eq!(snapshot_tree(&repo), before);
+}
+
+#[test]
+fn init_in_existing_repo_project_stays_put() {
+    let repo_dir = TempDir::new().unwrap();
+    let repo = repo_dir.path();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("e2e")).unwrap();
+    std::fs::write(repo.join("e2e/codebaby.json"), "{\"version\":1}\n").unwrap();
+    let home = TempDir::new().unwrap();
+    let o = run_cli_home(&["init"], &repo.join("e2e"), home.path());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(repo.join("e2e/envs/dev.json").exists());
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "CODEBABY_HOME 下不应有文件"
+    );
+}
+
+#[test]
+fn init_user_project_never_writes_outside() {
+    let t = TempDir::new().unwrap();
+    std::fs::create_dir(t.path().join(".git")).unwrap();
+    let home = t.path().join("dot/codebaby");
+    let o = run_cli_home(&["init", "--name", "x"], t.path(), &home);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let proj = home.join("projects/x");
+    assert!(proj.join("AGENTS.md").exists() && proj.join("CLAUDE.md").exists());
+    let o = run_cli_home(&["guide", "--init", "--update"], &proj, &home);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(proj.join("AGENTS.md").exists());
+    assert!(!t.path().join(".claude").exists());
 }
 
 /// verify 用的项目：被测服务 = 测试内回显（codebaby 不负责启动服务）

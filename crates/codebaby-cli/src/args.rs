@@ -23,10 +23,13 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
-    /// 初始化项目脚手架
+    /// 初始化项目脚手架。缺省建在当前目录；在 Git 仓库里且当前目录不是项目时，改建到用户目录 ~/.codebaby/projects/<仓库名>（仓库里不写任何文件）；`--name` 直接建到 ~/.codebaby/projects/<项目名>（可用 CODEBABY_HOME 改根目录）；写了路径则建到该路径
     Init {
-        /// 目标目录（缺省当前目录）
+        /// 目标目录（写了就建在这里，包括 Git 仓库内）
         path: Option<String>,
+        /// 项目名：建到用户目录 ~/.codebaby/projects/<项目名>（与 PATH 二选一）
+        #[arg(long, value_name = "项目名", conflicts_with = "path")]
+        name: Option<String>,
         /// 被测服务的地址，写进 dev 环境的 baseUrl（缺省 http://localhost:8080，之后可用 `vars set baseUrl` 改）
         #[arg(long, value_name = "URL")]
         base_url: Option<String>,
