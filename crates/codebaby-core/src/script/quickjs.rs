@@ -494,8 +494,8 @@ impl ScriptHost for QuickJsHost {
                                 truncate(&resp.body, 200)
                             ))
                         },
-..Default::default()
-});
+                        ..Default::default()
+                    });
                 } else if let Some(errj) = out.strip_prefix("E:") {
                     // 执行错误 ≠ 断言失败：表达式本身抛异常（多为 null/undefined 链式取值），
                     // 属配置问题，给出精确定位与修复提示
@@ -520,15 +520,15 @@ impl ScriptHost for QuickJsHost {
                         expr: expr.clone(),
                         pass: false,
                         detail: Some(detail),
-..Default::default()
-});
+                        ..Default::default()
+                    });
                 } else {
                     results.push(TestOutcome {
                         expr: expr.clone(),
                         pass: false,
                         detail: Some(format!("内部协议异常: {out}")),
-..Default::default()
-});
+                        ..Default::default()
+                    });
                 }
             }
             Ok(results)
