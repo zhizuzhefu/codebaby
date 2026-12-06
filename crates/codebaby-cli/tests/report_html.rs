@@ -130,6 +130,13 @@ fn api_case_details_render() {
     let d = dir.path();
     let port = spawn_detail_api();
     write_api_fixture(d, port);
+    // AC39：01-login 写场景描述，02-me 没有
+    write_case(
+        d,
+        "api/01-login.json",
+        r#"{"name":"登录","description":"登录后拿到 token","request":{"method":"POST","url":"{{baseUrl}}/login","headers":{"X-Case":"detail"},"body":{"json":{"name":"alice"}}},
+           "expect":{"status":200,"body":{"code":0}},"capture":{"token":"data.token"}}"#,
+    );
     write_case(
         d,
         "api/04-no-expect.json",
@@ -160,14 +167,13 @@ fn api_case_details_render() {
     );
     run_cli(&["run", "collections/api", "--report", "json"], d);
 
-    // AC39（description 的展示）依赖 Task 6 的 CaseReport.description：本基线的运行记录会丢掉这个未知字段，
-    // 待 Task 6 合入、rebase 之后补端到端断言（用例文件写 description，断言 `#c0 .desc` 与 `#c1 .desc` 数量为 0）
     let path = latest_record(d);
     let html = export_html(d, &record_id(&path));
 
     assert_in_browser(
         &html,
         &[
+            has("#c0 .desc", "登录后拿到 token"),
             count("#c1 .desc", 0),
             // AC13：检查项表，通过的显示实际值，失败的显示期望与实际
             has("#c1 table.checks", "body.data.uid = 42"),
@@ -335,7 +341,7 @@ fn user_data_is_escaped_everywhere() {
     write_case(
         d,
         "api/01-evil.json",
-        r#"{"name":"恶意","request":{"method":"POST","url":"{{baseUrl}}/evil?q=<b/class=pwn>u</b>",
+        r#"{"name":"恶意","description":"<img src=x onerror=alert(1)><b/class=pwn>d</b>","request":{"method":"POST","url":"{{baseUrl}}/evil?q=<b/class=pwn>u</b>",
             "headers":{"X-Evil":"<b/class=pwn>q</b>"},"body":{"json":{"msg":"<b/class=pwn>m</b>"}}},
             "expect":{"body":{"k":"<b/class=pwn>x</b>"}}}"#,
     );
@@ -370,6 +376,12 @@ fn user_data_is_escaped_everywhere() {
     assert_in_browser(
         &html,
         &[
+            // 描述
+            has(
+                "#c0 .desc",
+                "<img src=x onerror=alert(1)><b/class=pwn>d</b>",
+            ),
+            count("#c0 .desc img", 0),
             // 请求：URL、头值、体
             has("#c0 .req .line", "/evil?q=<b/class=pwn>u</b>"),
             has("#c0 table.req-h", "<b/class=pwn>q</b>"),
