@@ -579,6 +579,50 @@ pub(crate) enum VncCmd {
         #[command(flatten)]
         common: VncCommon,
     },
+    /// 会话模式（macOS / Linux）：常驻进程持有一条连接，之后的 vnc 命令自动复用（--no-session 强制直连）
+    Session {
+        #[command(subcommand)]
+        action: VncSessionCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum VncSessionCmd {
+    /// 起会话：连上远端并认证后返回；已有会话就直接复用。密码只从本进程的环境变量读
+    Start {
+        host: String,
+        #[command(flatten)]
+        common: VncCommon,
+        /// 空闲多久后会话自动退出（缺省 10m，1s–24h）
+        #[arg(long, value_name = "时长")]
+        idle: Option<String>,
+    },
+    /// 停止会话；没有会话时也成功
+    Stop {
+        host: Option<String>,
+        /// 停止全部会话
+        #[arg(long, conflicts_with = "host")]
+        all: bool,
+        #[command(flatten)]
+        common: VncCommon,
+    },
+    /// 列出运行中的会话（写 host 只看这一个），顺带清理残留
+    Status {
+        host: Option<String>,
+        #[command(flatten)]
+        common: VncCommon,
+    },
+    /// 会话进程本身（由 session start 调用）
+    #[command(hide = true)]
+    Serve {
+        host: String,
+        #[arg(long)]
+        key: String,
+        #[command(flatten)]
+        common: VncCommon,
+        #[arg(long, value_name = "时长")]
+        idle: Option<String>,
+    },
 }
 
 /// `x,y` → 坐标

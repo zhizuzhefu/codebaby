@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// 会话模式（D14–D19）：只支持 macOS / Linux
+#[cfg(unix)]
+pub mod session;
+
 /// 失败的类别。退出码见 [`VncErrorKind::exit_code`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

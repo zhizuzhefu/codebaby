@@ -439,24 +439,25 @@ pub(crate) fn cmd_desktop(action: DesktopCmd) -> u8 {
 const VNC_DEFAULT_TIMEOUT_MS: u64 = 15_000;
 
 pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
-    use codebaby_core::vnc::{self, VncErrorKind, VncOutput, VncRequest};
+    use codebaby_core::vnc::{self, VncOutput, VncRequest};
     use protocols::VncAct;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = session::project_root(&cwd);
-    // 子命令 → (命令名, host, 公共参数, 请求；None = probe)
-    // 会话发现由 Task 11 接上：no_session 目前只有直连这一条路
-    let (command, host, common, req) = match action {
-        VncCmd::Probe { host, common } => ("probe", host, common, None),
+    // 子命令 → (命令名, host, 公共参数, 请求；None = probe, 不经会话)。probe 的目的就是探测一次新连接，不走会话
+    let (command, host, common, req, no_session) = match action {
+        VncCmd::Session { action } => return cmd_vnc_session(action),
+        VncCmd::Probe { host, common } => ("probe", host, common, None, true),
         VncCmd::Snapshot {
             host,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => (
             "snapshot",
             host,
             common,
             Some(VncRequest::Snapshot { ocr: !no_ocr }),
+            no_session,
         ),
         VncCmd::Click {
             host,
@@ -466,7 +467,7 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
             right,
             double,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let act = VncAct::Click {
@@ -477,7 +478,13 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                 count: if double { 2 } else { 1 },
             };
             let ocr = common.json && !no_ocr;
-            ("click", host, common, Some(VncRequest::Act { act, ocr }))
+            (
+                "click",
+                host,
+                common,
+                Some(VncRequest::Act { act, ocr }),
+                no_session,
+            )
         }
         VncCmd::Move {
             host,
@@ -485,7 +492,7 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
             nth,
             at,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let ocr = common.json && !no_ocr;
@@ -497,13 +504,14 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                     act: VncAct::Move { text, nth, at },
                     ocr,
                 }),
+                no_session,
             )
         }
         VncCmd::Type {
             host,
             text,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let ocr = common.json && !no_ocr;
@@ -515,13 +523,14 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                     act: VncAct::Type(text),
                     ocr,
                 }),
+                no_session,
             )
         }
         VncCmd::Press {
             host,
             key,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let ocr = common.json && !no_ocr;
@@ -533,6 +542,7 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                     act: VncAct::Press(key),
                     ocr,
                 }),
+                no_session,
             )
         }
         VncCmd::Scroll {
@@ -542,7 +552,7 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
             notches,
             at,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let ocr = common.json && !no_ocr;
@@ -559,25 +569,27 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                     },
                     ocr,
                 }),
+                no_session,
             )
         }
         VncCmd::Clipboard {
             host,
             set,
-            no_session: _,
+            no_session,
             common,
         } => (
             "clipboard",
             host,
             common,
             Some(VncRequest::Clipboard { set }),
+            no_session,
         ),
         VncCmd::Drag {
             host,
             from,
             to,
             no_ocr,
-            no_session: _,
+            no_session,
             common,
         } => {
             let ocr = common.json && !no_ocr;
@@ -589,30 +601,170 @@ pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
                     act: VncAct::Drag { from, to },
                     ocr,
                 }),
+                no_session,
             )
         }
     };
-    let timeout = match common.timeout.as_deref() {
-        None => Ok(VNC_DEFAULT_TIMEOUT_MS),
-        Some(t) => config::ui::parse_duration_ms(t).map_err(|e| {
-            anyhow::Error::new(vnc::VncError::new(
-                VncErrorKind::Usage,
-                format!("--timeout {t}：{e}"),
-            ))
-        }),
-    };
-    let out = match timeout {
+    let out = match vnc_timeout(common.timeout.as_deref()) {
         Err(e) => VncOutput::failed(command, &host, false, std::time::Instant::now(), &e),
-        Ok(ms) => {
-            let timeout = std::time::Duration::from_millis(ms);
+        Ok(timeout) => {
             let env = session::resolve_env(std::slice::from_ref(&cwd), common.env.as_deref());
             match &req {
                 None => vnc::probe_output(root.as_deref(), &env, &host, timeout),
-                Some(req) => vnc::run_direct(root.as_deref(), &env, &host, timeout, command, req),
+                Some(req) => {
+                    // 有存活会话就经会话执行；没有（或连不上）就清理残留后直连，不报错
+                    if !no_session {
+                        if let Some(v) =
+                            vnc_session_call(root.as_deref(), &env, &host, command, req)
+                        {
+                            return print_vnc_value(v, common.json);
+                        }
+                    }
+                    vnc::run_direct(root.as_deref(), &env, &host, timeout, command, req)
+                }
             }
         }
     };
     print_vnc(&out, common.json)
+}
+
+/// `--timeout` → 时长（缺省 15s），写错是用法错误
+fn vnc_timeout(t: Option<&str>) -> anyhow::Result<std::time::Duration> {
+    let ms = match t {
+        None => VNC_DEFAULT_TIMEOUT_MS,
+        Some(t) => config::ui::parse_duration_ms(t).map_err(|e| {
+            anyhow::Error::new(codebaby_core::vnc::VncError::new(
+                codebaby_core::vnc::VncErrorKind::Usage,
+                format!("--timeout {t}：{e}"),
+            ))
+        })?,
+    };
+    Ok(std::time::Duration::from_millis(ms))
+}
+
+#[cfg(unix)]
+fn vnc_session_call(
+    root: Option<&std::path::Path>,
+    env: &str,
+    host: &str,
+    command: &str,
+    req: &codebaby_core::vnc::VncRequest,
+) -> Option<serde_json::Value> {
+    codebaby_core::vnc::session::try_call(root, env, host, command, req)
+}
+
+/// Windows 不支持会话：不尝试发现
+#[cfg(not(unix))]
+fn vnc_session_call(
+    _root: Option<&std::path::Path>,
+    _env: &str,
+    _host: &str,
+    _command: &str,
+    _req: &codebaby_core::vnc::VncRequest,
+) -> Option<serde_json::Value> {
+    None
+}
+
+/// 打印会话回来的结果：`--json` 原样输出，否则渲染成文本。退出码取 `error.code`
+fn print_vnc_value(v: serde_json::Value, json: bool) -> u8 {
+    use codebaby_core::vnc::{VncErrorKind, VncOutput};
+    let code = match v["error"]["code"].as_u64() {
+        Some(c) => c as u8,
+        None if v["ok"] == true => 0,
+        None => VncErrorKind::Failed.exit_code(),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return code;
+    }
+    match serde_json::from_value::<VncOutput>(v) {
+        Ok(out) => print_vnc(&out, false),
+        Err(e) => {
+            eprintln!("\x1b[31m错误: 会话的回复看不懂：{e}\x1b[0m");
+            VncErrorKind::Session.exit_code()
+        }
+    }
+}
+
+/// `vnc session start|stop|status|serve`
+#[cfg(unix)]
+fn cmd_vnc_session(action: VncSessionCmd) -> u8 {
+    use codebaby_core::vnc::{self, session as vs, VncOutput};
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let root = session::project_root(&cwd);
+    let root = root.as_deref();
+    let env_of = |e: Option<&str>| session::resolve_env(std::slice::from_ref(&cwd), e);
+    let now = std::time::Instant::now;
+    match action {
+        VncSessionCmd::Start { host, common, idle } => {
+            let env = env_of(common.env.as_deref());
+            let out = match vnc_timeout(common.timeout.as_deref())
+                .and_then(|t| Ok((t, vs::parse_idle(idle.as_deref())?)))
+            {
+                Ok((timeout, idle_ms)) => vs::start(root, &env, &host, timeout, idle_ms),
+                Err(e) => VncOutput::failed("session-start", &host, false, now(), &e),
+            };
+            print_vnc(&out, common.json)
+        }
+        VncSessionCmd::Stop { host, all, common } => {
+            let env = env_of(common.env.as_deref());
+            print_vnc(&vs::stop(root, &env, host.as_deref(), all), common.json)
+        }
+        VncSessionCmd::Status { host, common } => {
+            let env = env_of(common.env.as_deref());
+            print_vnc(&vs::status(root, &env, host.as_deref()), common.json)
+        }
+        VncSessionCmd::Serve {
+            host,
+            key,
+            common,
+            idle,
+        } => {
+            let env = env_of(common.env.as_deref());
+            match vnc_timeout(common.timeout.as_deref())
+                .and_then(|t| Ok((t, vs::parse_idle(idle.as_deref())?)))
+            {
+                Ok((timeout, idle_ms)) => vs::serve(root, &env, &host, &key, timeout, idle_ms),
+                Err(e) => vnc::classify(&e).exit_code(),
+            }
+        }
+    }
+}
+
+/// Windows：会话模式不支持（D19）
+#[cfg(not(unix))]
+fn cmd_vnc_session(action: VncSessionCmd) -> u8 {
+    use codebaby_core::vnc::{tag, VncErrorKind, VncOutput};
+    let (command, host, json) = match &action {
+        VncSessionCmd::Start { host, common, .. } => ("session-start", host.clone(), common.json),
+        VncSessionCmd::Stop { host, common, .. } => (
+            "session-stop",
+            host.clone().unwrap_or_default(),
+            common.json,
+        ),
+        VncSessionCmd::Status { host, common } => (
+            "session-status",
+            host.clone().unwrap_or_default(),
+            common.json,
+        ),
+        VncSessionCmd::Serve { host, common, .. } => ("session-serve", host.clone(), common.json),
+    };
+    let e = tag(VncErrorKind::Session, "会话模式只支持 macOS / Linux");
+    print_vnc(
+        &VncOutput::failed(command, &host, false, std::time::Instant::now(), &e),
+        json,
+    )
+}
+
+/// 秒数 → `10m` / `1h` / `90s` 这类写法
+fn human_secs(s: u64) -> String {
+    if s > 0 && s.is_multiple_of(3600) {
+        format!("{}h", s / 3600)
+    } else if s > 0 && s.is_multiple_of(60) {
+        format!("{}m", s / 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// 打印一条 vnc 命令的结果，返回退出码。`--json` 输出 `VncOutput`；文本模式与改造前一致，错误到 stderr
@@ -674,6 +826,41 @@ fn print_vnc(out: &codebaby_core::vnc::VncOutput, json: bool) -> u8 {
         "snapshot" => {
             if let Some(s) = &out.snapshot {
                 return print_snapshot(s, false, "定位粘贴进步骤：{\"click\": <定位>} / {\"expect\": <定位>} / {\"waitFor\": <定位>}（codebaby guide vnc）");
+            }
+        }
+        "session-start" => {
+            if let Some(i) = &out.session_info {
+                if i.reused == Some(true) {
+                    println!("✔ 已有会话 {}（pid {}），直接复用", i.host, i.pid);
+                } else {
+                    println!(
+                        "✔ 会话已启动 {}（pid {}，空闲 {} 后自动退出）",
+                        i.host,
+                        i.pid,
+                        human_secs(i.idle_secs)
+                    );
+                }
+                println!("{dim}socket {}{reset}", i.socket);
+            }
+        }
+        "session-stop" | "session-status" => {
+            let stopped = out.command == "session-stop";
+            for i in out.session_info.iter().chain(&out.sessions) {
+                if stopped {
+                    println!("✔ 已停止会话 {}（pid {}）", i.host, i.pid);
+                } else {
+                    println!(
+                        "{bold}{}{reset}  {}  pid {}  环境 {}{dim}（空闲 {} 后自动退出）{reset}",
+                        i.host,
+                        i.address,
+                        i.pid,
+                        i.env,
+                        human_secs(i.idle_secs)
+                    );
+                }
+            }
+            for n in &out.notes {
+                println!("{n}");
             }
         }
         "clipboard" => {
