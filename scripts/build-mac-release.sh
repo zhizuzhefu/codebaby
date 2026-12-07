@@ -8,7 +8,7 @@
 #   SKIP_NOTARIZE=1 scripts/build-mac-release.sh  # 只签名不公证（本机自用，Gatekeeper 外发会拦）
 #   SKIP_DMG=1 ...                                # 只出 .app
 #   MAC_ARCH=arm64 ...                            # 只构建 Apple Silicon（更快）
-#   DMG_HEADLESS=1 ...                            # 无 Finder 布局（CI / 无图形会话）
+#   DMG_FINDER_LAYOUT=1 ...                       # 打开 Finder 摆图标布局（默认 0 不弹 Finder）
 #
 # 凭证（全部来自钥匙串，脚本不读写任何密钥文件）：
 #   签名：钥匙串中的 "Developer ID Application" 身份；有多个时用 DEVELOPER_ID_IDENTITY 指定
@@ -213,7 +213,8 @@ if [[ "${SKIP_DMG:-0}" != "1" ]]; then
   command -v create-dmg >/dev/null 2>&1 || { echo "✘ 缺少 create-dmg：brew install create-dmg" >&2; exit 1; }
   rm -f "$DMG_PATH"
   DMG_OPTIONS=()
-  [[ "${DMG_HEADLESS:-0}" == "1" ]] && DMG_OPTIONS+=(--skip-jenkins)
+  # create-dmg 上游参数名就叫 --skip-jenkins（无别名），作用是跳过弹出 Finder 的 AppleScript
+  [[ "${DMG_FINDER_LAYOUT:-0}" != "1" ]] && DMG_OPTIONS+=(--skip-jenkins)
   echo "==> create-dmg"
   create-dmg \
     ${DMG_OPTIONS[@]+"${DMG_OPTIONS[@]}"} \
