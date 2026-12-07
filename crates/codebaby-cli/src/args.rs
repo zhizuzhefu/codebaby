@@ -427,14 +427,27 @@ pub(crate) enum DesktopCmd {
     },
 }
 
+/// 所有 vnc 子命令共有的参数
+#[derive(Args)]
+pub(crate) struct VncCommon {
+    #[arg(short, long)]
+    pub(crate) env: Option<String>,
+    /// 输出 JSON（字段见 codebaby guide vnc「给 AI / 脚本调用」）
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// 连接 / 等待超时（缺省 15s）
+    #[arg(long, value_name = "时长")]
+    pub(crate) timeout: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum VncCmd {
     /// 连接远端：握手、认证、取第一帧，报告版本 / 认证方式 / 分辨率，并截一张整屏图
     Probe {
         /// codebaby.json vnc.hosts 里的名字，或 主机[:端口]
         host: String,
-        #[arg(short, long)]
-        env: Option<String>,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 整屏截图，识别屏幕文字，列出可直接粘贴进步骤的 ocr 定位
     Snapshot {
@@ -442,10 +455,11 @@ pub(crate) enum VncCmd {
         /// 只截图，不识别文字
         #[arg(long)]
         no_ocr: bool,
+        /// 不经会话，直接连远端
         #[arg(long)]
-        json: bool,
-        #[arg(short, long)]
-        env: Option<String>,
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 点击屏幕文字（--text）或坐标（--at x,y，帧缓冲像素）
     Click {
@@ -463,8 +477,14 @@ pub(crate) enum VncCmd {
         /// 双击
         #[arg(long)]
         double: bool,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 移动鼠标到屏幕文字或坐标（悬停）
     Move {
@@ -475,22 +495,40 @@ pub(crate) enum VncCmd {
         nth: Option<usize>,
         #[arg(long, value_parser = parse_point)]
         at: Option<(u16, u16)>,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 往远端当前焦点输入文字（中文等字符直接送入；macOS 上远端是拼音这类输入法时，自动按 ⌃Space 切到英文键盘打英文，打完切回）
     Type {
         host: String,
         text: String,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 按键 / 快捷键：Enter / Escape / Tab / Meta+f / Control+a …
     Press {
         host: String,
         key: String,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 滚动：方向写手指移动的方向（up = 内容往下翻）。macOS 按距离滚（缺省屏幕三分之一），其他按滚轮格（缺省 5 格）
     Scroll {
@@ -504,8 +542,14 @@ pub(crate) enum VncCmd {
         notches: Option<u32>,
         #[arg(long, value_parser = parse_point)]
         at: Option<(u16, u16)>,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 读远端剪贴板文本；--set 写入（macOS 屏幕共享支持中文等任意文字，其他服务端只有 Latin-1）
     Clipboard {
@@ -513,8 +557,11 @@ pub(crate) enum VncCmd {
         /// 写入这段文字（写完读回确认）
         #[arg(long)]
         set: Option<String>,
-        #[arg(short, long)]
-        env: Option<String>,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
     /// 按住左键从一点拖到另一点
     Drag {
@@ -523,8 +570,14 @@ pub(crate) enum VncCmd {
         from: (u16, u16),
         #[arg(long, value_parser = parse_point)]
         to: (u16, u16),
-        #[arg(short, long)]
-        env: Option<String>,
+        /// --json 时不在动作后识别屏幕文字
+        #[arg(long)]
+        no_ocr: bool,
+        /// 不经会话，直接连远端
+        #[arg(long)]
+        no_session: bool,
+        #[command(flatten)]
+        common: VncCommon,
     },
 }
 

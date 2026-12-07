@@ -435,64 +435,265 @@ pub(crate) fn cmd_desktop(action: DesktopCmd) -> u8 {
     }
 }
 
+/// `--timeout` 缺省值（与起点写死的 15 秒相同）
+const VNC_DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
 pub(crate) fn cmd_vnc(action: VncCmd) -> u8 {
+    use codebaby_core::vnc::{self, VncErrorKind, VncOutput, VncRequest};
     use protocols::VncAct;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = session::project_root(&cwd);
-    let env_of = |e: Option<String>| session::resolve_env(std::slice::from_ref(&cwd), e.as_deref());
-    let (dim, bold, reset) = ("\x1b[2m", "\x1b[1m", "\x1b[0m");
-    let act = |host: String, env: Option<String>, a: VncAct| -> u8 {
-        match protocols::vnc_act(root.as_deref(), &env_of(env), &host, a) {
-            Ok((what, shot)) => {
-                println!("✔ {what}");
-                println!("{dim}截图 {}{reset}", shot.display());
-                0
-            }
-            Err(e) => err(format!("{e:#}")),
+    // 子命令 → (命令名, host, 公共参数, 请求；None = probe)
+    // 会话发现由 Task 11 接上：no_session 目前只有直连这一条路
+    let (command, host, common, req) = match action {
+        VncCmd::Probe { host, common } => ("probe", host, common, None),
+        VncCmd::Snapshot {
+            host,
+            no_ocr,
+            no_session: _,
+            common,
+        } => (
+            "snapshot",
+            host,
+            common,
+            Some(VncRequest::Snapshot { ocr: !no_ocr }),
+        ),
+        VncCmd::Click {
+            host,
+            text,
+            nth,
+            at,
+            right,
+            double,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let act = VncAct::Click {
+                text,
+                nth,
+                at,
+                button: if right { 3 } else { 1 },
+                count: if double { 2 } else { 1 },
+            };
+            let ocr = common.json && !no_ocr;
+            ("click", host, common, Some(VncRequest::Act { act, ocr }))
+        }
+        VncCmd::Move {
+            host,
+            text,
+            nth,
+            at,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let ocr = common.json && !no_ocr;
+            (
+                "move",
+                host,
+                common,
+                Some(VncRequest::Act {
+                    act: VncAct::Move { text, nth, at },
+                    ocr,
+                }),
+            )
+        }
+        VncCmd::Type {
+            host,
+            text,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let ocr = common.json && !no_ocr;
+            (
+                "type",
+                host,
+                common,
+                Some(VncRequest::Act {
+                    act: VncAct::Type(text),
+                    ocr,
+                }),
+            )
+        }
+        VncCmd::Press {
+            host,
+            key,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let ocr = common.json && !no_ocr;
+            (
+                "press",
+                host,
+                common,
+                Some(VncRequest::Act {
+                    act: VncAct::Press(key),
+                    ocr,
+                }),
+            )
+        }
+        VncCmd::Scroll {
+            host,
+            direction,
+            distance,
+            notches,
+            at,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let ocr = common.json && !no_ocr;
+            (
+                "scroll",
+                host,
+                common,
+                Some(VncRequest::Act {
+                    act: VncAct::Scroll {
+                        direction,
+                        distance,
+                        notches,
+                        at,
+                    },
+                    ocr,
+                }),
+            )
+        }
+        VncCmd::Clipboard {
+            host,
+            set,
+            no_session: _,
+            common,
+        } => (
+            "clipboard",
+            host,
+            common,
+            Some(VncRequest::Clipboard { set }),
+        ),
+        VncCmd::Drag {
+            host,
+            from,
+            to,
+            no_ocr,
+            no_session: _,
+            common,
+        } => {
+            let ocr = common.json && !no_ocr;
+            (
+                "drag",
+                host,
+                common,
+                Some(VncRequest::Act {
+                    act: VncAct::Drag { from, to },
+                    ocr,
+                }),
+            )
         }
     };
-    match action {
-        VncCmd::Probe { host, env } => match protocols::vnc_probe(root.as_deref(), &env_of(env), &host) {
-            Ok((_, p, shot)) => {
-                let i = &p.info;
-                println!("{bold}{}{reset} {dim}{}{reset}", if i.name.is_empty() { "（无桌面名称）" } else { &i.name }, i.addr);
-                println!("  服务端   RFB {} → {}", i.server_version, i.dialect());
-                println!("  认证     {}{dim}（服务端提供：{}）{reset}", i.security.label(), i.offered.iter().map(|t| t.label()).collect::<Vec<_>>().join("、"));
-                println!("  分辨率   {}×{}{dim}（原生像素 {} 位 / 色深 {}）{reset}", i.width, i.height, i.native_bpp, i.native_depth);
-                println!("  键盘     {}", if p.keyboard == codebaby_core::engine::rkvm::Keyboard::Mac { "mac（⌘ = Meta）" } else { "pc" });
-                println!("  连接方式 {}", p.via);
-                println!("  连接用时 {} ms{dim}（首屏 {:.1} MB，画面编码 {}）{reset}", p.connect_ms, p.bytes as f64 / 1048576.0, p.encodings);
-                if let Some(src) = &p.input_source {
-                    println!("  输入法   {src}");
-                }
-                println!("{dim}截图 {}{reset}", shot.display());
-                0
+    let timeout = match common.timeout.as_deref() {
+        None => Ok(VNC_DEFAULT_TIMEOUT_MS),
+        Some(t) => config::ui::parse_duration_ms(t).map_err(|e| {
+            anyhow::Error::new(vnc::VncError::new(
+                VncErrorKind::Usage,
+                format!("--timeout {t}：{e}"),
+            ))
+        }),
+    };
+    let out = match timeout {
+        Err(e) => VncOutput::failed(command, &host, false, std::time::Instant::now(), &e),
+        Ok(ms) => {
+            let timeout = std::time::Duration::from_millis(ms);
+            let env = session::resolve_env(std::slice::from_ref(&cwd), common.env.as_deref());
+            match &req {
+                None => vnc::probe_output(root.as_deref(), &env, &host, timeout),
+                Some(req) => vnc::run_direct(root.as_deref(), &env, &host, timeout, command, req),
             }
-            Err(e) => err(format!("{e:#}")),
-        },
-        VncCmd::Snapshot { host, no_ocr, json, env } => match protocols::vnc_snapshot(root.as_deref(), &env_of(env), &host, !no_ocr) {
-            Ok(s) => print_snapshot(&s, json, "定位粘贴进步骤：{\"click\": <定位>} / {\"expect\": <定位>} / {\"waitFor\": <定位>}（codebaby guide vnc）"),
-            Err(e) => err(format!("{e:#}")),
-        },
-        VncCmd::Click { host, text, nth, at, right, double, env } => act(host, env, VncAct::Click { text, nth, at, button: if right { 3 } else { 1 }, count: if double { 2 } else { 1 } }),
-        VncCmd::Move { host, text, nth, at, env } => act(host, env, VncAct::Move { text, nth, at }),
-        VncCmd::Type { host, text, env } => act(host, env, VncAct::Type(text)),
-        VncCmd::Press { host, key, env } => act(host, env, VncAct::Press(key)),
-        VncCmd::Scroll { host, direction, distance, notches, at, env } => act(host, env, VncAct::Scroll { direction, distance, notches, at }),
-        VncCmd::Clipboard { host, set, env } => match protocols::vnc_clipboard(root.as_deref(), &env_of(env), &host, set.as_deref()) {
-            Ok(text) => {
-                if set.is_some() {
-                    println!("✔ 已写入远端剪贴板（{} 个字符，已读回确认）", text.chars().count());
-                } else {
-                    print!("{text}");
-                    if !text.ends_with('\n') {
-                        println!();
-                    }
-                }
-                0
-            }
-            Err(e) => err(format!("{e:#}")),
-        },
-        VncCmd::Drag { host, from, to, env } => act(host, env, VncAct::Drag { from, to }),
+        }
+    };
+    print_vnc(&out, common.json)
+}
+
+/// 打印一条 vnc 命令的结果，返回退出码。`--json` 输出 `VncOutput`；文本模式与改造前一致，错误到 stderr
+fn print_vnc(out: &codebaby_core::vnc::VncOutput, json: bool) -> u8 {
+    let code = out.exit_code();
+    if json {
+        println!("{}", serde_json::to_string_pretty(out).unwrap_or_default());
+        return code;
     }
+    if let Some(e) = &out.error {
+        eprintln!("\x1b[31m错误: {}\x1b[0m", e.message);
+        return code;
+    }
+    let (dim, bold, reset) = ("\x1b[2m", "\x1b[1m", "\x1b[0m");
+    match out.command.as_str() {
+        "probe" => {
+            let Some(p) = &out.probe else { return code };
+            println!(
+                "{bold}{}{reset} {dim}{}{reset}",
+                if p.name.is_empty() {
+                    "（无桌面名称）"
+                } else {
+                    &p.name
+                },
+                p.address
+            );
+            println!("  服务端   RFB {} → {}", p.server_version, p.dialect);
+            println!(
+                "  认证     {}{dim}（服务端提供：{}）{reset}",
+                p.security,
+                p.offered.join("、")
+            );
+            println!(
+                "  分辨率   {}×{}{dim}（原生像素 {} 位 / 色深 {}）{reset}",
+                p.width, p.height, p.native_bpp, p.native_depth
+            );
+            println!(
+                "  键盘     {}",
+                if p.keyboard == "mac" {
+                    "mac（⌘ = Meta）"
+                } else {
+                    "pc"
+                }
+            );
+            println!("  连接方式 {}", p.via);
+            println!(
+                "  连接用时 {} ms{dim}（首屏 {:.1} MB，画面编码 {}）{reset}",
+                p.connect_ms,
+                p.bytes as f64 / 1048576.0,
+                p.encodings
+            );
+            if let Some(src) = &p.input_source {
+                println!("  输入法   {src}");
+            }
+            if let Some(shot) = out.shot() {
+                println!("{dim}截图 {}{reset}", shot.display());
+            }
+        }
+        "snapshot" => {
+            if let Some(s) = &out.snapshot {
+                return print_snapshot(s, false, "定位粘贴进步骤：{\"click\": <定位>} / {\"expect\": <定位>} / {\"waitFor\": <定位>}（codebaby guide vnc）");
+            }
+        }
+        "clipboard" => {
+            if let Some(what) = &out.action {
+                println!("✔ {what}");
+            } else if let Some(text) = &out.clipboard {
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
+        _ => {
+            if let Some(what) = &out.action {
+                println!("✔ {what}");
+            }
+            if let Some(shot) = out.shot() {
+                println!("{dim}截图 {}{reset}", shot.display());
+            }
+        }
+    }
+    code
 }
