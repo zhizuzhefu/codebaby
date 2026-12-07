@@ -16,6 +16,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
         "android",
         "desktop",
         "vnc",
+        "exec",
         "expect",
         "capture",
         "cases",
@@ -45,10 +46,11 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
             }
         }
     }
-    // expect 内部：status → headers → body（body 内按书写顺序，不重排）
+    // expect 内部：exitCode → stdout → stderr（exec 用例）→ status → headers → body（body 内按书写顺序，不重排）
+    const EXPECT_ORDER: [&str; 6] = ["exitCode", "stdout", "stderr", "status", "headers", "body"];
     if let Some(exp) = out.get_mut("expect").and_then(|e| e.as_object_mut()) {
         let mut ordered = serde_json::Map::new();
-        for key in ["status", "headers", "body"] {
+        for key in EXPECT_ORDER {
             if let Some(v) = exp
                 .get(key)
                 .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()))
@@ -57,7 +59,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
             }
         }
         for (k, v) in exp.iter() {
-            if !ordered.contains_key(k) && !matches!(k.as_str(), "status" | "headers" | "body") {
+            if !ordered.contains_key(k) && !EXPECT_ORDER.contains(&k.as_str()) {
                 ordered.insert(k.clone(), v.clone());
             }
         }
@@ -150,6 +152,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
             "vnc",
             &["host", "timeout", "timeoutMs", "steps", "onFail"][..],
         ),
+        ("exec", &["run", "cwd", "env", "timeout"][..]),
     ] {
         if let Some(v) = out.get_mut(key) {
             *v = reorder(v, fields);
@@ -950,5 +953,49 @@ mod tests {
         // 没写 description 的用例，前后一致
         let d = json!({"name": "x", "request": {"method": "GET", "url": "u"}});
         assert_eq!(canonical_case(&d), d);
+    }
+
+    /// exec 用例：顶层 exec 在 vnc 之后、expect 之前；内部 run, cwd, env, timeout；expect 里 exitCode 在前
+    #[test]
+    fn exec_order() {
+        let d = json!({
+            "capture": {"x": "exec:stdout"},
+            "expect": {"body": {"a": 1}, "stderr": "", "stdout": "hi", "exitCode": 0},
+            "exec": {"timeout": "5s", "env": {"A": "1"}, "cwd": "sub", "run": "echo hi"},
+            "name": "x"
+        });
+        let c = canonical_case(&d);
+        let keys: Vec<&str> = c.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        assert_eq!(keys, ["name", "exec", "expect", "capture"]);
+        let inner: Vec<&str> = c["exec"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(inner, ["run", "cwd", "env", "timeout"]);
+        let exp: Vec<&str> = c["expect"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(exp, ["exitCode", "stdout", "stderr", "body"]);
+        // 已经规范的 exec 用例：再规范化不变，文本也稳定（fmt --check 不报）
+        assert_eq!(canonical_case(&c), c);
+        let text = canonical_case_text(&d);
+        assert_eq!(
+            canonical_case_text(&serde_json::from_str(&text).unwrap()),
+            text
+        );
+        // vnc 在 exec 之前（虽然两者不会同写，顺序表要明确）
+        let both = json!({"expect": {}, "exec": {"run": "x"}, "vnc": {"host": "h"}, "name": "n"});
+        let keys: Vec<String> = canonical_case(&both)
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, ["name", "vnc", "exec"]);
     }
 }

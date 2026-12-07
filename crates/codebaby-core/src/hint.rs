@@ -4,7 +4,7 @@
 
 /// 已经移除的字段：写了就明确告诉原因和替代写法，而不是猜一个相近的名字
 const REMOVED: &[(&str, &str)] = &[
-    ("exec", "已移除：codebaby 不再运行用例里写的命令（打开别人的项目也不会在本机执行代码）；要通知请写 notify（codebaby guide control）"),
+    ("exec", "不能写在这里（旧版的界面步骤 exec 已移除）：要执行本机命令，另写一个 exec 用例（codebaby guide exec）；要通知请写 notify（codebaby guide control）"),
     ("commands", "已移除：不再支持运行本机命令；默认通知地址写在 codebaby.json 的 notify.webhook（codebaby guide control）"),
 ];
 
@@ -134,7 +134,11 @@ mod tests {
         // 短名字只允许错一个字母，避免 tag → name 这类乱猜
         assert!(unknown_field("tag", k()).contains("想写 tags"));
         assert!(!unknown_field("nom", k()).contains("想写 name"));
-        assert!(unknown_field("exec", k()).contains("notify"));
+        let m = unknown_field("exec", k());
+        assert!(
+            m.contains("已移除") && m.contains("notify") && m.contains("guide exec"),
+            "{m}"
+        );
         let m = from_schema_message(
             "Additional properties are not allowed ('expct' was unexpected)",
             &known,

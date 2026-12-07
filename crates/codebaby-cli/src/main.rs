@@ -519,21 +519,40 @@ fn cmd_verify(
     out.exit_code()
 }
 
-/// `send --suggest`：真实响应 → 可直接粘贴的 expect / capture（与 Desktop 响应面板「字段」页同一实现）
-fn print_suggestions(status: &str, body: &str, is_bad: bool) {
+/// `send --suggest`：真实响应 → 可直接粘贴的 expect / capture（与 Desktop 响应面板「字段」页同一实现）。
+/// exec 用例（`exit_code` 有值）：退出码写 `exitCode`，没有状态码和响应头；输出是 JSON 时照常给 body 路径
+fn print_suggestions(status: &str, body: &str, is_bad: bool, exit_code: Option<u16>) {
     let fields = codebaby_core::suggest::fields(body, 3, 60);
     let (dim, reset) = ("\x1b[2m", "\x1b[0m");
     if is_bad {
-        println!("\x1b[33m⚠ 当前响应为异常状态码（{status}），以下仅供查看字段路径，切勿将错误值写入 expect\x1b[0m");
+        let what = if exit_code.is_some() {
+            "退出码"
+        } else {
+            "状态码"
+        };
+        println!("\x1b[33m⚠ 当前响应为异常{what}（{status}），以下仅供查看字段路径，切勿将错误值写入 expect\x1b[0m");
     }
-    if fields.is_empty() {
+    if let Some(code) = exit_code {
+        let lines = codebaby_core::suggest::exec_expect_snippets(code, body);
+        println!("{dim}── 建议断言：粘贴进用例的 \"expect\": {{ … }}{reset}");
+        for l in &lines {
+            println!("  {l},");
+        }
+        if fields.is_empty() {
+            return;
+        }
+    } else if fields.is_empty() {
         println!("{dim}── 建议断言：响应体不是 JSON，可断言状态码与整个响应体{reset}");
         println!(
             "  \"expect\": {{\"status\": {status}, \"body\": {{\"$\": {{\"contains\": \"…\"}}}}}}"
         );
         return;
     }
-    println!("{dim}── 建议断言：粘贴进用例的 \"expect\": {{\"status\": {status}, \"body\": {{ … }}}}（值每次会变的 id / 时间 / token 用右侧的类型断言）{reset}");
+    let head = match exit_code {
+        Some(_) => "\"body\": { … }".to_string(),
+        None => format!("\"status\": {status}, \"body\": {{ … }}"),
+    };
+    println!("{dim}── 建议断言：粘贴进用例的 \"expect\": {{{head}}}（值每次会变的 id / 时间 / token 用右侧的类型断言）{reset}");
     for f in &fields {
         let alt = f.type_expect().snippet();
         let alt = alt.split_once(": ").map(|(_, m)| m).unwrap_or_default();
@@ -733,7 +752,9 @@ fn cmd_send(
             } else {
                 resp.status.to_string()
             };
-            print_suggestions(&status, &resp.body, res.status_is_bad());
+            let exit_code =
+                (resp.protocol == codebaby_core::config::Protocol::Exec).then_some(resp.status);
+            print_suggestions(&status, &resp.body, res.status_is_bad(), exit_code);
         }
     }
     if !res.tests.is_empty() {

@@ -151,6 +151,24 @@ impl JsonField {
     }
 }
 
+/// exec 用例的 stdout 建议断言：不是 JSON、去掉末尾换行后非空且不超过 80 个字符时，
+/// 给一行可直接粘贴进 `expect` 的 `"stdout": "<文本>"`；JSON 输出走 [`fields`] 的 body 路径，这里返回 None
+pub fn exec_stdout_snippet(stdout: &str) -> Option<String> {
+    let text = stdout.trim_end_matches(['\r', '\n']);
+    if text.is_empty() || text.chars().count() > 80 || !fields(text, 3, 60).is_empty() {
+        return None;
+    }
+    Some(format!("\"stdout\": {}", Value::String(text.to_string())))
+}
+
+/// exec 用例的建议断言：`"exitCode": <当前退出码>`，加 [`exec_stdout_snippet`]（有的话）。
+/// 退出码用 exitCode 而不是 status，也没有 headers
+pub fn exec_expect_snippets(exit: u16, stdout: &str) -> Vec<String> {
+    let mut out = vec![format!("\"exitCode\": {exit}")];
+    out.extend(exec_stdout_snippet(stdout));
+    out
+}
+
 /// 字段名能否写进点号路径（含 . [ ] 的键、* 与空键无法表达，跳过这个字段及其子字段）
 fn plain_key(k: &str) -> bool {
     !k.is_empty()
@@ -317,6 +335,32 @@ mod tests {
             .vars
             .iter()
             .any(|(k, v)| k == "name" && v.to_render() == "O'Brien"));
+    }
+
+    /// exec 的建议：exitCode 而不是 status / headers；短文本输出建议 stdout 等值，JSON 输出交给 body 路径
+    #[test]
+    fn exec_suggestions() {
+        let s = exec_expect_snippets(0, "PONG\n");
+        assert_eq!(s, [r#""exitCode": 0"#, r#""stdout": "PONG""#]);
+        assert!(s
+            .iter()
+            .all(|l| !l.contains("status") && !l.contains("headers")));
+        // 去掉末尾全部换行（含 \r\n），中间的换行保留
+        assert_eq!(
+            exec_stdout_snippet("a\nb\r\n\n").as_deref(),
+            Some(r#""stdout": "a\nb""#)
+        );
+        // 退出码非 0 也如实给出
+        assert_eq!(exec_expect_snippets(3, ""), [r#""exitCode": 3"#]);
+        // 超过 80 个字符不建议
+        let long = "x".repeat(81);
+        assert_eq!(exec_stdout_snippet(&long), None);
+        assert!(exec_stdout_snippet(&"x".repeat(80)).is_some());
+        // JSON 输出：不给 stdout 等值，字段照常展开成 body 路径
+        let json = "{\"code\":0,\"data\":{\"id\":7}}\n";
+        assert_eq!(exec_stdout_snippet(json), None);
+        assert_eq!(exec_expect_snippets(0, json), [r#""exitCode": 0"#]);
+        assert_eq!(fields(json.trim(), 3, 60)[0].path, "code");
     }
 
     #[test]

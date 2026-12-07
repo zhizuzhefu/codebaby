@@ -103,8 +103,29 @@ fn schema_check(
     let compiled = jsonschema::JSONSchema::compile(&schema).expect("内置 schema 可编译");
     if let Err(errors) = compiled.validate(&doc) {
         let known = crate::hint::schema_keys(&schema);
+        let mut env_reported = false;
         for e in errors {
             let text = e.to_string();
+            let at = e.instance_path.to_string();
+            // exec.run 为空、exec.env 的变量名不合法：schema 原话只说「太短」「不匹配」，换成点名字段的说法
+            if doc_name == "case" {
+                if let Some((once, hint)) = exec_schema_hint(&doc, &at) {
+                    if once {
+                        if env_reported {
+                            continue;
+                        }
+                        env_reported = true;
+                    }
+                    issues.push(ValidationIssue {
+                        fixable: false,
+                        file: doc_path.display().to_string(),
+                        level: "error",
+                        rule: "schema",
+                        message: format!("[{doc_name}] {hint}（位置 {at}）"),
+                    });
+                    continue;
+                }
+            }
             let message = match crate::hint::from_schema_message(&text, &known) {
                 Some(hint) => {
                     let at = e.instance_path.to_string();
@@ -137,6 +158,45 @@ fn schema_check(
         return false;
     }
     true
+}
+
+/// exec 变量名：字母或下划线开头，其余字母数字下划线（与 schema 的 env 键 pattern 一致）
+fn is_env_name(k: &str) -> bool {
+    let mut chars = k.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// exec 的 schema 错误里能说得更清楚的两条：run 为空字符串、env 的变量名不合法。
+/// 返回 (同一类只报一次, 说法)；其余 schema 错误（类型不对、多余字段…）返回 None 走通用提示
+fn exec_schema_hint(doc: &serde_json::Value, at: &str) -> Option<(bool, String)> {
+    if at == "/exec/run" && doc.pointer(at).and_then(|v| v.as_str()) == Some("") {
+        return Some((
+            false,
+            "exec.run 不能为空：写要执行的一整行 shell 命令".into(),
+        ));
+    }
+    if at.starts_with("/exec/env") {
+        let env = doc.pointer("/exec/env")?.as_object()?;
+        let bad: Vec<&str> = env
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !is_env_name(k))
+            .collect();
+        if bad.is_empty() {
+            return None;
+        }
+        return Some((
+            true,
+            format!(
+                "exec.env 的变量名只能用字母、数字、下划线，且不能以数字开头：{}",
+                bad.join("、")
+            ),
+        ));
+    }
+    None
 }
 
 /// 校验一套用例目录：
@@ -560,7 +620,8 @@ fn check_protocol(
     }
     let has_var = |t: &str| t.contains("{{");
     // 期望状态与协议相符（变量形态运行时才知道）
-    if let Some(st) = case.expected_status() {
+    // exec 用例没有状态码，写了由 check_expect 报
+    if let Some(st) = case.expected_status().filter(|_| case.exec.is_none()) {
         if !matches!(st, crate::config::case::ExpectStatus::Var(t) if has_var(t)) {
             if let Err(e) = st.resolve_for(case.protocol(), &Vars::new()) {
                 push("expect-status", format!("expect.status：{e}"));
@@ -569,8 +630,7 @@ fn check_protocol(
     }
     match case.protocol() {
         Protocol::Http => {}
-        // exec 的校验规则在 Task 5 补
-        Protocol::Exec => {}
+        Protocol::Exec => check_exec(case, &mut push),
         Protocol::Grpc => {
             let g = case.grpc.as_ref().unwrap();
             if g.message.is_some() && g.messages.is_some() {
@@ -663,6 +723,30 @@ fn check_protocol(
                 }
             }
         }
+    }
+}
+
+/// exec 用例：run 不能空、timeout 要看得懂、不支持 pre。env 变量名由 schema 挡（见 `exec_schema_hint`）
+fn check_exec(case: &TestCase, push: &mut dyn FnMut(&'static str, String)) {
+    let Some(e) = &case.exec else {
+        return;
+    };
+    if e.run.trim().is_empty() {
+        push(
+            "exec-run",
+            "exec.run 不能为空：写要执行的一整行 shell 命令".into(),
+        );
+    }
+    if let Some(t) = &e.timeout {
+        if let Err(why) = crate::config::ui::parse_duration_ms(t) {
+            push("exec-timeout", format!("exec.timeout：{why}"));
+        }
+    }
+    if !case.pre.trim().is_empty() {
+        push(
+            "exec-pre",
+            "exec 用例不支持 pre 脚本：pre 是请求发出前改写请求用的，命令没有请求可改；要动态的值请用 {{变量}}（codebaby guide exec）".into(),
+        );
     }
 }
 
@@ -1429,7 +1513,49 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
             fixable: false,
         });
     };
+    // 只在「恰好一种协议」时按协议检查；exec 与 request 同写由 spec_error 报，不连带报别的
+    let single = case.spec_error().is_none();
+    let is_exec = single && case.exec.is_some();
+    let not_exec = single && case.exec.is_none();
+    if is_exec
+        && (case.expect_status.is_some()
+            || case
+                .expect
+                .as_ref()
+                .is_some_and(|e| e.status.is_some() || !e.headers.is_empty()))
+    {
+        push(
+            "expect-exec",
+            "exec 用例没有状态码和响应头：用 expect.exitCode 断言退出码，用 stdout / stderr / body 断言输出（codebaby guide exec）".into(),
+        );
+    }
     if let Some(e) = &case.expect {
+        if not_exec && (e.exit_code.is_some() || e.stdout.is_some() || e.stderr.is_some()) {
+            let used: Vec<&str> = [
+                ("exitCode", e.exit_code.is_some()),
+                ("stdout", e.stdout.is_some()),
+                ("stderr", e.stderr.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(k, _)| k)
+            .collect();
+            push(
+                "expect-exec",
+                format!(
+                    "expect.{} 只能用在 exec 用例（本机命令）：接口响应用 status / headers / body 断言；要执行命令请写 exec（codebaby guide exec）",
+                    used.join(" / ")
+                ),
+            );
+        }
+        for (name, want) in [("stdout", &e.stdout), ("stderr", &e.stderr)] {
+            for err in want.iter().flat_map(crate::expect::lint_matcher) {
+                push(
+                    "expect-matcher",
+                    format!("expect.{name}：{err}（codebaby guide exec）"),
+                );
+            }
+        }
         if e.status.is_some() && case.expect_status.is_some() {
             push("expect-status-dup", "expectStatus（旧写法）与 expect.status 同时存在：删掉 expectStatus，只保留 expect.status（两者相同时 codebaby fmt --fix 自动删除）".into());
         }
@@ -1458,6 +1584,24 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
             None => push(
                 "capture-source",
                 format!("capture.{name} 必须是字符串：响应体路径（如 data.token）或 header:名称"),
+            ),
+            Some(f) if f.starts_with("exec:") => {
+                let what = &f["exec:".len()..];
+                if not_exec {
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：exec:stdout 这类来源只能用在 exec 用例（本机命令）"),
+                    );
+                } else if is_exec && !matches!(what, "stdout" | "stderr" | "exitCode") {
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：exec: 后面写 stdout / stderr / exitCode，实际 {what:?}"),
+                    );
+                }
+            }
+            Some(f) if f.starts_with("header:") && is_exec => push(
+                "capture-source",
+                format!("capture.{name}：exec 用例没有响应头，不能写 {f}；取输出写 exec:stdout / exec:stderr / exec:exitCode，或 stdout 是 JSON 时写 body 路径"),
             ),
             Some(f) if f.starts_with("header:") => {
                 if f["header:".len()..].trim().is_empty() {
@@ -2070,5 +2214,144 @@ mod tests {
             "{full}"
         );
         assert_eq!(ai_prompt(&issues[1..], "dev"), crate::guide::quickstart());
+    }
+
+    /// 校验一个用例文件，返回「rule: message」列表
+    fn check_case(body: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let case = dir.path().join("collections/demo/09-exec.json");
+        std::fs::write(&case, body).unwrap();
+        validate_file(&case, "dev")
+            .unwrap()
+            .into_iter()
+            .map(|i| format!("{}: {}", i.rule, i.message))
+            .collect()
+    }
+
+    const EXEC_OK: &str = r#"{"exec":{"run":"echo hi","timeout":"5s","cwd":"sub","env":{"A_B":"1"}},"expect":{"exitCode":0,"stdout":"hi"},"capture":{"x":"exec:stdout"}}"#;
+
+    /// 合法的 exec 用例零问题；每种写错各报一条错误，消息含约定的文字
+    #[test]
+    fn exec_rules() {
+        let ok = check_case(EXEC_OK);
+        assert!(ok.is_empty(), "{ok:?}");
+        // 退出码数组、变量、stderr 运算符、body 路径、post 脚本都是合法写法
+        for ok in [
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":[0,3],"stderr":{"contains":"w"},"body":{"a":1}},"post":"vars.k = res.stderr"}"#,
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":"{{code}}"},"cases":[{"code":"0"}]}"#,
+            r#"{"exec":{"run":"x"},"capture":{"c":"exec:exitCode","e":"exec:stderr","j":"data.id"}}"#,
+        ] {
+            let r = check_case(ok);
+            assert!(r.is_empty(), "{ok}: {r:?}");
+        }
+
+        let must = |body: &str, want: &str| {
+            let r = check_case(body);
+            let hits: Vec<_> = r.iter().filter(|m| m.contains(want)).collect();
+            assert_eq!(hits.len(), 1, "{body}\n应恰好一条含「{want}」：{r:?}");
+        };
+        // run 为空 / 全空白
+        must(r#"{"exec":{"run":""}}"#, "exec.run 不能为空");
+        must(r#"{"exec":{"run":"   "}}"#, "exec.run 不能为空");
+        must(r#"{"exec":{"run":"\n\t"}}"#, "exec.run 不能为空");
+        // timeout 看不懂
+        must(r#"{"exec":{"run":"x","timeout":"5 秒"}}"#, "exec.timeout");
+        // env 变量名
+        must(
+            r#"{"exec":{"run":"x","env":{"1A":"v"}}}"#,
+            "exec.env 的变量名",
+        );
+        must(
+            r#"{"exec":{"run":"x","env":{"A-B":"v"}}}"#,
+            "exec.env 的变量名",
+        );
+        // 多个坏名字只报一条，且都点名
+        let r = check_case(r#"{"exec":{"run":"x","env":{"1A":"v","A-B":"v","OK":"v"}}}"#);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].contains("1A") && r[0].contains("A-B") && !r[0].contains("OK"),
+            "{r:?}"
+        );
+        // exec 没有状态码和响应头
+        let no_status = "exec 用例没有状态码和响应头";
+        must(r#"{"exec":{"run":"x"},"expect":{"status":200}}"#, no_status);
+        must(
+            r#"{"exec":{"run":"x"},"expect":{"headers":{"a":"b"}}}"#,
+            no_status,
+        );
+        must(r#"{"exec":{"run":"x"},"expectStatus":200}"#, no_status);
+        // HTTP 用例不能写 exitCode / stdout / stderr
+        let only_exec = "只能用在 exec 用例";
+        let http = |expect: &str| {
+            format!(
+                r#"{{"request":{{"method":"GET","url":"{{{{baseUrl}}}}/x"}},"expect":{expect}}}"#
+            )
+        };
+        must(&http(r#"{"exitCode":0}"#), only_exec);
+        must(&http(r#"{"stdout":"x"}"#), only_exec);
+        must(&http(r#"{"stderr":{"contains":"x"}}"#), only_exec);
+        // pre
+        must(
+            r#"{"exec":{"run":"x"},"pre":"req.url = 1"}"#,
+            "exec 用例不支持 pre 脚本",
+        );
+        // capture 的来源与协议要对得上
+        must(
+            r#"{"exec":{"run":"x"},"capture":{"h":"header:X-Id"}}"#,
+            "exec 用例没有响应头",
+        );
+        must(
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/x"},"capture":{"o":"exec:stdout"}}"#,
+            only_exec,
+        );
+        must(
+            r#"{"exec":{"run":"x"},"capture":{"o":"exec:foo"}}"#,
+            "exec: 后面写 stdout / stderr / exitCode",
+        );
+        // 同时写 exec 和 request：只报 spec_error 那一条，不连带报协议相关的错
+        let r = check_case(
+            r#"{"exec":{"run":"x"},"request":{"method":"GET","url":"{{baseUrl}}/x"},"expect":{"exitCode":0}}"#,
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].starts_with("protocol:") && r[0].contains("exec"),
+            "{r:?}"
+        );
+        // 未定义变量沿用现有检查（run、cwd、env 值）
+        for body in [
+            r#"{"exec":{"run":"echo {{nobody}}"}}"#,
+            r#"{"exec":{"run":"x","cwd":"{{nobody}}"}}"#,
+            r#"{"exec":{"run":"x","env":{"K":"{{nobody}}"}}}"#,
+        ] {
+            must(body, "nobody");
+        }
+        // stdout 的运算符写错也能报出来
+        let r = check_case(r#"{"exec":{"run":"x"},"expect":{"stdout":{"containz":"a"}}}"#);
+        assert!(r.iter().any(|m| m.contains("expect.stdout")), "{r:?}");
+    }
+
+    /// schema：内置的 case.schema.json 接受合法 exec 用例，拒绝写错的；字段与说明都在
+    #[test]
+    fn exec_schema() {
+        assert!(CASE_SCHEMA.contains("\"exec\"") && CASE_SCHEMA.contains("\"exitCode\""));
+        assert!(CASE_SCHEMA.contains("exec:stdout"));
+        let schema: serde_json::Value = serde_json::from_str(CASE_SCHEMA).unwrap();
+        let compiled = jsonschema::JSONSchema::compile(&schema).unwrap();
+        let ok: serde_json::Value = serde_json::from_str(EXEC_OK).unwrap();
+        assert!(compiled.is_valid(&ok));
+        for bad in [
+            r#"{"exec":{"run":["a"]}}"#,
+            r#"{"exec":{"run":"x","command":"y"}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":"abc"}}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(bad).unwrap();
+            assert!(!compiled.is_valid(&v), "{bad}");
+        }
+        // 文件校验也一样：写错的字段名走 schema 提示，不是 serde 兜底
+        let r = check_case(r#"{"exec":{"run":"x","command":"y"}}"#);
+        assert!(r.iter().any(|m| m.starts_with("schema:")), "{r:?}");
+        let r = check_case(r#"{"exec":{"run":["a"]}}"#);
+        assert!(r.iter().any(|m| m.starts_with("schema:")), "{r:?}");
     }
 }
