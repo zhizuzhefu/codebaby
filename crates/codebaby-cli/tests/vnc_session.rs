@@ -388,7 +388,13 @@ fn start_failures() {
     assert_eq!(v["error"]["code"], 4);
     assert!(v["error"]["message"].as_str().unwrap().contains("认证失败"));
     assert!(!stdout(&o).contains("wrong-0123456789"));
-    assert!(f.files().is_empty(), "{:?}", f.files());
+    // 只剩空的锁文件（保留它，免得并发启动时两个会话锁在不同 inode 上）
+    assert!(
+        f.files().iter().all(|n| n.ends_with(".lock")),
+        "{:?}",
+        f.files()
+    );
+    assert!(f.files_with(".sock").is_empty() && f.files_with(".json").is_empty());
     assert!(
         wait_until(Duration::from_secs(3), || !serve_running(&m.addr)),
         "还有会话进程"
@@ -402,7 +408,13 @@ fn start_failures() {
     let (v, o) = f.start(&closed, &[], &[]);
     assert_eq!(o.status.code(), Some(3), "{v}");
     assert_eq!(v["error"]["kind"], "connect");
-    assert!(f.files().is_empty(), "{:?}", f.files());
+    // 只剩空的锁文件（保留它，免得并发启动时两个会话锁在不同 inode 上）
+    assert!(
+        f.files().iter().all(|n| n.ends_with(".lock")),
+        "{:?}",
+        f.files()
+    );
+    assert!(f.files_with(".sock").is_empty() && f.files_with(".json").is_empty());
     assert!(wait_until(Duration::from_secs(3), || !serve_running(
         &closed
     )));
@@ -443,4 +455,67 @@ fn bad_idle_is_usage() {
     // 没写 host 也没写 --all
     let o = f.run(&["session", "stop", "--json"], &[]);
     assert_eq!(o.status.code(), Some(2));
+}
+
+/// 文本模式里「截图 …」那一行的路径（去掉颜色）
+fn shot_line(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        l.split_once("截图 ")
+            .map(|(_, p)| p.replace("\x1b[0m", "").trim().to_string())
+    })
+}
+
+#[test]
+fn text_mode_through_session() {
+    let m = MockServer::start(MockConfig::default());
+    let f = Fixture::new();
+    let (v, _) = f.start(&m.addr, &[], &[]);
+    assert_eq!(v["ok"], true, "{v}");
+    // 经会话、不带 --json 的 snapshot：与直连一样打印截图路径
+    let o = f.run(&["snapshot", &m.addr, "--no-ocr"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = stdout(&o);
+    let shot = shot_line(&text).unwrap_or_else(|| panic!("没有截图行：{text}"));
+    assert!(Path::new(&shot).exists(), "{shot}");
+    // 文本模式 click：✔ 行与直连一致
+    let o = f.run(&["click", &m.addr, "--at", "10,10"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = stdout(&o);
+    assert!(
+        text.lines()
+            .next()
+            .is_some_and(|l| l.starts_with("✔ 点击 (10, 10) @ (10, 10)")),
+        "{text}"
+    );
+    assert!(
+        shot_line(&text).is_some_and(|p| Path::new(&p).exists()),
+        "{text}"
+    );
+    // 确实都经了会话：只有会话那一条连接
+    assert_eq!(m.connections(), 1);
+}
+
+#[test]
+fn concurrent_starts_share_one_session() {
+    let m = MockServer::start(MockConfig::default());
+    let f = Fixture::new();
+    let outs: Vec<(Value, Output)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..3)
+            .map(|_| s.spawn(|| f.start(&m.addr, &[], &[])))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut pids = vec![];
+    for (v, o) in &outs {
+        assert_eq!(o.status.code(), Some(0), "{v}");
+        pids.push(pid_of(v));
+    }
+    pids.dedup();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    let fresh = outs
+        .iter()
+        .filter(|(v, _)| v["sessionInfo"]["reused"] == false)
+        .count();
+    assert_eq!(fresh, 1);
+    assert_eq!(m.connections(), 1);
 }

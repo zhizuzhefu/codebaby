@@ -36,6 +36,8 @@ const REPLY_GRACE: Duration = Duration::from_secs(60);
 const START_GRACE: Duration = Duration::from_secs(10);
 /// 会话进程等别人放开锁（客户端查残留时会短暂拿锁）
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// `stop` 碰上正在启动的会话：最多等这么久（缺省连接超时 15s + START_GRACE）
+const STOP_STARTUP_WAIT: Duration = Duration::from_secs(25);
 /// 会话进程等请求那一行
 const REQUEST_READ: Duration = Duration::from_secs(5);
 
@@ -333,6 +335,8 @@ pub fn try_call(
         "request": req,
     });
     match exchange(s, &body, timeout + REPLY_GRACE) {
+        // 会话正好在退出：本次请求没有执行，改为直连
+        Ok(v) if v[CLOSING] == true => None,
         Ok(v) => Some(v),
         Err(e) => {
             let e = anyhow::Error::new(e).context(super::VncError::new(
@@ -398,12 +402,35 @@ fn start_inner(
     let dir = session_dir()?;
     ensure_dir(&dir)?;
     let f = files(&dir, &key);
-    // 已有会话（含另一个正在启动的）：等它能应答
+    // 两个 start 同时发起：后起的会话进程拿不到锁而失败，此时回头等先起的那个，按复用返回（只回头一次）
+    let mut retried = false;
+    loop {
+        if let Some(info) = wait_existing(&f, &key, host, timeout)? {
+            return Ok(info);
+        }
+        clean_if_stale(&f);
+        match spawn(env, host, &key, timeout, idle_ms) {
+            Ok(()) => break,
+            Err(_) if !retried && is_alive(&f) => retried = true,
+            Err(e) => return Err(e),
+        }
+    }
+    let m = read_meta(&f).ok_or_else(|| session_err("会话进程已启动，但没写元数据文件"))?;
+    Ok(info_of(&f, &key, &m, Some(false)))
+}
+
+/// 已有会话（含另一个正在启动的）：等它能应答后按复用返回；没有存活会话返回 None
+fn wait_existing(
+    f: &Files,
+    key: &str,
+    host: &str,
+    timeout: Duration,
+) -> Result<Option<SessionInfo>> {
     let deadline = Instant::now() + timeout + START_GRACE;
-    while is_alive(&f) {
-        if ping(&f) {
-            if let Some(m) = read_meta(&f) {
-                return Ok(info_of(&f, &key, &m, Some(true)));
+    while is_alive(f) {
+        if ping(f) {
+            if let Some(m) = read_meta(f) {
+                return Ok(Some(info_of(f, key, &m, Some(true))));
             }
         }
         if Instant::now() >= deadline {
@@ -413,10 +440,7 @@ fn start_inner(
         }
         std::thread::sleep(POLL);
     }
-    clean_if_stale(&f);
-    spawn(env, host, &key, timeout, idle_ms)?;
-    let m = read_meta(&f).ok_or_else(|| session_err("会话进程已启动，但没写元数据文件"))?;
-    Ok(info_of(&f, &key, &m, Some(false)))
+    Ok(None)
 }
 
 /// 起会话进程（隐藏子命令 `vnc session serve`），读它 stdout 的那一行启动结果
@@ -571,7 +595,22 @@ fn stop_key(f: &Files, key: &str) -> Result<Option<SessionInfo>> {
         clean_if_stale(f);
         return Ok(None);
     }
-    let meta = read_meta(f);
+    // 会话还在启动（持锁、还没写元数据）：等它写出元数据（拿到 pid）或启动失败放锁
+    let startup = Instant::now() + STOP_STARTUP_WAIT;
+    let mut meta = read_meta(f);
+    while meta.is_none() {
+        if !is_alive(f) {
+            clean_if_stale(f);
+            return Ok(None);
+        }
+        if Instant::now() >= startup {
+            return Err(session_err(
+                "会话正在启动，还没有就绪：稍后再 codebaby vnc session stop",
+            ));
+        }
+        std::thread::sleep(POLL);
+        meta = read_meta(f);
+    }
     let asked = request(
         &f.sock,
         &json!({"v": PROTOCOL_VERSION, "op": "stop"}),
@@ -674,8 +713,26 @@ pub fn serve(
     report(&json!({"ok": true, "pid": std::process::id()}));
     detach_stdout();
     serve_loop(&mut s, root, Duration::from_millis(idle_ms));
+    // 先删 socket（之后的调用连不上、直接直连），再把已经排进 backlog 的连接逐个回「正在退出」，
+    // 客户端据此改为直连（这些请求还没执行，安全）
+    let _ = fs::remove_file(&s.files.sock);
+    drain_closing(&s.listener);
     remove_leftovers(&s.files);
     0
+}
+
+/// 「会话正在退出」的回复：客户端看到它就改为直连
+const CLOSING: &str = "closing";
+
+fn drain_closing(listener: &UnixListener) {
+    while let Ok((stream, _)) = listener.accept() {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let mut w = &stream;
+        let _ = writeln!(w, "{}", json!({"ok": false, CLOSING: true}));
+    }
 }
 
 fn report(v: &Value) {
@@ -731,9 +788,9 @@ fn setup(
     // 拿到锁 = 没有别的会话，剩下的是残留
     remove_leftovers(&f);
     let fail = |e: anyhow::Error| {
-        // 起不来：不留任何文件（锁还在手里，删掉锁文件不会和别的会话抢）
+        // 起不来：删 sock / json；锁文件保留（与正常退出一致）——删掉它，并发的启动者可能锁在旧 inode 上，
+        // 第三个启动者又锁在新文件上，就会有两个会话
         remove_leftovers(&f);
-        let _ = fs::remove_file(&f.lock);
         e
     };
     let target = protocols::vnc_target(root, env, host).map_err(fail)?;
@@ -973,6 +1030,23 @@ mod tests {
             let e = parse_idle(Some(bad)).unwrap_err();
             assert_eq!(super::super::classify(&e), VncErrorKind::Usage, "{bad}");
         }
+    }
+
+    #[test]
+    fn queued_calls_at_exit_get_closing() {
+        let base = tempfile::TempDir::new().unwrap();
+        let sock = base.path().join("s.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        l.set_nonblocking(true).unwrap();
+        // 已经排进 backlog、还没被 accept 的调用
+        let c = UnixStream::connect(&sock).unwrap();
+        let t = std::thread::spawn(move || {
+            exchange(c, &json!({"v": 1, "op": "ping"}), Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drain_closing(&l);
+        let v = t.join().unwrap().unwrap();
+        assert_eq!(v[CLOSING], true, "{v}");
     }
 
     #[test]

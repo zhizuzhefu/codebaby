@@ -825,7 +825,10 @@ fn print_vnc(out: &codebaby_core::vnc::VncOutput, json: bool) -> u8 {
         }
         "snapshot" => {
             if let Some(s) = &out.snapshot {
-                return print_snapshot(s, false, "定位粘贴进步骤：{\"click\": <定位>} / {\"expect\": <定位>} / {\"waitFor\": <定位>}（codebaby guide vnc）");
+                // 经会话的结果是 JSON 回读的：平铺的截图落在顶层 screenshot，用 shot() 取回
+                let mut s = s.clone();
+                s.screenshot = out.shot().map(std::path::Path::to_path_buf);
+                return print_snapshot(&s, false, "定位粘贴进步骤：{\"click\": <定位>} / {\"expect\": <定位>} / {\"waitFor\": <定位>}（codebaby guide vnc）");
             }
         }
         "session-start" => {

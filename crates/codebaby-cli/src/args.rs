@@ -586,6 +586,16 @@ pub(crate) enum VncCmd {
     },
 }
 
+/// `session stop` / `status` 的参数：只读本机会话目录，不连远端，所以没有 --timeout
+#[derive(Args)]
+pub(crate) struct VncLocalCommon {
+    #[arg(short, long)]
+    pub(crate) env: Option<String>,
+    /// 输出 JSON（字段见 codebaby guide vnc「给 AI / 脚本调用」）
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum VncSessionCmd {
     /// 起会话：连上远端并认证后返回；已有会话就直接复用。密码只从本进程的环境变量读
@@ -600,17 +610,17 @@ pub(crate) enum VncSessionCmd {
     /// 停止会话；没有会话时也成功
     Stop {
         host: Option<String>,
-        /// 停止全部会话
+        /// 停止全部会话（不分项目和环境）
         #[arg(long, conflicts_with = "host")]
         all: bool,
         #[command(flatten)]
-        common: VncCommon,
+        common: VncLocalCommon,
     },
     /// 列出运行中的会话（写 host 只看这一个），顺带清理残留
     Status {
         host: Option<String>,
         #[command(flatten)]
-        common: VncCommon,
+        common: VncLocalCommon,
     },
     /// 会话进程本身（由 session start 调用）
     #[command(hide = true)]
