@@ -371,7 +371,7 @@ impl ExpectStatus {
         self.resolve_for(super::protocols::Protocol::Http, vars)
     }
 
-    /// 按协议解析：HTTP / WebSocket 是 HTTP 状态码（100–599），gRPC 是状态码 0–16 或状态名
+    /// 按协议解析：HTTP / WebSocket 是 HTTP 状态码（100–599），gRPC 是状态码 0–16 或状态名，exec 是整数退出码
     pub fn resolve_for(
         &self,
         protocol: super::protocols::Protocol,
@@ -379,9 +379,12 @@ impl ExpectStatus {
     ) -> Result<Vec<u16>, String> {
         use super::protocols::{parse_grpc_code, Protocol};
         let grpc = protocol == Protocol::Grpc;
+        let exec = protocol == Protocol::Exec;
         let one = |text: &str| -> Option<u16> {
             if grpc {
                 parse_grpc_code(text)
+            } else if exec {
+                text.trim().parse::<u16>().ok()
             } else {
                 text.trim()
                     .parse::<u16>()
@@ -391,9 +394,12 @@ impl ExpectStatus {
         };
         let kind = if grpc {
             "gRPC 状态（OK、NOT_FOUND… 或 0–16）"
+        } else if exec {
+            "退出码（整数）"
         } else {
             "状态码"
         };
+        let noun = if exec { "退出码" } else { "状态码" };
         match self {
             ExpectStatus::One(c) if grpc && *c > 16 => Err(format!("{c} 不是{kind}")),
             ExpectStatus::One(c) => Ok(vec![*c]),
@@ -401,6 +407,9 @@ impl ExpectStatus {
                 Err(format!("{v:?} 里有不是{kind}的值"))
             }
             ExpectStatus::Many(v) => Ok(v.clone()),
+            ExpectStatus::Names(names) if exec => {
+                Err(format!("退出码只能写整数，不能写 {names:?}"))
+            }
             ExpectStatus::Names(names) => {
                 let codes: Option<Vec<u16>> = names.iter().map(|n| one(n)).collect();
                 codes.ok_or_else(|| format!("{names:?} 里有不是{kind}的值"))
@@ -410,9 +419,9 @@ impl ExpectStatus {
                 let codes: Option<Vec<u16>> = text.split(',').map(one).collect();
                 codes.filter(|c| !c.is_empty()).ok_or_else(|| {
                     if text.contains("{{") {
-                        format!("状态码变量 {t} 未定义")
+                        format!("{noun}变量 {t} 未定义")
                     } else if t.contains("{{") {
-                        format!("状态码变量 {t} 的值不是{kind}：{text}")
+                        format!("{noun}变量 {t} 的值不是{kind}：{text}")
                     } else {
                         format!("{text} 不是{kind}")
                     }

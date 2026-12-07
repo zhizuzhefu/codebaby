@@ -99,55 +99,35 @@ pub struct Actual<'a> {
     pub protocol: Protocol,
 }
 
-/// 求值全部声明式断言（状态码 → 响应头 → 响应体，按书写顺序）
+/// 求值全部声明式断言（exitCode → stdout → stderr → 状态码 → 响应头 → 响应体，按书写顺序）
 pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOutcome> {
     let mut out = vec![];
-    if let Some(st) = &expect.status {
-        let show = |c: &u16| {
-            if actual.protocol == Protocol::Grpc {
-                crate::config::protocols::grpc_code_name(*c)
-            } else {
-                c.to_string()
-            }
-        };
-        match st.resolve_for(actual.protocol, vars) {
-            Ok(list) => {
-                let expr = match list.as_slice() {
-                    [one] => format!("status = {}", show(one)),
-                    many => format!(
-                        "status ∈ [{}]",
-                        many.iter().map(show).collect::<Vec<_>>().join(", ")
-                    ),
-                };
-                let pass = list.contains(&actual.status);
-                // gRPC 错误状态带上服务端给的说明（grpc-message），不用再去翻元数据
-                let why = actual
-                    .headers
-                    .iter()
-                    .find(|(k, _)| actual.protocol == Protocol::Grpc && k == "grpc-message")
-                    .map(|(_, v)| format!("：{v}"))
-                    .unwrap_or_default();
-                out.push(with_actual(
-                    outcome(
-                        expr,
-                        (!pass).then(|| format!("实际 {}{why}", show(&actual.status))),
-                    ),
-                    Some(clip(&show(&actual.status), 120)),
-                ));
-            }
-            Err(e) => out.push(outcome(
-                format!(
-                    "status = {}",
-                    match st {
-                        ExpectStatus::Var(t) => t.clone(),
-                        ExpectStatus::Names(n) => n.join(", "),
-                        ExpectStatus::One(c) => c.to_string(),
-                        ExpectStatus::Many(v) => format!("{v:?}"),
-                    }
-                ),
-                Some(e),
-            )),
+    if let Some(st) = &expect.exit_code {
+        if actual.protocol == Protocol::Exec {
+            out.push(status_outcome("exitCode", st, actual, vars));
+        } else {
+            out.push(outcome("exitCode".into(), Some(EXEC_ONLY.into())));
         }
+    }
+    for (name, want, text) in [
+        ("stdout", &expect.stdout, actual.body),
+        ("stderr", &expect.stderr, actual.stderr),
+    ] {
+        let Some(want) = want else { continue };
+        if actual.protocol != Protocol::Exec {
+            out.push(outcome(name.into(), Some(EXEC_ONLY.into())));
+            continue;
+        }
+        let want = render(want, vars);
+        let text = text.trim_end_matches(['\r', '\n']);
+        let detail = check(Some(&Value::String(text.to_string())), &want, false).err();
+        out.push(with_actual(
+            outcome(format!("{name} {}", describe(&want)), detail),
+            Some(clip(text, 120)),
+        ));
+    }
+    if let Some(st) = &expect.status {
+        out.push(status_outcome("status", st, actual, vars));
     }
     for (name, want) in &expect.headers {
         let want = render(want, vars);
@@ -193,6 +173,57 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
     out
 }
 
+const EXEC_ONLY: &str = "exitCode / stdout / stderr 只能用在 exec 用例";
+
+/// 状态码 / 退出码断言：`label` 是 expr 里的名字（`status` 或 `exitCode`），数值都取 `actual.status`
+fn status_outcome(label: &str, st: &ExpectStatus, actual: &Actual<'_>, vars: &Vars) -> TestOutcome {
+    let show = |c: &u16| {
+        if actual.protocol == Protocol::Grpc {
+            crate::config::protocols::grpc_code_name(*c)
+        } else {
+            c.to_string()
+        }
+    };
+    match st.resolve_for(actual.protocol, vars) {
+        Ok(list) => {
+            let expr = match list.as_slice() {
+                [one] => format!("{label} = {}", show(one)),
+                many => format!(
+                    "{label} ∈ [{}]",
+                    many.iter().map(show).collect::<Vec<_>>().join(", ")
+                ),
+            };
+            let pass = list.contains(&actual.status);
+            // gRPC 错误状态带上服务端给的说明（grpc-message），不用再去翻元数据
+            let why = actual
+                .headers
+                .iter()
+                .find(|(k, _)| actual.protocol == Protocol::Grpc && k == "grpc-message")
+                .map(|(_, v)| format!("：{v}"))
+                .unwrap_or_default();
+            with_actual(
+                outcome(
+                    expr,
+                    (!pass).then(|| format!("实际 {}{why}", show(&actual.status))),
+                ),
+                Some(clip(&show(&actual.status), 120)),
+            )
+        }
+        Err(e) => outcome(
+            format!(
+                "{label} = {}",
+                match st {
+                    ExpectStatus::Var(t) => t.clone(),
+                    ExpectStatus::Names(n) => n.join(", "),
+                    ExpectStatus::One(c) => c.to_string(),
+                    ExpectStatus::Many(v) => format!("{v:?}"),
+                }
+            ),
+            Some(e),
+        ),
+    }
+}
+
 /// 路径实际取到的值（JSON 文本，字符串带引号，截到 120 字符）；路径不存在为「不存在」；
 /// `[*]` 为取到的值组成的 JSON 数组文本；路径本身写错时没有实际值
 fn actual_at(root: &Value, path: &str) -> Option<String> {
@@ -234,7 +265,7 @@ pub struct Captured {
     pub failures: Vec<TestOutcome>,
 }
 
-/// 按声明从响应中取值写入运行时变量。来源：响应体路径（缺省）或 `header:名称`
+/// 按声明从响应中取值写入运行时变量。来源：响应体路径（缺省）、`header:名称`，exec 用例还可写 `exec:stdout` / `exec:stderr` / `exec:exitCode`
 pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
     let mut res = Captured {
         vars: vec![],
@@ -250,6 +281,33 @@ pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
             continue;
         };
         let expr = format!("capture {name} ← {from}");
+        if let Some(what) = from.strip_prefix("exec:") {
+            if actual.protocol != Protocol::Exec {
+                res.failures.push(outcome(
+                    expr,
+                    Some("exec:stdout 这类来源只能用在 exec 用例".into()),
+                ));
+                continue;
+            }
+            let text = |t: &str| VarVal::Str(t.trim_end_matches(['\r', '\n']).to_string());
+            match what.trim() {
+                "stdout" => res.vars.push((name.clone(), text(actual.body))),
+                "stderr" => res.vars.push((name.clone(), text(actual.stderr))),
+                "exitCode" => res
+                    .vars
+                    .push((name.clone(), to_var(&Value::from(actual.status)))),
+                _ => res.failures.push(outcome(
+                    expr,
+                    Some("exec: 后面写 stdout / stderr / exitCode".into()),
+                )),
+            }
+            continue;
+        }
+        if actual.protocol == Protocol::Exec && from.starts_with("header:") {
+            res.failures
+                .push(outcome(expr, Some("exec 用例没有响应头".into())));
+            continue;
+        }
         if let Some(h) = from.strip_prefix("header:") {
             match actual
                 .headers
@@ -1025,12 +1083,16 @@ pub fn referenced_texts(expect: &Expect) -> Vec<String> {
         }
     }
     let mut out = vec![];
-    if let Some(ExpectStatus::Var(t)) = &expect.status {
-        out.push(t.clone());
+    for st in [&expect.exit_code, &expect.status] {
+        if let Some(ExpectStatus::Var(t)) = st {
+            out.push(t.clone());
+        }
     }
     expect
-        .headers
-        .values()
+        .stdout
+        .iter()
+        .chain(expect.stderr.iter())
+        .chain(expect.headers.values())
         .chain(expect.body.values())
         .for_each(|v| walk(v, &mut out));
     out
@@ -1743,5 +1805,298 @@ mod tests {
             &Vars::default()
         ))
         .is_empty());
+    }
+
+    // ------------------------------------------------------------ exec 用例
+
+    fn exec_eval(expect: Value, code: u16, out: &str, err: &str, vars: &Vars) -> Vec<TestOutcome> {
+        let e: Expect = serde_json::from_value(expect).unwrap();
+        evaluate(
+            &e,
+            &Actual {
+                status: code,
+                headers: &[],
+                body: out,
+                stderr: err,
+                protocol: Protocol::Exec,
+            },
+            vars,
+        )
+    }
+
+    fn triples(out: &[TestOutcome]) -> Vec<(String, bool, Option<String>, Option<String>)> {
+        out.iter()
+            .map(|t| (t.expr.clone(), t.pass, t.detail.clone(), t.actual.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn exec_exit_code_single_many_and_var() {
+        let v = Vars::new();
+        let out = exec_eval(json!({"exitCode": 3}), 3, "", "", &v);
+        assert_eq!(
+            triples(&out),
+            [("exitCode = 3".into(), true, None, Some("3".into()))]
+        );
+        let out = exec_eval(json!({"exitCode": 0}), 3, "", "", &v);
+        assert_eq!(
+            triples(&out),
+            [(
+                "exitCode = 0".into(),
+                false,
+                Some("实际 3".into()),
+                Some("3".into())
+            )]
+        );
+        let out = exec_eval(json!({"exitCode": [0, 3]}), 3, "", "", &v);
+        assert_eq!(
+            triples(&out),
+            [("exitCode ∈ [0, 3]".into(), true, None, Some("3".into()))]
+        );
+        let out = exec_eval(json!({"exitCode": [0, 3]}), 2, "", "", &v);
+        assert_eq!(out[0].detail.as_deref(), Some("实际 2"));
+
+        let mut vars = Vars::new();
+        vars.push_layer(
+            [
+                ("code".to_string(), VarVal::Num(3.0)),
+                ("many".to_string(), VarVal::Str("0, 3".into())),
+                ("bad".to_string(), VarVal::Str("ok".into())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let out = exec_eval(json!({"exitCode": "{{code}}"}), 3, "", "", &vars);
+        assert_eq!(
+            triples(&out),
+            [("exitCode = 3".into(), true, None, Some("3".into()))]
+        );
+        let out = exec_eval(json!({"exitCode": "{{many}}"}), 0, "", "", &vars);
+        assert_eq!(out[0].expr, "exitCode ∈ [0, 3]");
+        assert!(out[0].pass);
+        // 退出码可以超过 599（HTTP 状态码的范围限制不适用）
+        assert!(exec_eval(json!({"exitCode": 700}), 700, "", "", &v)[0].pass);
+        let out = exec_eval(json!({"exitCode": "{{bad}}"}), 0, "", "", &vars);
+        assert_eq!(
+            failures(&out),
+            ["exitCode = {{bad}} → 退出码变量 {{bad}} 的值不是退出码（整数）：ok"]
+        );
+        let out = exec_eval(json!({"exitCode": "{{nope}}"}), 0, "", "", &vars);
+        assert_eq!(
+            failures(&out),
+            ["exitCode = {{nope}} → 退出码变量 {{nope}} 未定义"]
+        );
+    }
+
+    #[test]
+    fn exec_exit_code_rejects_names() {
+        let out = exec_eval(json!({"exitCode": ["OK"]}), 0, "", "", &Vars::new());
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].pass);
+        assert_eq!(out[0].expr, "exitCode = OK");
+        assert!(out[0].detail.as_deref().unwrap().contains("整数"));
+    }
+
+    #[test]
+    fn exec_stdout_stderr_trim_trailing_newlines() {
+        let v = Vars::new();
+        let out = exec_eval(
+            json!({"stdout": "hello", "stderr": {"contains": "oops"}}),
+            0,
+            "hello\r\n\n",
+            "an oops here\n",
+            &v,
+        );
+        assert_eq!(
+            triples(&out),
+            [
+                (
+                    "stdout = \"hello\"".into(),
+                    true,
+                    None,
+                    Some("hello".into())
+                ),
+                (
+                    "stderr contains \"oops\"".into(),
+                    true,
+                    None,
+                    Some("an oops here".into())
+                ),
+            ]
+        );
+        // 只去末尾换行，前面和中间的空白保留
+        let out = exec_eval(json!({"stdout": "hello"}), 0, " hello\n", "", &v);
+        assert!(!out[0].pass);
+        let out = exec_eval(json!({"stdout": "a\nb"}), 0, "a\nb\n", "", &v);
+        assert!(out[0].pass);
+        // 失败：expr 与 body 断言同一套 describe 文字，actual 是去尾换行后的文本
+        let out = exec_eval(json!({"stdout": {"contains": "bye"}}), 0, "hello\n", "", &v);
+        assert_eq!(out[0].expr, "stdout contains \"bye\"");
+        assert!(!out[0].pass);
+        assert_eq!(out[0].actual.as_deref(), Some("hello"));
+        assert!(out[0].detail.is_some());
+    }
+
+    #[test]
+    fn exec_stdout_operators_and_variables() {
+        let mut vars = Vars::new();
+        vars.push_layer(
+            [("who".to_string(), VarVal::Str("bob".into()))]
+                .into_iter()
+                .collect(),
+        );
+        let out = exec_eval(
+            json!({"stdout": {"matches": "^hi \\w+$"}, "stderr": {"len": 0}}),
+            0,
+            "hi bob\n",
+            "",
+            &vars,
+        );
+        assert!(failures(&out).is_empty(), "{:?}", failures(&out));
+        let out = exec_eval(json!({"stdout": "hi {{who}}"}), 0, "hi bob\n", "", &vars);
+        assert!(out[0].pass);
+        assert_eq!(out[0].expr, "stdout = \"hi bob\"");
+        let out = exec_eval(json!({"stdout": {"len": 6}}), 0, "hi bob\n", "", &vars);
+        assert!(out[0].pass, "len 按去掉换行后的文本算");
+        // 太长的 actual 截到 120 字符
+        let long = "z".repeat(300);
+        let out = exec_eval(json!({"stdout": "x"}), 0, &long, "", &vars);
+        assert_eq!(
+            out[0].actual.as_deref().map(|a| a.chars().count()),
+            Some(121)
+        );
+    }
+
+    #[test]
+    fn exec_evaluation_order_and_body_on_stdout() {
+        let out = exec_eval(
+            json!({"body": {"n": 1}, "stderr": "e", "stdout": {"contains": "n"}, "exitCode": 0}),
+            0,
+            r#"{"n":1}"#,
+            "e",
+            &Vars::new(),
+        );
+        let exprs: Vec<&str> = out.iter().map(|t| t.expr.as_str()).collect();
+        assert_eq!(
+            exprs,
+            [
+                "exitCode = 0",
+                "stdout contains \"n\"",
+                "stderr = \"e\"",
+                "body.n = 1"
+            ]
+        );
+        assert!(out.iter().all(|t| t.pass));
+        // stdout 不是 JSON 时 body 的 $ 仍可用
+        let out = exec_eval(
+            json!({"body": {"$": "plain\n"}}),
+            0,
+            "plain\n",
+            "",
+            &Vars::new(),
+        );
+        assert!(out[0].pass, "{:?}", out[0]);
+    }
+
+    #[test]
+    fn exec_expectations_on_other_protocols_fail_loudly() {
+        for want in [
+            json!({"exitCode": 0}),
+            json!({"stdout": "x"}),
+            json!({"stderr": "x"}),
+        ] {
+            let e: Expect = serde_json::from_value(want).unwrap();
+            let out = evaluate(
+                &e,
+                &Actual {
+                    status: 0,
+                    headers: &[],
+                    body: "x",
+                    stderr: "x",
+                    protocol: Protocol::Http,
+                },
+                &Vars::new(),
+            );
+            assert_eq!(out.len(), 1);
+            assert!(!out[0].pass);
+            assert!(out[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("只能用在 exec 用例"));
+        }
+    }
+
+    #[test]
+    fn exec_referenced_texts_cover_new_fields() {
+        let e: Expect = serde_json::from_value(
+            json!({"exitCode": "{{c}}", "stdout": {"contains": "{{o}}"}, "stderr": "{{e}}"}),
+        )
+        .unwrap();
+        let t = referenced_texts(&e);
+        for want in ["{{c}}", "{{o}}", "{{e}}"] {
+            assert!(t.iter().any(|x| x == want), "{want} 不在 {t:?}");
+        }
+    }
+
+    fn exec_capture(spec: Value, code: u16, out: &str, err: &str) -> Captured {
+        capture_as(Protocol::Exec, spec, code, out, err)
+    }
+
+    fn capture_as(p: Protocol, spec: Value, code: u16, out: &str, err: &str) -> Captured {
+        let spec: Map<String, Value> = serde_json::from_value(spec).unwrap();
+        capture(
+            &spec,
+            &Actual {
+                status: code,
+                headers: &[],
+                body: out,
+                stderr: err,
+                protocol: p,
+            },
+        )
+    }
+
+    #[test]
+    fn exec_capture_stdout_stderr_exit_code() {
+        let c = exec_capture(
+            json!({"id": "id", "out": "exec:stdout", "err": "exec:stderr", "code": "exec:exitCode"}),
+            0,
+            "{\"id\":\"u-7\"}\n",
+            "warn-1\r\n",
+        );
+        assert!(c.failures.is_empty(), "{:?}", c.failures);
+        let vars: std::collections::BTreeMap<_, _> = c.vars.into_iter().collect();
+        assert_eq!(vars["id"], VarVal::Str("u-7".into()));
+        assert_eq!(vars["out"], VarVal::Str("{\"id\":\"u-7\"}".into()));
+        assert_eq!(vars["err"], VarVal::Str("warn-1".into()));
+        // 退出码与 body 里捕获数字是同一种 VarVal
+        assert_eq!(vars["code"], VarVal::Num(0.0));
+        let body = capture_as(Protocol::Http, json!({"n": "n"}), 200, "{\"n\":0}", "");
+        assert_eq!(body.vars[0].1, vars["code"]);
+    }
+
+    #[test]
+    fn exec_capture_bad_sources() {
+        let c = exec_capture(json!({"x": "exec:foo"}), 0, "", "");
+        assert_eq!(c.failures.len(), 1);
+        assert_eq!(c.failures[0].expr, "capture x ← exec:foo");
+        assert_eq!(
+            c.failures[0].detail.as_deref(),
+            Some("exec: 后面写 stdout / stderr / exitCode")
+        );
+        let c = exec_capture(json!({"h": "header:X"}), 0, "", "");
+        assert!(c.failures[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("exec 用例没有响应头"));
+        assert!(c.vars.is_empty());
+        let c = capture_as(Protocol::Http, json!({"x": "exec:stdout"}), 200, "{}", "");
+        assert!(c.vars.is_empty());
+        assert_eq!(
+            c.failures[0].detail.as_deref(),
+            Some("exec:stdout 这类来源只能用在 exec 用例")
+        );
     }
 }
