@@ -141,6 +141,79 @@ macOS 屏幕共享的剪贴板（苹果私有扩展，UTF-8，中文、多行都
 | `codebaby vnc clipboard mini [--set 文字]` | 读 / 写远端剪贴板 |
 | `codebaby vnc drag mini --from 100,200 --to 600,200` | 按住左键拖动 |
 
+## 给 AI / 脚本调用
+
+所有 `codebaby vnc` 子命令支持统一的结构化参数与退出码，适合大模型或脚本分步探屏、操作与确认结果：
+
+- `--json`：输出单个 JSON 文档（字段见下表）。操作类命令（`click` / `move` / `type` / `press` / `scroll` / `drag`）加上 `--json` 时，默认在动作稳定后自动做一次 OCR，把屏幕文字放进 `screen`。
+- `--timeout <时长>`：连接、首帧、剪贴板等待超时，缺省 `15s`（人话时长如 `5s` / `500ms`；`session stop` / `session status` 只读本机会话目录，不连远端，没有 `--timeout`）。
+- `--no-session`（除 `probe` 和 `session` 外）：跳过已有会话，强制直连远端。`probe` 固定直连，用于探测一次新连接。
+- `--no-ocr`：`snapshot` 时只截图不做文字识别；操作类加 `--json` 时跳过动作后 OCR（不返回 `screen` 与 `screenNote`）。不带 `--json` 的文本模式本来就不做动作后 OCR。
+- OCR 平台说明：OCR 仅在 **macOS** 上可用。在非 macOS 平台上，动作类 `--json` 仍正常返回（退出码 `0`），不输出 `screen`，并在 `screenNote` 中写明原因；带 `--text` 按文字定位会失败并返回退出码 `1`。
+
+### 典型调用序列
+
+```bash
+# 1. 启动常驻会话（密码只从当前进程环境变量读取，例如 CODEBABY_VNC_PASSWORD）
+codebaby vnc session start mini --json
+
+# 2. 整屏截图并识别文字，读取 elements[].name 与 elements[].locator
+codebaby vnc snapshot mini --json
+
+# 3. 执行单步操作并直接从返回的 screen.elements 确认界面变化
+codebaby vnc click mini --text 发送 --json
+
+# 4. 出错时按退出码（0–7）与 error.kind / error.message 处理；结束后停掉会话
+codebaby vnc session stop mini --json
+```
+
+### 会话模式（`vnc session`）
+
+开启会话后，常驻后台进程持有一条 VNC 连接，后续同一目标的 `codebaby vnc …` 子命令会自动经 Unix socket 复用它（`session: true`），省去每次重连、认证与等首屏的时间：
+
+- `codebaby vnc session start <host> [-e ENV] [--idle 10m] [--timeout 15s] [--json]`：连上远端并完成认证后返回（已有存活会话直接复用，`sessionInfo.reused = true`）。`--idle` 允许 `1s`–`24h`，缺省 `10m`；会话期间后续调用沿用启动时的 `--timeout`。
+- `codebaby vnc session stop <host> [-e ENV] [--json]` / `codebaby vnc session stop --all [-e ENV] [--json]`：停止指定或全部会话；没有运行中的会话时也返回退出码 `0` 并提示「没有运行中的会话」。
+- `codebaby vnc session status [host] [-e ENV] [--json]`：列出运行中的会话，顺带清理已退出进程的残留文件。
+- 凭据与权限：凭据只从 `session start` 进程当时的环境变量读取并留在会话进程内存中，不写入命令行参数、元数据 JSON、socket 报文或日志；后续命令无需再传密码环境变量。会话目录位于 `<CODEBABY_HOME>/run/vnc/`（路径达 100 字节上限时回退到 `/tmp/codebaby-<uid>/vnc/`），目录权限要求 `0700`（属主为当前用户且非符号链接），`<key>.sock` 与 `<key>.json` 为 `0600`；权限宽于 `0700` 或属主不符时直接报退出码 `7`（`session`），不会自动修改。
+- 串行、清理与平台限制：会话进程单线程处理 socket 请求，并发调用自动排队。空闲超时、收到 `stop` 或异常退出时，会话结束后 `.sock` 和 `.json` 会删除，会话目录允许保留空的 `<key>.lock` 文件（用于避免会话竞争）；若进程崩溃留下残留，下次调用会自动清理 `.sock` 和 `.json` 并按直连或重启恢复。会话模式只支持 **macOS / Linux**，**Windows 不支持会话模式**（调用 `session start` 返回退出码 `7` / `session`）。
+
+### `--json` 输出字段
+
+| 字段 | 类型 | 出现在 | 含义 |
+|------|------|--------|------|
+| `ok` | bool | 全部 | 是否成功 |
+| `command` | string | 全部 | `probe` / `snapshot` / `click` / `move` / `type` / `press` / `scroll` / `clipboard` / `drag` / `session-start` / `session-stop` / `session-status` |
+| `host` | string | 全部 | 命令行里写的 host |
+| `session` | bool | 全部 | 本次是否经会话执行 |
+| `elapsedMs` | number | 全部 | 本次耗时（毫秒） |
+| `action` | string | 操作类、`clipboard --set` | 动作说明，与文本模式 `✔` 后文字一致（`clipboard --set` 为写入并读回确认的字符数；`type` 只写字符数，不回显内容） |
+| `point` | `{x,y}` | `click`、`move` | 实际操作的帧缓冲坐标 |
+| `screenshot` | string | 操作类、`probe`、`snapshot` | 动作后整屏 PNG 的绝对路径；`snapshot` 开 OCR 时为标注后的 JPG |
+| `location` / `title` / `elements` | string / array | 仅 `snapshot` | 与旧 `snapshot --json` 同名同结构（平铺到顶层）；`elements` 每项含 `kind` / `name` / `locator` / `states` / `rect` |
+| `screen` | object | 操作类（默认开 OCR） | 动作后的 OCR（`UiSnapshot`）：`elements` 每项含 `kind` / `name` / `locator` / `states` / `rect`，`screenshot` 为标注图路径 |
+| `screenNote` | string | 操作类 | `screen` 缺省的原因（平台不支持 OCR、识别失败）；`--no-ocr` 时不输出 |
+| `clipboard` | string | `clipboard` | 读到或 `--set` 写入后读回的文本 |
+| `probe` | object | `probe` | `name`、`address`、`serverVersion`、`dialect`、`security`、`offered`、`width`、`height`、`nativeBpp`、`nativeDepth`、`keyboard`（`mac` / `pc`）、`via`、`connectMs`、`bytes`、`encodings`、`inputSource` |
+| `sessionInfo` | object | `session-start`、`session-stop <host>` | `key`、`pid`、`socket`、`host`、`address`、`env`、`idleSecs`、`startedAtMs`、`reused` |
+| `sessions` | array | `session-status`、`session-stop --all` | `sessionInfo` 对象数组 |
+| `notes` | string[] | 任意 | 重连提示、「没有运行中的会话」等附注 |
+| `error` | object | `ok=false` | `{kind, code, message}`，`code` 与进程退出码相等 |
+
+### 退出码
+
+无论是否带 `--json`，进程退出码一致（不带 `--json` 时错误打印到 stderr 的 `错误: …`，stdout 为空）：
+
+| 退出码 | kind | 含义 |
+|--------|------|------|
+| 0 | — | 成功 |
+| 1 | `failed` | 其他运行时错误：远端不支持的操作（如非 macOS 按距离滚动）、剪贴板读回不一致、本平台不支持 OCR 却用了 `--text`、写截图失败 |
+| 2 | `usage` | 参数 / 用法错误：clap 解析错误；没写 `--text` / `--at`；滚动方向不对；host 为空、不在 `vnc.hosts` 里、地址或端口写错、地址里变量没有值；`--timeout` / `--idle` 写错 |
+| 3 | `connect` | 连不上：拒绝连接、DNS 失败、端口上不是 VNC、连接中途断开 |
+| 4 | `auth` | 认证失败、服务端要求密码却没给、`passwordEnv` / `usernameEnv` 指定的环境变量没设置 |
+| 5 | `notFound` | `--text` 没找到、`--nth` 超出、同一文字多处却没写 `--nth` |
+| 6 | `timeout` | 握手 / 首帧 / 剪贴板回复等超时（TCP 连接阶段超时归 6） |
+| 7 | `session` | 会话相关：起不来、目录不安全、socket 路径过长、会话进程中途退出、本平台不支持会话 |
+
 ## 注意
 
 - **安全**：ARD 认证只加密账号密码，画面和键鼠是明文传输的。只在局域网 / Tailscale 这类可信网络里用，跨公网请自己先建好加密通道（VPN，或在终端里做端口转发）

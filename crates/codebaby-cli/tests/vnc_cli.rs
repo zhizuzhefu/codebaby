@@ -463,6 +463,108 @@ fn no_session_dir_without_session() {
     assert!(m.connections() >= 4, "{}", m.connections());
 }
 
+/// AC34：文档同步（guide vnc / cli.md / README.md）
+#[test]
+fn guide_documents_ai_usage() {
+    let dir = TempDir::new().unwrap();
+    let o = run_cli(&["guide", "vnc"], dir.path());
+    assert!(o.status.success(), "{}", stderr(&o));
+    let vnc = stdout(&o);
+
+    assert!(vnc.contains("## 给 AI / 脚本调用"), "缺「给 AI / 脚本调用」小节");
+
+    // D11：VncOutput 全部字段 + ProbeInfo / SessionInfo 关键字段
+    for field in [
+        "ok",
+        "command",
+        "host",
+        "session",
+        "elapsedMs",
+        "action",
+        "point",
+        "screenshot",
+        "location",
+        "title",
+        "elements",
+        "screen",
+        "screenNote",
+        "clipboard",
+        "probe",
+        "sessionInfo",
+        "sessions",
+        "notes",
+        "error",
+        "nativeBpp",
+        "nativeDepth",
+        "inputSource",
+        "idleSecs",
+        "startedAtMs",
+        "reused",
+    ] {
+        assert!(
+            vnc.contains(&format!("`{field}`")),
+            "guide vnc 缺字段 `{field}`"
+        );
+    }
+
+    // D12：退出码表遍历 VncErrorKind::ALL + Ruling 的 TCP 连接阶段超时归 6
+    assert!(vnc.contains("| 退出码 | kind | 含义 |"), "缺退出码表头");
+    assert!(vnc.contains("| 0 | — |"), "缺退出码 0 行");
+    for kind in codebaby_core::vnc::VncErrorKind::ALL {
+        let name = serde_json::to_value(kind).unwrap();
+        let name = name.as_str().unwrap();
+        let prefix = format!("| {} | `{name}` |", kind.exit_code());
+        assert!(vnc.contains(&prefix), "guide vnc 缺退出码行：{prefix}");
+    }
+    assert!(
+        vnc.contains("TCP 连接阶段超时归 6"),
+        "退出码表需写明「TCP 连接阶段超时归 6」"
+    );
+
+    // 会话用法、参数、清理说明（Ruling：允许保留空 <key>.lock）
+    for needle in [
+        "vnc session start",
+        "vnc session stop",
+        "vnc session status",
+        "--no-session",
+        "--timeout",
+        "--no-ocr",
+        "--idle",
+        "snapshot --json",
+        "screen.elements",
+        ".sock",
+        ".json",
+        ".lock",
+        "避免会话竞争",
+        "Windows",
+        "macOS",
+    ] {
+        assert!(vnc.contains(needle), "guide vnc 缺：{needle}");
+    }
+
+    // cli.md
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cli_md = std::fs::read_to_string(root.join("docs/guide/cli.md")).unwrap();
+    for needle in [
+        "--json",
+        "--timeout",
+        "--no-session",
+        "--no-ocr",
+        "vnc session",
+        "case new",
+        "--exec",
+        "guide exec",
+    ] {
+        assert!(cli_md.contains(needle), "cli.md 缺：{needle}");
+    }
+
+    // README.md
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    for needle in ["exec", "本机命令", "vnc", "--json", "会话"] {
+        assert!(readme.contains(needle), "README.md 缺：{needle}");
+    }
+}
+
 fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();

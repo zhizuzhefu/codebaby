@@ -102,10 +102,13 @@ codebaby upgrade                       # 升级到最新版本（--check 只检�
 codebaby doctor                        # 环境自检：引擎 / 配置 / 环境文件 / baseUrl 可达 / 浏览器 / adb / agent-desktop 与权限
 codebaby import openapi.json -o api/   # OpenAPI 3 / Swagger 2 / Postman v2.1 → 用例
 codebaby grpc list                     # gRPC 服务的全部方法；grpc describe <方法> 看请求消息骨架
-codebaby new case collections/chat 连接 --ws "{{wsBase}}/chat"   # 也有 --grpc <方法> / --web <地址> / --android <包名> / --desktop <应用>
+codebaby new case collections/chat 连接 --ws "{{wsBase}}/chat"   # 也有 --grpc <方法> / --web <地址> / --android <包名> / --desktop <应用> / --vnc <主机> / --exec <命令>
+codebaby case new collections/cache 查缓存 --exec "redis-cli GET k"   # 新建本机命令用例（会真实执行命令，见 `codebaby guide exec`）
 codebaby web snapshot "{{webBase}}/login"   # 页面上的按钮 / 输入框与可直接粘贴的定位（android snapshot 读设备当前界面）
 codebaby android devices               # 已连接的 Android 设备（ANDROID_SERIAL=主机:端口 先自动连接远程设备）
 codebaby desktop apps                  # 正在运行的 Mac 应用；desktop snapshot <应用> 读窗口里的元素与推荐定位（需要 agent-desktop）
+codebaby vnc snapshot mini --json --no-ocr --timeout 15s   # VNC 单步控制（probe / snapshot / click / move / type / press / scroll / clipboard / drag）：--json 结构化输出（操作类默认动作后 OCR，--no-ocr 跳过）、--timeout、--no-session 直连
+codebaby vnc session start mini --idle 10m --json          # VNC 会话模式（macOS / Linux）：start / stop [--all] / status，常驻连接供后续命令复用（见 `codebaby guide vnc`）
 codebaby proxy                         # 代理：查看并检查；proxy set <地址> / on / off / unset；任意命令加 --proxy <地址> / --no-proxy 只影响这一次
 codebaby case cp collections/orders/02-创建.json 05-创建-vip    # 用例 / 集合：new / rename / cp / rm
 codebaby collection rename collections/orders 订单

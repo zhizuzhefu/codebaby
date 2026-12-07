@@ -2,7 +2,7 @@
 
 AI 交付的独立验收层，辅助人对 AI 交付的成果验收。
 
-用 JSON 文件写下「发什么请求、点哪些按钮，应该得到什么结果」，codebaby 真的去跑一遍，告诉你通过还是失败。接口（HTTP / gRPC / WebSocket）和界面（Web / Android / Mac 桌面应用）都能验收，界面验收的每一步都会截图留证。
+用 JSON 文件写下「发什么请求、点哪些按钮，应该得到什么结果」，codebaby 真的去跑一遍，告诉你通过还是失败。接口（HTTP / gRPC / WebSocket）、本机命令（exec）和界面（Web / Android / Mac 桌面应用 / 远程桌面 VNC）都能验收，界面验收的每一步都会截图留证。
 
 有命令行，也有 macOS 桌面端，两边读写同一个项目目录。
 
@@ -28,6 +28,7 @@ AI 交付的独立验收层，辅助人对 AI 交付的成果验收。
 - 把几个集合按顺序串成流程；一个用例可以按多组数据重复运行
 - 流程之间可以有依赖：登录做成一个流程，业务流程用 `needs` 依赖它，登录态（Cookie、localStorage / sessionStorage、捕获的变量）沿用到后面所有步骤，不用每个流程重复登录；步骤的 `as` 切换用户，每个用户的登录态各自独立
 - 从 OpenAPI / Swagger / Postman / cURL 导入现成的接口
+- 本机命令（`exec`）：在用例里执行整行本机 shell 命令，验证缓存、数据库或文件副作用，退出码和 stdout / stderr 可直接断言与捕获（会执行本机命令，建议先 `--dry-run` 审阅；敏感凭据自动打码）
 
 **验收界面**
 
@@ -36,6 +37,7 @@ AI 交付的独立验收层，辅助人对 AI 交付的成果验收。
 - Mac 桌面应用：通过 [agent-desktop](https://github.com/vercel-labs/agent-desktop) 读取系统无障碍树来操作，默认不抢焦点、不动鼠标
 - 按人看到的样子找元素（名叫「登录」的按钮、标签是「手机号」的输入框），自动等元素就绪再操作，不用写 sleep
 - 界面结构里读不到文字的页面（微信小程序、自绘控件、远程桌面）：按屏幕上看到的文字定位、断言、取值——对截图做文字识别（OCR），在本机完成，不调用大模型；Android 还能接管设备当前停着的页面，不重启应用
+- 远程桌面（VNC）：内置 RFB 客户端连 macOS 屏幕共享或常见 VNC 服务端操作键鼠与剪贴板；命令行 `codebaby vnc` 支持 `--json` 结构化输出、动作后读屏与 `vnc session` 常驻会话复用连接
 - 步骤里有重复（按次数 / 时长，满足条件提前结束）、条件分支、随机等待，发现目标或失败时发通知（本机通知、日志、webhook，不运行任何命令）：拿来做定时轮询、盯号源、盯上线状态
 - 每一步自动截图，并框出点了哪里、验证了哪个元素；失败时另存页面、控制台、网络请求（Android 是界面结构和 logcat，Mac 桌面是无障碍树）
 - HTML 报告是单个文件，截图已经嵌在里面，发给别人直接打开
@@ -227,7 +229,8 @@ AI 写完之后，按 `codebaby fmt --fix` → `codebaby validate --report json`
 | 变量与环境 | [vars](docs/guide/vars.md)、[env](docs/guide/env.md) |
 | 多个用例串成流程、按多组数据运行 | [flow](docs/guide/flow.md)、[data](docs/guide/data.md) |
 | gRPC / WebSocket | [grpc](docs/guide/grpc.md)、[ws](docs/guide/ws.md) |
-| Web / Android / Mac 桌面界面验收 | [web](docs/guide/web.md)、[android](docs/guide/android.md)、[desktop](docs/guide/desktop.md) |
+| 本机命令（exec） | [exec](docs/guide/exec.md) |
+| Web / Android / Mac 桌面 / 远程桌面验收 | [web](docs/guide/web.md)、[android](docs/guide/android.md)、[desktop](docs/guide/desktop.md)、[vnc](docs/guide/vnc.md) |
 | 代理 | [proxy](docs/guide/proxy.md) |
 | 全部命令 | [cli](docs/guide/cli.md)，或 `codebaby --help` |
 
