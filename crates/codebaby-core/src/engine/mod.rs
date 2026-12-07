@@ -2,6 +2,7 @@ pub mod android;
 pub mod cdp;
 pub mod curl;
 pub mod desktop;
+pub mod exec;
 pub mod grpc;
 pub mod ocr;
 pub mod ocr_match;

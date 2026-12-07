@@ -964,11 +964,7 @@ impl Runner {
             }
             Protocol::Desktop => self.exchange_desktop(dc, case, row, &vars, &mut result, opts),
             Protocol::Vnc => self.exchange_vnc(dc, case, row, &vars, &mut result, opts),
-            Protocol::Exec => {
-                // 引擎在 Task 3 接上
-                result.error = Some("exec 用例还不能运行".into());
-                None
-            }
+            Protocol::Exec => self.exchange_exec(dc, case, &vars, &mut result, opts),
         };
         let Some(Exchanged {
             resp: resp_data,
@@ -1273,6 +1269,148 @@ impl Runner {
             resp: resp_data,
             outcomes: vec![],
         })
+    }
+
+    /// exec：替换变量 → 等价命令（dry-run 到此）→ 残留占位符与工作目录检查 → 执行。
+    /// 退出码作 status、stdout 作 body、stderr 单列；没写 expect.exitCode 时隐含一条「exitCode = 0」
+    fn exchange_exec(
+        &mut self,
+        dc: &discover::DiscoveredCase,
+        case: &TestCase,
+        vars: &Vars,
+        result: &mut CaseResult,
+        opts: &RunOptions,
+    ) -> Option<Exchanged> {
+        use crate::engine::exec;
+        let spec = case.exec.as_ref().expect("exec 用例");
+        result.method = "EXEC".into();
+        let run = vars.render(&spec.run);
+        result.url = run.replace("\r\n", "\n").replace('\n', " ⏎ ");
+        let env: Vec<(String, String)> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), vars.render(v)))
+            .collect();
+        let cwd_text = spec.cwd.as_ref().map(|c| vars.render(c));
+        let root = discover::find_project_root(&dc.path)
+            .unwrap_or_else(|| dc.path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let cwd = match &cwd_text {
+            Some(c) if Path::new(c).is_absolute() => std::path::PathBuf::from(c),
+            Some(c) => root.join(c),
+            None => root,
+        };
+        // 用例路径可能是相对路径（send 传入的文件名）：先补成绝对路径；
+        // 存在时再规范化（报告与等价命令里看到的就是实际进入的目录）
+        let cwd = if cwd.is_absolute() {
+            cwd
+        } else {
+            std::env::current_dir().map(|d| d.join(&cwd)).unwrap_or(cwd)
+        };
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        result.curl_cmd = Some(exec::equivalent_command(&run, &cwd, &env));
+        let mut snapshot = self.request_snapshot("EXEC", &run, &env, "");
+        snapshot.cwd = self.redact_str(&cwd.to_string_lossy());
+        result.request = Some(snapshot);
+
+        let timeout_text = spec.timeout.clone().unwrap_or_else(|| "30s".into());
+        let timeout_ms = match &spec.timeout {
+            None => exec::EXEC_DEFAULT_TIMEOUT_MS,
+            Some(t) => match crate::config::ui::parse_duration_ms(t) {
+                Ok(ms) => ms,
+                Err(e) => {
+                    result.error = Some(format!("exec 的 timeout 写法不对：{e}"));
+                    return None;
+                }
+            },
+        };
+
+        if opts.dry_run {
+            self.redact_result(result);
+            return None;
+        }
+        let mut texts = vec![run.clone()];
+        texts.extend(cwd_text.iter().cloned());
+        texts.extend(env.iter().map(|(_, v)| v.clone()));
+        if let Some(e) = leftover_error(&texts) {
+            result.error = Some(e);
+            return None;
+        }
+        if !cwd.is_dir() {
+            result.error = Some(format!("工作目录不存在：{}", cwd.display()));
+            return None;
+        }
+
+        let out = match exec::run(&exec::ExecRequest {
+            run,
+            cwd,
+            env,
+            timeout: Duration::from_millis(timeout_ms),
+            cancel: opts.cancel.clone(),
+        }) {
+            Ok(o) => o,
+            Err(e) => {
+                result.error = Some(format!("启动命令失败：{e}"));
+                return None;
+            }
+        };
+        result.duration_ms = out.duration_ms;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let mut logs = vec![];
+        for (name, truncated, total) in [
+            ("stdout", out.stdout_truncated, out.stdout_total),
+            ("stderr", out.stderr_truncated, out.stderr_total),
+        ] {
+            if truncated {
+                logs.push(format!(
+                    "{name} 超过 1 MiB，只保留了前 1 MiB（共 {total} 字节）"
+                ));
+            }
+        }
+        self.collect_logs(result, &dc.rel, &logs);
+        if out.cancelled {
+            result.error = Some("已取消".into());
+            return None;
+        }
+        if out.timed_out {
+            let mut e = format!("命令在 {timeout_text} 内没有结束，已结束整个进程组");
+            let tail = stderr.trim_end();
+            if !tail.is_empty() {
+                let n = tail.chars().count();
+                let tail: String = tail.chars().skip(n.saturating_sub(500)).collect();
+                e.push_str(&format!("\nstderr: {tail}"));
+            }
+            result.error = Some(e);
+            return None;
+        }
+
+        // 退出码进 u16：Windows 上超出范围（含负数）的截到 u16::MAX
+        let code = out
+            .exit
+            .map(|c| u16::try_from(c).unwrap_or(u16::MAX))
+            .unwrap_or(u16::MAX);
+        let mut outcomes = vec![];
+        let wants_exit = case.expect.as_ref().is_some_and(|e| e.exit_code.is_some());
+        if !wants_exit {
+            outcomes.push(TestOutcome {
+                expr: "exitCode = 0".into(),
+                pass: code == 0,
+                detail: (code != 0).then(|| format!("实际 {code}")),
+                actual: Some(code.to_string()),
+            });
+        }
+        let resp = RespData {
+            status: code,
+            time_ms: out.duration_ms,
+            size: out.stdout_total,
+            headers: vec![],
+            body: stdout,
+            stderr,
+            protocol: Protocol::Exec,
+            frames: vec![],
+            evidence: None,
+        };
+        Some(Exchanged { resp, outcomes })
     }
 
     /// pre 脚本：Ok(Some) = 脚本改写后的请求；Err(()) = 失败（错误已写入 result）
@@ -1896,12 +2034,15 @@ impl Runner {
         } else {
             resp_data.body.chars().take(limit).collect::<String>()
         };
+        // exec 的标准错误：与 body 同一截断上限，任一路截断都算截断
+        let stderr_truncated = resp_data.stderr.chars().count() > limit;
+        let stderr: String = resp_data.stderr.chars().take(limit).collect();
         result.response_snapshot = Some(ResponseSnapshot {
             status: resp_data.status,
             headers: resp_data.headers.clone(),
-            truncated: !binary && resp_data.body.chars().count() > limit,
+            truncated: (!binary && resp_data.body.chars().count() > limit) || stderr_truncated,
             body,
-            stderr: String::new(),
+            stderr,
             size: resp_data.size,
             duration_ms: resp_data.time_ms,
             protocol: resp_data.protocol,
@@ -1949,7 +2090,7 @@ impl Runner {
                     ..f.clone()
                 })
                 .collect();
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "case": dc.rel,
                 "name": &result.name,
                 "status": resp_data.status,
@@ -1959,6 +2100,12 @@ impl Runner {
                 "frames": frames,
                 "evidence": resp_data.evidence,
             });
+            if resp_data.protocol == Protocol::Exec {
+                payload["stderr"] = serde_json::Value::String(crate::mask::replace_secrets(
+                    &self.redact_str(&resp_data.stderr),
+                    &secrets,
+                ));
+            }
             let _ = crate::fsx::write(
                 &file,
                 serde_json::to_vec_pretty(&payload).unwrap_or_default(),
@@ -2067,6 +2214,7 @@ impl Runner {
                 *v = self.redact_str(v);
             }
             r.body = self.redact_str(&r.body);
+            r.cwd = self.redact_str(&r.cwd);
         }
         if let Some(b) = &mut result.body_preview {
             *b = self.redact_str(b);
@@ -2076,6 +2224,7 @@ impl Runner {
         }
         if let Some(snap) = &mut result.response_snapshot {
             snap.body = self.redact_str(&snap.body);
+            snap.stderr = self.redact_str(&snap.stderr);
             for (_k, v) in &mut snap.headers {
                 *v = self.redact_str(v);
             }
@@ -2085,6 +2234,7 @@ impl Runner {
         }
         if let Some(fr) = &mut result.full_response {
             fr.body = self.redact_str(&fr.body);
+            fr.stderr = self.redact_str(&fr.stderr);
             for (_k, v) in &mut fr.headers {
                 *v = self.redact_str(v);
             }

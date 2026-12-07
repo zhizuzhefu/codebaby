@@ -684,6 +684,10 @@ fn cmd_send(
             ),
             None => println!("{}", pretty_json_colored(&resp.body)),
         }
+        if resp.protocol == Protocol::Exec && !resp.stderr.is_empty() {
+            println!("{dim}──{reset} 标准错误");
+            println!("{}", resp.stderr.trim_end());
+        }
         if let Some(file) = save_body {
             let bytes: &[u8] = res
                 .raw_body
