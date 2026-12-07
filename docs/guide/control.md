@@ -137,7 +137,8 @@
 
 - 通知内容里 secret 变量的值自动脱敏；步骤写了 `webhook` 就用步骤的，没写用项目的，都没有就只弹通知和记日志
 - webhook 发不出去（连不上、HTTP 非 2xx）算这一步失败；不想因此中断监控就加 `"optional": true`（跳过并记下原因）
-- **不运行任何命令**：用例或项目里写的东西不会在你的机器上执行代码，打开别人的项目、点运行也一样安全。旧版本的 `exec` / `commands` 已经移除，`validate` 会指出来；要联动别的系统，用 webhook 接过去
+- **notify 不运行命令**：通知只弹窗和发 webhook。界面步骤里旧的 `exec` / `commands` 已经移除，`validate` 会指出来；要联动别的系统，用 webhook 接过去
+- **exec 用例会执行本机命令**：要在本机跑命令（查 Redis、数据库），另写一个 exec 用例（`codebaby guide exec`）；它会真的在你的机器上执行，打开别人的项目、点运行也一样，只运行你信任的项目，先用 `run --dry-run -v` 看要执行什么
 
 ### 失败通知：onFail
 

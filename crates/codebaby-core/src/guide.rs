@@ -88,6 +88,12 @@ pub const TOPICS: &[(&str, &[&str], &str, &str)] = &[
         include_str!("../../../docs/guide/ws.md"),
     ),
     (
+        "exec",
+        &["命令", "本机命令", "shell", "redis"],
+        "执行本机命令",
+        include_str!("../../../docs/guide/exec.md"),
+    ),
+    (
         "web",
         &["界面", "浏览器", "页面"],
         "Web 界面验收",
@@ -146,7 +152,7 @@ pub const TOPICS: &[(&str, &[&str], &str, &str)] = &[
     ),
     (
         "cli",
-        &["命令", "协议"],
+        &["协议", "调度"],
         "命令与调度协议",
         include_str!("../../../docs/guide/cli.md"),
     ),
@@ -753,6 +759,28 @@ mod tests {
     }
 
     /// 字段参考由 schema 生成：每个字段都必须有说明，否则参考表里会出现空格子
+    #[test]
+    fn exec_topic() {
+        let t = topic("exec").expect("exec 主题");
+        assert!(t.contains("会在本机执行") && t.contains("引号"), "{t}");
+        // 「命令」归 exec（cli 主题的别名只剩「协议」）
+        assert_eq!(topic("命令"), topic("exec"));
+        assert_eq!(topic("本机命令"), topic("exec"));
+        assert!(topic("协议").unwrap().contains("调度"));
+        assert_ne!(topic("协议"), topic("exec"));
+        assert!(quickstart().contains("exec"), "速查卡要提到 exec");
+        // control.md 不再承诺「不会在你的机器上执行代码」
+        let control = topic("control").unwrap();
+        assert!(
+            !control.contains("不运行任何命令：用例或项目里写的东西不会在你的机器上执行代码"),
+            "{control}"
+        );
+        assert!(
+            control.contains("notify 不运行命令") && control.contains("exec 用例会执行本机命令"),
+            "{control}"
+        );
+    }
+
     #[test]
     fn every_schema_field_is_described() {
         for schema in [

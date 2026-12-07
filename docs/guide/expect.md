@@ -91,6 +91,22 @@
 - 运算符参数（`gt`、`len`…）写 `"{{x}}"` 时按数字理解
 - 要强制类型：`"{{x:number}}"` / `"{{x:bool}}"`
 
+## exec 用例：exitCode / stdout / stderr
+
+`exec` 用例（`guide exec`）没有状态码和响应头，改写这三项；`body` 按 stdout 解析成 JSON 后照常用（`"body": {"n": 1}`）：
+
+```json fragment
+"expect": {
+  "exitCode": [0, 3],
+  "stdout": { "contains": "OK" },
+  "stderr": { "len": 0 }
+}
+```
+
+- `exitCode`：整数、整数数组或 `"{{code}}"`；**不写时隐含 `exitCode = 0`**
+- `stdout` / `stderr`：比较前去掉末尾换行；字符串 = 相等，也可写 `contains` / `matches` / `len` 等运算符
+- 求值顺序 exitCode → stdout → stderr → body；这三项只能写在 exec 用例里，HTTP 用例写了 `validate` 会报错
+
 ## 失败信息
 
 ```text

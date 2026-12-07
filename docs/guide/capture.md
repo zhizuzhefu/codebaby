@@ -11,6 +11,7 @@
 ```
 
 - 来源：响应体路径（写法同 expect，不能含 `[*]`），或 `header:响应头名`
+- exec 用例（`guide exec`）还可写 `exec:stdout` / `exec:stderr`（去掉末尾换行）和 `exec:exitCode`；其他路径按 stdout 的 JSON 取
 - 值保留原类型：数字仍是数字，`{{orderId}}` 渲染为 `1001`
 - 取不到值 → 本用例失败：`capture token ← data.token → 响应中没有 data.token`
 - 捕获在断言之前完成，本用例的 expect 里也能用 `{{token}}`
