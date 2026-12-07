@@ -1560,6 +1560,8 @@ impl CaseEditor {
         };
         let status_field = if self.legacy_status {
             "expectStatus（旧写法）"
+        } else if self.protocol == Protocol::Exec {
+            "expect.exitCode"
         } else {
             "expect.status"
         };
@@ -1571,7 +1573,7 @@ impl CaseEditor {
             Protocol::Android => ("状态", "Android 没有状态码，留空", "结束时的界面", "{package, activity}：如 activity 写 { \"contains\": \"MainActivity\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Android 没有响应头"),
             Protocol::Desktop => ("状态", "Mac 桌面应用没有状态码，留空", "结束时的窗口", "{app, window}：如 window 写 { \"contains\": \"Untitled\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Mac 桌面应用没有响应头"),
             Protocol::Vnc => ("状态", "远程桌面没有状态码，留空", "结束时的远端", "{host, desktop}：界面上的断言写在「请求」页的步骤里（按屏幕文字 ocr 定位）", "响应头", "远程桌面没有响应头"),
-            Protocol::Exec => ("状态", "exec 用例写 exitCode，在 JSON 里编辑", "标准输出", "stdout 是 JSON 时按路径断言；其余断言（exitCode / stdout / stderr）在 JSON 里编辑", "响应头", "exec 用例没有响应头"),
+            Protocol::Exec => ("退出码", "exec 用例写 exitCode，在 JSON 里编辑（不写时默认 exitCode = 0）", "标准输出", "stdout 是 JSON 时按路径断言；其余断言（exitCode / stdout / stderr）在 JSON 里编辑", "响应头", "exec 用例没有响应头"),
         };
         v_flex()
             .id("case-expect")
@@ -1584,7 +1586,9 @@ impl CaseEditor {
                 v_flex()
                     .gap_1()
                     .child(section(status_title, status_field, status_hint))
-                    .child(div().w(px(220.)).child(Input::new(&self.expect_status).small()))
+                    .when(self.protocol != Protocol::Exec, |this| {
+                        this.child(div().w(px(220.)).child(Input::new(&self.expect_status).small()))
+                    })
                     .when(self.legacy_status, |this| {
                         this.child(div().text_xs().text_color(cx.theme().warning).child("文件里是旧写法 expectStatus：项目菜单「格式化项目」会改成 expect.status"))
                     }),
@@ -1690,7 +1694,18 @@ impl CaseEditor {
                     .child(label("标签"))
                     .child(Input::new(&self.tags).small()),
             )
-            .child(
+            .child(if self.protocol == Protocol::Exec {
+                let val = match self.base.pointer("/exec/timeout") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                    None => "默认 30s".into(),
+                };
+                v_flex()
+                    .gap_1()
+                    .child(label("命令超时 exec.timeout（在 JSON 里编辑）"))
+                    .child(div().text_sm().text_color(muted).child(val))
+                    .into_any_element()
+            } else {
                 h_flex()
                     .gap_3()
                     .child(
@@ -1715,8 +1730,9 @@ impl CaseEditor {
                                 .child(label("传输层重试 retry"))
                                 .child(Input::new(&self.retry).small()),
                         )
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             .when(self.protocol == Protocol::Ws, |this| {
                 this.child(
                     v_flex()
@@ -1735,13 +1751,15 @@ impl CaseEditor {
                         "跳过该用例（保留在计划中，不执行）",
                         cx,
                     ))
-                    .child(switch(
-                        "case-insecure",
-                        "insecure",
-                        self.insecure,
-                        "跳过 TLS 证书校验（自签证书的测试环境）",
-                        cx,
-                    ))
+                    .when(self.protocol != Protocol::Exec, |this| {
+                        this.child(switch(
+                            "case-insecure",
+                            "insecure",
+                            self.insecure,
+                            "跳过 TLS 证书校验（自签证书的测试环境）",
+                            cx,
+                        ))
+                    })
                     .when(self.protocol == Protocol::Http, |this| {
                         this.child(switch(
                             "case-follow",

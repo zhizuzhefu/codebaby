@@ -1684,10 +1684,7 @@ mod tests {
                 "echo hello --port 1 FOO=bar -a x",
             ),
             ("ssh -p 2222 host", "ssh -p 2222 host"),
-            (
-                "redis-cli -asecret123 GET k",
-                "redis-cli -a**** GET k",
-            ),
+            ("redis-cli -asecret123 GET k", "redis-cli -a**** GET k"),
             (
                 "mariadb -uroot -pmaria123 -e 'select 1'",
                 "mariadb -uroot -p**** -e 'select 1'",
@@ -1748,7 +1745,8 @@ mod tests {
             cwd: "/tmp".into(),
         });
         let mut resp = response(&[], r#"{"password":"json-pw-0123456789","n":1}"#);
-        resp.stderr = r#"err env-tok-0123456789 lit-pass-0123456789 {"token":"json-tok-0123456789"}"#.into();
+        resp.stderr =
+            r#"err env-tok-0123456789 lit-pass-0123456789 {"token":"json-tok-0123456789"}"#.into();
         c.response = Some(resp);
         c.tests = vec![
             TestReport {
@@ -1763,9 +1761,7 @@ mod tests {
             TestReport {
                 expr: "stderr = \"x\"".into(),
                 pass: false,
-                detail: Some(
-                    r#"期望 "x"，实际 "{\"secret\":\"sec-0123456789\"}""#.into(),
-                ),
+                detail: Some(r#"期望 "x"，实际 "{\"secret\":\"sec-0123456789\"}""#.into()),
                 actual: Some(r#"{"secret":"sec-0123456789"}"#.into()),
             },
         ];
@@ -1786,10 +1782,7 @@ mod tests {
         c.response = Some(exp_resp);
         let exported = mask_for_export(&report(vec![c.clone()]));
         let ec = &exported.results[0];
-        assert_eq!(
-            ec.response.as_ref().unwrap().stderr,
-            r#"{"token":"****"}"#
-        );
+        assert_eq!(ec.response.as_ref().unwrap().stderr, r#"{"token":"****"}"#);
         assert_eq!(
             ec.tests[0].actual.as_deref(),
             Some(r#"{"password":"****","n":1}"#)
@@ -1798,10 +1791,7 @@ mod tests {
             ec.tests[0].detail.as_deref(),
             Some(r#"期望包含 "nomatch"，实际 "{\"password\":\"****\",\"n\":1}""#)
         );
-        assert_eq!(
-            ec.tests[1].actual.as_deref(),
-            Some(r#"{"secret":"****"}"#)
-        );
+        assert_eq!(ec.tests[1].actual.as_deref(), Some(r#"{"secret":"****"}"#));
         assert_eq!(
             ec.tests[1].detail.as_deref(),
             Some(r#"期望 "x"，实际 "{\"secret\":\"****\"}""#)
@@ -1836,12 +1826,20 @@ mod tests {
         let ct = &clipped_out.results[0].tests[0];
         assert!(
             !ct.actual.as_deref().unwrap().contains("json-pw-0123456789")
-                && ct.actual.as_deref().unwrap().contains(r#""password":"****""#),
+                && ct
+                    .actual
+                    .as_deref()
+                    .unwrap()
+                    .contains(r#""password":"****""#),
             "{ct:?}"
         );
         assert!(
             !ct.detail.as_deref().unwrap().contains("json-pw-0123456789")
-                && ct.detail.as_deref().unwrap().contains(r#"\"password\":\"****\""#),
+                && ct
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains(r#"\"password\":\"****\""#),
             "{ct:?}"
         );
 
@@ -1909,7 +1907,11 @@ mod tests {
             );
             // 幂等
             let out2 = mask_for_export(&out);
-            assert_eq!(out2.results[0].tests[0].detail.as_deref(), Some(d), "{label} 幂等");
+            assert_eq!(
+                out2.results[0].tests[0].detail.as_deref(),
+                Some(d),
+                "{label} 幂等"
+            );
         }
 
         // 终端 Masker 对 exec 收集命令与 env 密值并用 command_for / url_for 打码

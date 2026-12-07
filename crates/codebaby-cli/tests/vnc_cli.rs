@@ -471,7 +471,10 @@ fn guide_documents_ai_usage() {
     assert!(o.status.success(), "{}", stderr(&o));
     let vnc = stdout(&o);
 
-    assert!(vnc.contains("## 给 AI / 脚本调用"), "缺「给 AI / 脚本调用」小节");
+    assert!(
+        vnc.contains("## 给 AI / 脚本调用"),
+        "缺「给 AI / 脚本调用」小节"
+    );
 
     // D11：VncOutput 全部字段 + ProbeInfo / SessionInfo 关键字段
     for field in [

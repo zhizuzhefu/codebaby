@@ -81,7 +81,10 @@ fn assert_secrets_masked(label: &str, text: &str) {
     for secret in S {
         assert!(!text.contains(secret), "{label} 泄漏了 {secret}：{text}");
     }
-    assert!(text.contains("****"), "{label} 必须包含 ****（R-214a）：{text}");
+    assert!(
+        text.contains("****"),
+        "{label} 必须包含 ****（R-214a）：{text}"
+    );
 }
 
 fn assert_fields_masked(label: &str, text: &str) {
@@ -158,10 +161,14 @@ fn all_exits_mask_exec_secrets_and_fields() {
     ));
     assert_secrets_masked("term -v", &term_out);
     assert!(
-        term_out.contains("$ ") && (term_out.contains("--password=****") || term_out.contains("-a ****")),
+        term_out.contains("$ ")
+            && (term_out.contains("--password=****") || term_out.contains("-a ****")),
         "term -v 应展示脱敏后的命令行：{term_out}"
     );
-    assert!(term_out.contains("err=****"), "term -v 超时错误应脱敏：{term_out}");
+    assert!(
+        term_out.contains("err=****"),
+        "term -v 超时错误应脱敏：{term_out}"
+    );
 
     // 2. dry-run -v
     let dry_out = strip_ansi(&String::from_utf8_lossy(
@@ -177,18 +184,30 @@ fn all_exits_mask_exec_secrets_and_fields() {
     let resp_dir = f.root.path().join("resp");
     let _ = f.cli(&["run", "collections/ex", "-o", resp_dir.to_str().unwrap()]);
     let resp_files = collect_resp_files(&resp_dir);
-    assert_eq!(resp_files.len(), 4, "01..04 均产出 resp.json：{resp_files:?}");
+    assert_eq!(
+        resp_files.len(),
+        4,
+        "01..04 均产出 resp.json：{resp_files:?}"
+    );
     for p in &resp_files {
         let text = std::fs::read_to_string(p).unwrap();
         for secret in S {
-            assert!(!text.contains(secret), "-o {} 泄漏了 {secret}：{text}", p.display());
+            assert!(
+                !text.contains(secret),
+                "-o {} 泄漏了 {secret}：{text}",
+                p.display()
+            );
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.starts_with("01-") || name.starts_with("02-") {
             assert_secrets_masked(&format!("-o {}", p.display()), &text);
         }
         let doc: Value = serde_json::from_str(&text).unwrap();
-        assert!(doc.get("stderr").is_some(), "{} 缺少 stderr 字段：{text}", p.display());
+        assert!(
+            doc.get("stderr").is_some(),
+            "{} 缺少 stderr 字段：{text}",
+            p.display()
+        );
         if name.starts_with("02-") {
             assert!(
                 doc["body"].as_str().unwrap().contains("****")
@@ -251,9 +270,11 @@ fn all_exits_mask_exec_secrets_and_fields() {
         .is_some_and(|d| d.contains("****")));
 
     // 7. --report json
-    let rjson_out =
-        String::from_utf8_lossy(&f.cli(&["run", "collections/ex", "--report", "json", "-v"]).stdout)
-            .to_string();
+    let rjson_out = String::from_utf8_lossy(
+        &f.cli(&["run", "collections/ex", "--report", "json", "-v"])
+            .stdout,
+    )
+    .to_string();
     assert_secrets_masked("--report json", &rjson_out);
     assert!(
         rjson_out.contains("--password=****") || rjson_out.contains("-a ****"),
@@ -261,9 +282,11 @@ fn all_exits_mask_exec_secrets_and_fields() {
     );
 
     // 8. --report junit
-    let junit_out =
-        String::from_utf8_lossy(&f.cli(&["run", "collections/ex", "--report", "junit"]).stdout)
-            .to_string();
+    let junit_out = String::from_utf8_lossy(
+        &f.cli(&["run", "collections/ex", "--report", "junit"])
+            .stdout,
+    )
+    .to_string();
     assert!(junit_out.contains("<testsuites"), "{junit_out}");
     assert_secrets_masked("--report junit", &junit_out);
 
@@ -342,12 +365,27 @@ fn exec_details_in_exports() {
     let _ = f.cli(&["run", "collections/ex"]);
 
     let text = export(&f, "text", "ex.txt");
-    for want in ["命令", "echo out-1", "退出码 3", "标准输出", "out-1", "标准错误", "err-1"] {
+    for want in [
+        "命令",
+        "echo out-1",
+        "退出码 3",
+        "标准输出",
+        "out-1",
+        "标准错误",
+        "err-1",
+    ] {
         assert!(text.contains(want), "export -f text 缺少 {want}：\n{text}");
     }
 
     let html = export(&f, "html", "ex.html");
-    for want in ["标准输出", "标准错误", "退出码", "out-1", "err-1", "工作目录"] {
+    for want in [
+        "标准输出",
+        "标准错误",
+        "退出码",
+        "out-1",
+        "err-1",
+        "工作目录",
+    ] {
         assert!(html.contains(want), "export -f html 缺少 {want}");
     }
     assert!(

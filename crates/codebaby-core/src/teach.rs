@@ -161,6 +161,31 @@ pub fn project_advice(project: &crate::config::Project) -> Vec<Advice> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseKind {
+    /// HTTP / gRPC / WS / Web 等：有状态码与响应头
+    StatusAndHeaders,
+    /// exec：有退出码（exitCode），无状态码与响应头
+    Exec,
+    /// android / desktop / vnc：无状态码与响应头
+    UiNoStatus,
+}
+
+impl CaseKind {
+    fn of(obj: &Map<String, Value>) -> Self {
+        if obj.contains_key("exec") {
+            Self::Exec
+        } else if obj.contains_key("android")
+            || obj.contains_key("desktop")
+            || obj.contains_key("vnc")
+        {
+            Self::UiNoStatus
+        } else {
+            Self::StatusAndHeaders
+        }
+    }
+}
+
 /// 用例：返回改写后的文档（只含可自动改写的部分）与全部建议
 pub fn upgrade_case(doc: &Value, ctx: &Context) -> (Value, Vec<Advice>) {
     let mut d = doc.clone();
@@ -168,9 +193,10 @@ pub fn upgrade_case(doc: &Value, ctx: &Context) -> (Value, Vec<Advice>) {
     let Some(obj) = d.as_object_mut() else {
         return (d, out);
     };
-    legacy_status(obj, &mut out);
-    prefer_expect(obj, &mut out);
-    prefer_capture(obj, &mut out);
+    let kind = CaseKind::of(obj);
+    legacy_status(obj, kind, &mut out);
+    prefer_expect(obj, kind, &mut out);
+    prefer_capture(obj, kind, &mut out);
     hardcoded_base_url(obj, ctx, &mut out);
     redundant_number(obj, &mut out);
     (d, out)
@@ -213,7 +239,10 @@ pub fn upgrade_collection(doc: &Value, dir: &Path, ctx: &Context) -> (Value, Vec
 
 // ---------------------------------------------------------------- 规则
 
-fn legacy_status(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
+fn legacy_status(obj: &mut Map<String, Value>, kind: CaseKind, out: &mut Vec<Advice>) {
+    if kind != CaseKind::StatusAndHeaders {
+        return;
+    }
     let Some(old) = obj.get("expectStatus").cloned() else {
         return;
     };
@@ -248,7 +277,7 @@ fn expect_obj(obj: &mut Map<String, Value>) -> &mut Map<String, Value> {
 }
 
 /// JS 断言 → expect：整条可翻译才改写；长段程序给出拆分建议
-fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
+fn prefer_expect(obj: &mut Map<String, Value>, kind: CaseKind, out: &mut Vec<Advice>) {
     let Some(tests) = obj.get("tests").and_then(Value::as_array).cloned() else {
         return;
     };
@@ -264,13 +293,20 @@ fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
             keep.push(t.clone());
             continue;
         };
-        let attempt = translate_test(src).and_then(|items| {
-            let mut next = expect.clone();
-            items
-                .iter()
-                .try_for_each(|a| merge(&mut next, a))
-                .map(|_| (next, items))
-        });
+        let attempt = translate_test(src)
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .map(|a| adapt_assertion(a, kind))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .and_then(|items| {
+                let mut next = expect.clone();
+                items
+                    .iter()
+                    .try_for_each(|a| merge(&mut next, a))
+                    .map(|_| (next, items))
+            });
         match attempt {
             Some((next, items)) => {
                 expect = next;
@@ -327,7 +363,7 @@ fn prefer_expect(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
 }
 
 /// post 里的简单取值 `vars.x = <响应路径>` → capture；其余语句原样保留
-fn prefer_capture(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
+fn prefer_capture(obj: &mut Map<String, Value>, kind: CaseKind, out: &mut Vec<Advice>) {
     let Some(post) = obj.get("post").and_then(Value::as_str).map(str::to_string) else {
         return;
     };
@@ -341,9 +377,10 @@ fn prefer_capture(obj: &mut Map<String, Value>, out: &mut Vec<Advice>) {
     for stmt in split_statements(&post) {
         match translate_capture(&stmt) {
             Some((name, from))
-                if capture
-                    .get(&name)
-                    .is_none_or(|v| v.as_str() == Some(from.as_str())) =>
+                if (kind == CaseKind::StatusAndHeaders || !from.starts_with("header:"))
+                    && capture
+                        .get(&name)
+                        .is_none_or(|v| v.as_str() == Some(from.as_str())) =>
             {
                 moved.push(format!("\"{name}\": \"{from}\""));
                 capture.insert(name, Value::String(from));
@@ -488,9 +525,19 @@ fn strip_env_guard(src: &str) -> Option<(String, String)> {
 #[derive(Debug, Clone, PartialEq)]
 enum Assertion {
     Status(Vec<u16>),
+    ExitCode(Vec<u16>),
     /// (路径, 运算符或 "=", 值)
     Body(String, String, Value),
     Header(String, String, Value),
+}
+
+fn adapt_assertion(a: Assertion, kind: CaseKind) -> Option<Assertion> {
+    match (a, kind) {
+        (Assertion::Status(list), CaseKind::Exec) => Some(Assertion::ExitCode(list)),
+        (Assertion::Status(_), CaseKind::UiNoStatus) => None,
+        (Assertion::Header(..), CaseKind::Exec | CaseKind::UiNoStatus) => None,
+        (other, _) => Some(other),
+    }
 }
 
 impl Assertion {
@@ -506,6 +553,8 @@ impl Assertion {
         match self {
             Assertion::Status(s) if s.len() == 1 => format!("status {}", s[0]),
             Assertion::Status(s) => format!("status {s:?}"),
+            Assertion::ExitCode(s) if s.len() == 1 => format!("exitCode {}", s[0]),
+            Assertion::ExitCode(s) => format!("exitCode {s:?}"),
             Assertion::Body(p, op, v) => format!(
                 "\"{p}\": {}",
                 crate::expect::inline_json(&Self::matcher(op, v))
@@ -521,16 +570,21 @@ impl Assertion {
 /// 把一条断言并进 expect：同一路径的多个条件合并成一个运算符对象；冲突则失败（整条保留为 JS）
 fn merge(expect: &mut Map<String, Value>, a: &Assertion) -> Option<()> {
     let (section, key, op, v) = match a {
-        Assertion::Status(list) => {
+        Assertion::Status(list) | Assertion::ExitCode(list) => {
+            let field = if matches!(a, Assertion::ExitCode(_)) {
+                "exitCode"
+            } else {
+                "status"
+            };
             let v = if list.len() == 1 {
                 json!(list[0])
             } else {
                 json!(list)
             };
-            return match expect.get("status") {
+            return match expect.get(field) {
                 Some(cur) if *cur != v => None,
                 _ => {
-                    expect.insert("status".into(), v);
+                    expect.insert(field.into(), v);
                     Some(())
                 }
             };
@@ -1609,5 +1663,56 @@ mod tests {
             wf(&["collections/20-report"], &["base-auth"]),
         );
         assert!(project_advice(&p).is_empty());
+    }
+
+    #[test]
+    fn exec_and_ui_cases_never_rewrite_to_invalid_http_status_or_headers() {
+        // exec 的 expectStatus 不应触发 legacy-expect-status
+        let raw_legacy = json!({"exec": {"run": "echo ok"}, "expectStatus": 200});
+        let (doc, adv) = upgrade(raw_legacy.clone());
+        assert_eq!(doc, raw_legacy);
+        assert!(
+            !rules(&adv).contains(&"legacy-expect-status"),
+            "exec 不应报 legacy-expect-status：{adv:?}"
+        );
+
+        // exec 的 res.status === 0 改写为 expect.exitCode；res.headers 不改写；data.ok 正常改写为 expect.body
+        let (doc, adv) = upgrade(json!({
+            "exec": {"run": "echo ok"},
+            "tests": ["res.status === 0 && data.ok === true", "res.headers['x-a'].includes('1')"],
+            "post": "vars.h = res.headers['x-a']\nvars.id = data.id"
+        }));
+        assert_eq!(rules(&adv), ["prefer-expect", "prefer-capture"], "{adv:?}");
+        assert_eq!(doc["expect"], json!({"exitCode": 0, "body": {"ok": true}}));
+        assert!(doc["expect"].get("status").is_none());
+        assert!(doc["expect"].get("headers").is_none());
+        assert_eq!(doc["tests"], json!(["res.headers['x-a'].includes('1')"]));
+        assert_eq!(doc["capture"], json!({"id": "id"}));
+        assert_eq!(doc["post"], "vars.h = res.headers['x-a']");
+        serde_json::from_value::<crate::config::TestCase>(doc.clone()).unwrap();
+        let (again, adv2) = upgrade(doc.clone());
+        assert_eq!(again, doc);
+        assert!(adv2.is_empty(), "幂等且无多余建议：{adv2:?}");
+
+        // [0, 3].includes(res.status) → expect.exitCode: [0, 3]
+        let (doc, _) = upgrade(json!({
+            "exec": {"run": "exit 3"},
+            "tests": ["[0, 3].includes(res.status)"]
+        }));
+        assert_eq!(doc["expect"], json!({"exitCode": [0, 3]}));
+        assert!(doc.get("tests").is_none());
+
+        // android / desktop / vnc 同样没有状态码和响应头：expectStatus / res.status / res.headers 不误改
+        for proto in ["android", "desktop", "vnc"] {
+            let ui_doc = json!({
+                proto: {"steps": []},
+                "expectStatus": 200,
+                "tests": ["res.status === 200", "res.headers['x'].includes('1')"],
+                "post": "vars.h = res.headers['x']"
+            });
+            let (out, adv) = upgrade(ui_doc.clone());
+            assert_eq!(out, ui_doc, "{proto}");
+            assert!(adv.is_empty(), "{proto}: {adv:?}");
+        }
     }
 }

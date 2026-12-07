@@ -935,30 +935,32 @@ impl CaseForm {
                 .map(|n| Some(json!(n)))
                 .map_err(|_| format!("「{t}」不是非负整数"))
         };
-        if self.timeout != was.timeout {
-            if matches!(
-                self.protocol,
-                Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc
-            ) {
-                // 界面用例：写人话的 timeout（输入数字当毫秒，换成 15s 这样的写法），并去掉旧的 timeoutMs
-                let t = self.timeout.trim();
-                let text = if t.is_empty() {
-                    None
-                } else if let Ok(ms) = t.parse::<u64>() {
-                    Some(codebaby_core::config::ui::format_duration_ms(ms))
+        if self.protocol != Protocol::Exec {
+            if self.timeout != was.timeout {
+                if matches!(
+                    self.protocol,
+                    Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc
+                ) {
+                    // 界面用例：写人话的 timeout（输入数字当毫秒，换成 15s 这样的写法），并去掉旧的 timeoutMs
+                    let t = self.timeout.trim();
+                    let text = if t.is_empty() {
+                        None
+                    } else if let Ok(ms) = t.parse::<u64>() {
+                        Some(codebaby_core::config::ui::format_duration_ms(ms))
+                    } else {
+                        codebaby_core::config::ui::parse_duration_ms(t)
+                            .map_err(|e| format!("超时：{e}"))?;
+                        Some(t.to_string())
+                    };
+                    set(req, "timeoutMs", None);
+                    set(req, "timeout", text.map(Value::String));
                 } else {
-                    codebaby_core::config::ui::parse_duration_ms(t)
-                        .map_err(|e| format!("超时：{e}"))?;
-                    Some(t.to_string())
-                };
-                set(req, "timeoutMs", None);
-                set(req, "timeout", text.map(Value::String));
-            } else {
-                set(req, "timeoutMs", number(&self.timeout)?);
+                    set(req, "timeoutMs", number(&self.timeout)?);
+                }
             }
-        }
-        if self.insecure != was.insecure {
-            set(req, "insecure", self.insecure.then_some(Value::Bool(true)));
+            if self.insecure != was.insecure {
+                set(req, "insecure", self.insecure.then_some(Value::Bool(true)));
+            }
         }
         if self.protocol == Protocol::Http {
             if self.retry != was.retry {
@@ -1203,14 +1205,9 @@ pub fn status_value(t: &str, protocol: Protocol) -> Result<Option<Value>, String
     if t.is_empty() {
         return Ok(None);
     }
-    if t.starts_with("{{") && t.ends_with("}}") {
-        return Ok(Some(Value::String(t.into())));
+    if protocol == Protocol::Exec {
+        return Err("exec 用例没有状态码：清空它，在 JSON 里写 expect.exitCode".into());
     }
-    let parts: Vec<&str> = t
-        .split([',', ' ', '，'])
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .collect();
     if matches!(
         protocol,
         Protocol::Android | Protocol::Desktop | Protocol::Vnc
@@ -1220,6 +1217,14 @@ pub fn status_value(t: &str, protocol: Protocol) -> Result<Option<Value>, String
             protocol.label()
         ));
     }
+    if t.starts_with("{{") && t.ends_with("}}") {
+        return Ok(Some(Value::String(t.into())));
+    }
+    let parts: Vec<&str> = t
+        .split([',', ' ', '，'])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .collect();
     if protocol == Protocol::Grpc {
         let names: Vec<String> = parts
             .iter()
@@ -1368,6 +1373,40 @@ mod tests {
         from_exec.protocol = Protocol::Http;
         assert!(from_exec.to_doc(&base).is_err());
         assert_eq!(base["exec"]["run"], "echo hi", "原文档没被改动");
+
+        // 改动 timeout / insecure 时不能破坏 exec 对象或报错
+        let mut edit_adv = f.clone();
+        edit_adv.timeout = "10s".into();
+        edit_adv.insecure = true;
+        let out = edit_adv.to_doc(&base).unwrap();
+        assert_eq!(
+            out["exec"], base["exec"],
+            "修改 timeout/insecure 后 exec 原样保留"
+        );
+
+        // 修改 status 为非空（含变量占位符）时必须报错提示写 exitCode，不能写入非法 expect.status
+        for bad_st in ["200", "{{code}}"] {
+            let mut bad = f.clone();
+            bad.status = bad_st.into();
+            let err = bad.to_doc(&base).unwrap_err();
+            assert!(
+                err.contains("exitCode"),
+                "exec 写 status={bad_st} 应提示写 exitCode：{err}"
+            );
+        }
+
+        // 若旧文件里不小心写了 expect.status，清空 status 可以清理掉且保留 exitCode / exec
+        let dirty = json!({
+            "name": "旧名字",
+            "exec": {"run": "echo hi", "timeout": "5s"},
+            "expect": {"status": 200, "exitCode": 0}
+        });
+        let mut clean = CaseForm::from_doc(&dirty);
+        clean.status = String::new();
+        let out = clean.to_doc(&dirty).unwrap();
+        assert!(out["expect"].get("status").is_none());
+        assert_eq!(out["expect"]["exitCode"], 0);
+        assert_eq!(out["exec"], dirty["exec"]);
     }
 
     /// 打开后不做任何修改就保存：文件一个字节都不变

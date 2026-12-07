@@ -216,9 +216,10 @@ fn detail_text(results: &[CaseReport]) -> String {
             match &c.response {
                 Some(r) => {
                     lines.push(format!("    退出码 {} · {}ms", r.status, r.duration_ms));
-                    for (label, text) in
-                        [("标准输出", r.body.as_str()), ("标准错误", r.stderr.as_str())]
-                    {
+                    for (label, text) in [
+                        ("标准输出", r.body.as_str()),
+                        ("标准错误", r.stderr.as_str()),
+                    ] {
                         let body = text.trim_end_matches(['\r', '\n']);
                         if !body.is_empty() {
                             lines.push(format!("    {label}:"));
@@ -507,7 +508,10 @@ mod tests {
             "tests": [{"expr": "exitCode = 0", "pass": false, "detail": "实际 3", "actual": "3"}]
         }))];
         let ex_text = detail_text(&exec_case);
-        assert!(ex_text.contains("    命令: echo out-1; echo err-1 1>&2; exit 3"), "{ex_text}");
+        assert!(
+            ex_text.contains("    命令: echo out-1; echo err-1 1>&2; exit 3"),
+            "{ex_text}"
+        );
         assert!(ex_text.contains("    工作目录: /tmp/demo"), "{ex_text}");
         assert!(ex_text.contains("    退出码 3 · 11ms"), "{ex_text}");
         assert!(ex_text.contains("    标准输出:\n      out-1"), "{ex_text}");
