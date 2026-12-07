@@ -1543,6 +1543,7 @@ mod tests {
                             status,
                             headers: &headers,
                             body,
+                            stderr: "",
                             protocol: crate::config::Protocol::Http,
                         },
                         &vars,

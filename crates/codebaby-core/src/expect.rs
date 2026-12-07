@@ -28,6 +28,15 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
+    /// exec 用例的退出码：0 或 [0, 3]（不写时隐含 exitCode = 0）
+    #[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<ExpectStatus>,
+    /// exec 用例的标准输出（比较前去掉末尾换行）→ 期望
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<Value>,
+    /// exec 用例的标准错误（比较前去掉末尾换行）→ 期望
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<Value>,
     /// 状态码：200 或 [200, 201]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ExpectStatus>,
@@ -41,7 +50,12 @@ pub struct Expect {
 
 impl Expect {
     pub fn is_empty(&self) -> bool {
-        self.status.is_none() && self.headers.is_empty() && self.body.is_empty()
+        self.exit_code.is_none()
+            && self.stdout.is_none()
+            && self.stderr.is_none()
+            && self.status.is_none()
+            && self.headers.is_empty()
+            && self.body.is_empty()
     }
 }
 
@@ -79,6 +93,8 @@ pub struct Actual<'a> {
     pub status: u16,
     pub headers: &'a [(String, String)],
     pub body: &'a str,
+    /// exec 用例的标准错误（其他协议为空）
+    pub stderr: &'a str,
     /// 决定 status 怎么读：gRPC 状态码按名字展示、可写 "NOT_FOUND"
     pub protocol: Protocol,
 }
@@ -1168,6 +1184,7 @@ mod tests {
                 status: 200,
                 headers: &headers,
                 body: &body,
+                stderr: "",
                 protocol: Protocol::Http,
             },
             vars,
@@ -1244,6 +1261,7 @@ mod tests {
                 status: 200,
                 headers: &headers,
                 body: "",
+                stderr: "",
                 protocol: Protocol::Http,
             },
             &Vars::new(),
@@ -1270,6 +1288,7 @@ mod tests {
                 status: 5,
                 headers: &[],
                 body: r#"{"id":1}"#,
+                stderr: "",
                 protocol: Protocol::Grpc,
             },
             &Vars::new(),
@@ -1283,6 +1302,7 @@ mod tests {
                 status: 200,
                 headers: &[],
                 body: "pong",
+                stderr: "",
                 protocol: Protocol::Http,
             },
             &Vars::new(),
@@ -1478,6 +1498,7 @@ mod tests {
                     status: code,
                     headers: &headers,
                     body: "{}",
+                    stderr: "",
                     protocol: Protocol::Grpc,
                 },
                 &Vars::new(),
@@ -1507,6 +1528,7 @@ mod tests {
                 status: 200,
                 headers: &[],
                 body: "",
+                stderr: "",
                 protocol: Protocol::Http,
             },
             &Vars::new(),
@@ -1588,6 +1610,7 @@ mod tests {
                 status: 200,
                 headers: &headers,
                 body: &body,
+                stderr: "",
                 protocol: Protocol::Http,
             },
         );

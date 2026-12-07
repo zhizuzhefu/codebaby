@@ -1036,6 +1036,11 @@ impl CaseEditor {
                 Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                     this.child(self.render_ui_parts(cx))
                 }
+                Protocol::Exec => this.child(
+                    div()
+                        .text_sm()
+                        .child("exec 用例的命令在 JSON 文件里编辑（codebaby guide exec）"),
+                ),
             })
     }
 
@@ -1090,6 +1095,15 @@ impl CaseEditor {
                 .child(self.render_snapshot_button(cx))
                 .child(self.render_ocr_button(cx))
                 .into_any_element(),
+            Protocol::Exec => bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child("exec 用例的命令在 JSON 文件里编辑（codebaby guide exec）"),
+                )
+                .into_any_element(),
         }
     }
 
@@ -1102,6 +1116,7 @@ impl CaseEditor {
             Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                 self.ui_target.read(cx).value().to_string()
             }
+            Protocol::Exec => String::new(),
         }
     }
 
@@ -1136,7 +1151,7 @@ impl CaseEditor {
                     .collect();
                 return t.join("\n");
             }
-            Protocol::Http => {}
+            Protocol::Http | Protocol::Exec => {}
         }
         let mut t = vec![
             self.headers.read(cx).texts(cx),
@@ -1523,6 +1538,7 @@ impl CaseEditor {
             Protocol::Android => ("状态", "Android 没有状态码，留空", "结束时的界面", "{package, activity}：如 activity 写 { \"contains\": \"MainActivity\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Android 没有响应头"),
             Protocol::Desktop => ("状态", "Mac 桌面应用没有状态码，留空", "结束时的窗口", "{app, window}：如 window 写 { \"contains\": \"Untitled\" }；界面上的断言写在「请求」页的步骤里", "响应头", "Mac 桌面应用没有响应头"),
             Protocol::Vnc => ("状态", "远程桌面没有状态码，留空", "结束时的远端", "{host, desktop}：界面上的断言写在「请求」页的步骤里（按屏幕文字 ocr 定位）", "响应头", "远程桌面没有响应头"),
+            Protocol::Exec => ("状态", "exec 用例写 exitCode，在 JSON 里编辑", "标准输出", "stdout 是 JSON 时按路径断言；其余断言（exitCode / stdout / stderr）在 JSON 里编辑", "响应头", "exec 用例没有响应头"),
         };
         v_flex()
             .id("case-expect")

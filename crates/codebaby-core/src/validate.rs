@@ -569,6 +569,8 @@ fn check_protocol(
     }
     match case.protocol() {
         Protocol::Http => {}
+        // exec 的校验规则在 Task 5 补
+        Protocol::Exec => {}
         Protocol::Grpc => {
             let g = case.grpc.as_ref().unwrap();
             if g.message.is_some() && g.messages.is_some() {

@@ -61,7 +61,7 @@ pub(crate) enum Cmd {
     },
     /// 使用文档（与本版本一致，人和 AI 都读这一份）：缺省输出速查卡；guide <主题> 按场景深入
     Guide {
-        /// 主题：expect capture vars flow auth e2e data setup env grpc ws web android desktop scripts cli ref all（也接受中文：断言 / 捕获 / 流程 …）
+        /// 主题：expect capture vars flow auth e2e data setup env grpc ws web android desktop exec scripts cli ref all（也接受中文：断言 / 捕获 / 流程 …）
         topic: Option<String>,
         /// 写入 AI 入口：独立仓写 AGENTS.md / CLAUDE.md；业务 Git 仓自动写 .claude/rules/codebaby.md（零冲突，已存在的跳过）
         #[arg(long)]
@@ -600,6 +600,9 @@ pub(crate) struct NewCaseArgs {
     /// 新建远程桌面（VNC）用例：codebaby.json vnc.hosts 里的名字，或 主机[:端口]
     #[arg(long, value_name = "HOST", conflicts_with_all = ["method", "url", "curl", "grpc", "ws", "web", "android", "desktop"])]
     pub(crate) vnc: Option<String>,
+    /// 新建本机命令用例：要执行的一整行 shell 命令
+    #[arg(long, value_name = "COMMAND", conflicts_with_all = ["method", "url", "curl", "grpc", "ws", "web", "android", "desktop", "vnc"])]
+    pub(crate) exec: Option<String>,
     /// 改写 baseUrl 时参考的环境（缺省 defaultEnv）
     #[arg(short, long)]
     pub(crate) env: Option<String>,

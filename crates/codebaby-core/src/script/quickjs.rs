@@ -326,6 +326,7 @@ fn inject_resp(ctx: &Ctx<'_>, resp: &RespData) -> Result<()> {
         "size": resp.size,
         "headers": headers,
         "__body": resp.body,
+        "stderr": resp.stderr,
     }))?;
     ctx.eval::<(), _>(format!(
         r#"globalThis.res = {literal};

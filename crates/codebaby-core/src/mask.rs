@@ -647,6 +647,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             body: body.into(),
+            stderr: String::new(),
             duration_ms: 1,
             truncated: false,
             size: 0,
@@ -666,6 +667,7 @@ mod tests {
                 .collect(),
             body: body.into(),
             truncated: false,
+            cwd: String::new(),
         }
     }
 
@@ -1277,6 +1279,7 @@ mod tests {
             headers: vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
             body: format!(r#"{{"t":"{TOKEN}"}}"#),
             truncated: false,
+            cwd: String::new(),
         });
         me.curl_cmd = Some(format!(
             "curl -X POST 'http://127.0.0.1:9/me?access_token=abcdefgh123&page=2' -H 'Authorization: Bearer {TOKEN}' --data-raw '{{\"t\":\"{TOKEN}\"}}'"

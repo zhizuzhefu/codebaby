@@ -548,6 +548,7 @@ impl Workspace {
             Protocol::Android => Tag::secondary(),
             Protocol::Desktop => Tag::warning(),
             Protocol::Vnc => Tag::danger(),
+            Protocol::Exec => Tag::secondary(),
         }
         .outline()
         .xsmall()
@@ -1165,7 +1166,11 @@ fn row_menu(menu: PopupMenu, r: &CaseReport) -> PopupMenu {
             Protocol::Http => "cURL",
             Protocol::Grpc => "grpcurl",
             Protocol::Ws => "websocat",
-            Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => "等价",
+            Protocol::Web
+            | Protocol::Android
+            | Protocol::Desktop
+            | Protocol::Vnc
+            | Protocol::Exec => "等价",
         };
         menu = menu.item(copy(format!("复制为 {tool} 命令"), "命令", c.clone()));
     }

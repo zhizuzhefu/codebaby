@@ -300,6 +300,7 @@ mod tests {
             status: 200,
             headers: &[],
             body,
+            stderr: "",
             protocol: crate::config::Protocol::Http,
         };
         for d in [&doc, &types] {

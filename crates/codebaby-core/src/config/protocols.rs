@@ -1,5 +1,6 @@
-//! 协议：一个用例的「请求」部分六选一 —— `request`（HTTP）/ `grpc` / `ws`（WebSocket）/
-//! `web`（浏览器）/ `android`（手机应用）/ `desktop`（Mac 桌面应用）/ `vnc`（远程桌面），后四者见 [`super::ui`]。
+//! 协议：一个用例的「请求」部分多选一 —— `request`（HTTP）/ `grpc` / `ws`（WebSocket）/
+//! `web`（浏览器）/ `android`（手机应用）/ `desktop`（Mac 桌面应用）/ `vnc`（远程桌面）/ `exec`（本机命令），
+//! 其中 web / android / desktop / vnc 见 [`super::ui`]。
 //! 其余部分（expect / capture / 变量 / 集合 / 流程 / 报告）与 HTTP 完全一致：
 //! - gRPC：`expect.status` 是 gRPC 状态（`"OK"` / `"NOT_FOUND"` 或数字），`headers` 是响应元数据，
 //!   `body` 是响应消息（服务端流 / 双向流时是消息数组）
@@ -20,6 +21,8 @@ pub enum Protocol {
     Android,
     Desktop,
     Vnc,
+    /// 本机命令（shell 一整行）
+    Exec,
 }
 
 impl Protocol {
@@ -37,6 +40,7 @@ impl Protocol {
             Protocol::Android => "Android",
             Protocol::Desktop => "Mac 桌面",
             Protocol::Vnc => "远程桌面（VNC）",
+            Protocol::Exec => "本机命令",
         }
     }
 
@@ -50,6 +54,7 @@ impl Protocol {
             Protocol::Android => "android",
             Protocol::Desktop => "desktop",
             Protocol::Vnc => "vnc",
+            Protocol::Exec => "exec",
         }
     }
 
@@ -70,7 +75,7 @@ impl Protocol {
         }
     }
 
-    pub const ALL: [Protocol; 7] = [
+    pub const ALL: [Protocol; 8] = [
         Protocol::Http,
         Protocol::Grpc,
         Protocol::Ws,
@@ -78,7 +83,35 @@ impl Protocol {
         Protocol::Android,
         Protocol::Desktop,
         Protocol::Vnc,
+        Protocol::Exec,
     ];
+}
+
+/// 本机命令：用 shell 执行一整行命令，退出码 / 标准输出 / 标准错误当作「响应」
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExecSpec {
+    /// 一整行 shell 文本；{{var}} 直接替换进去（引号由用户负责）
+    pub run: String,
+    /// 工作目录：缺省项目根；相对路径按项目根解析；支持 {{var}}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// 追加 / 覆盖的环境变量（继承 codebaby 进程的环境）；值支持 {{var}}
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// 人话时长 "5s" / "500ms" / "2m"（config::ui::parse_duration_ms），缺省 30s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+}
+
+impl ExecSpec {
+    /// 会带出 {{var}} 的文本：run、cwd、env 的值
+    pub fn texts(&self) -> Vec<String> {
+        let mut t = vec![self.run.clone()];
+        t.extend(self.cwd.iter().cloned());
+        t.extend(self.env.values().cloned());
+        t
+    }
 }
 
 /// gRPC 调用

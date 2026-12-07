@@ -26,6 +26,9 @@ pub struct RespData {
     pub headers: Vec<(String, String)>,
     /// HTTP 响应体 / gRPC 响应消息（JSON；流式为数组）/ WebSocket 收到的消息数组（JSON）
     pub body: String,
+    /// exec 用例的标准错误（其他协议为空；exec 的 body 是标准输出，status 是退出码）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
     #[serde(default, skip_serializing_if = "crate::config::Protocol::is_http")]
     pub protocol: crate::config::Protocol,
     /// 消息时间线：WebSocket 收发 / gRPC 请求与响应消息
@@ -51,6 +54,7 @@ impl RespData {
             size,
             headers,
             body,
+            stderr: String::new(),
             protocol: crate::config::Protocol::Http,
             frames: vec![],
             evidence: None,

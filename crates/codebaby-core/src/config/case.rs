@@ -44,6 +44,9 @@ pub struct TestCase {
     /// 远程桌面验收（VNC / RFB：看屏幕、按屏幕文字定位、键鼠操作）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vnc: Option<super::ui::VncSpec>,
+    /// 本机命令：在本机用 shell 执行一整行命令（退出码 / 标准输出 / 标准错误当作响应）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<super::protocols::ExecSpec>,
     /// 前置脚本：请求发出前执行，可改写 req
     #[serde(default)]
     pub pre: String,
@@ -116,6 +119,8 @@ impl TestCase {
             Protocol::Desktop
         } else if self.vnc.is_some() {
             Protocol::Vnc
+        } else if self.exec.is_some() {
+            Protocol::Exec
         } else {
             Protocol::Http
         }
@@ -138,6 +143,8 @@ impl TestCase {
             ("MAC".into(), d.app.clone())
         } else if let Some(v) = &self.vnc {
             ("VNC".into(), v.host.clone())
+        } else if let Some(e) = &self.exec {
+            ("EXEC".into(), e.run.clone())
         } else if let Some(r) = &self.request {
             (r.method.clone(), r.url.clone())
         } else {
@@ -145,7 +152,7 @@ impl TestCase {
         }
     }
 
-    /// request / grpc / ws / web / android / desktop / vnc 必须恰好写一个
+    /// request / grpc / ws / web / android / desktop / vnc / exec 必须恰好写一个
     pub fn spec_error(&self) -> Option<String> {
         let n = [
             self.request.is_some(),
@@ -155,14 +162,15 @@ impl TestCase {
             self.android.is_some(),
             self.desktop.is_some(),
             self.vnc.is_some(),
+            self.exec.is_some(),
         ]
         .iter()
         .filter(|x| **x)
         .count();
         match n {
             1 => None,
-            0 => Some("缺少请求：写 request（HTTP）、grpc、ws、web、android、desktop 或 vnc 其中一个".into()),
-            _ => Some("request / grpc / ws / web / android / desktop / vnc 只能写一个：一个用例对应一种协议".into()),
+            0 => Some("缺少请求：写 request（HTTP）、grpc、ws、web、android、desktop、vnc 或 exec 其中一个".into()),
+            _ => Some("request / grpc / ws / web / android / desktop / vnc / exec 只能写一个：一个用例对应一种协议".into()),
         }
     }
 
@@ -207,6 +215,9 @@ impl TestCase {
         if let Some(v) = &self.vnc {
             texts.push(v.host.clone());
             texts.extend(v.steps.iter().flat_map(|s| s.texts()));
+        }
+        if let Some(e) = &self.exec {
+            texts.extend(e.texts());
         }
         texts
     }
@@ -722,5 +733,74 @@ mod tests {
         .resolve(dir.path())
         .unwrap();
         assert_eq!(csv[0]["n"], VarVal::Str("2".into()));
+    }
+
+    #[test]
+    fn exec_case_parses_and_summarizes() {
+        use super::super::protocols::Protocol;
+        let c: TestCase = serde_json::from_str(r#"{"exec":{"run":"echo hi"}}"#).unwrap();
+        assert_eq!(c.protocol(), Protocol::Exec);
+        assert_eq!(c.summary(), ("EXEC".to_string(), "echo hi".to_string()));
+        assert_eq!(c.spec_error(), None);
+        assert_eq!(c.request_texts(), vec!["echo hi".to_string()]);
+        // 未知字段被拒
+        assert!(serde_json::from_str::<TestCase>(r#"{"exec":{"run":"x","command":"y"}}"#).is_err());
+        // exec 与 request 同写：spec_error 报错并点名 exec
+        let both: TestCase =
+            serde_json::from_str(r#"{"exec":{"run":"x"},"request":{"method":"GET","url":"u"}}"#)
+                .unwrap();
+        assert!(both.spec_error().unwrap().contains("exec"));
+        let none: TestCase = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(none.spec_error().unwrap().contains("vnc 或 exec"));
+        // 字段齐全时往返一致，run / cwd / env 值都参与变量引用
+        let full =
+            r#"{"exec":{"run":"echo {{a}}","cwd":"{{d}}","env":{"K":"{{v}}"},"timeout":"5s"}}"#;
+        let c: TestCase = serde_json::from_str(full).unwrap();
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["exec"],
+            serde_json::from_str::<serde_json::Value>(full).unwrap()["exec"]
+        );
+        assert_eq!(
+            c.request_texts(),
+            vec!["echo {{a}}".to_string(), "{{d}}".into(), "{{v}}".into()]
+        );
+    }
+
+    #[test]
+    fn case_schema_handles_exec() {
+        let schema: serde_json::Value = serde_json::from_str(crate::validate::CASE_SCHEMA).unwrap();
+        let compiled = jsonschema::JSONSchema::compile(&schema).unwrap();
+        let ok: serde_json::Value = serde_json::from_str(
+            r#"{"exec":{"run":"echo hi","timeout":"5s","cwd":"sub","env":{"A_B":"1"}},
+                "expect":{"exitCode":0,"stdout":"hi","stderr":{"contains":"x"}},
+                "capture":{"x":"exec:stdout"}}"#,
+        )
+        .unwrap();
+        assert!(
+            compiled.is_valid(&ok),
+            "{:?}",
+            compiled
+                .validate(&ok)
+                .err()
+                .map(|e| e.map(|x| x.to_string()).collect::<Vec<_>>())
+        );
+        for ok in [
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":[0,3]}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":"{{code}}"}}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(ok).unwrap();
+            assert!(compiled.is_valid(&v), "{ok}");
+        }
+        for bad in [
+            r#"{"exec":{"run":["a"]}}"#,
+            r#"{"exec":{"run":"x","command":"y"}}"#,
+            r#"{"exec":{}}"#,
+            r#"{"exec":{"run":""}}"#,
+            r#"{"exec":{"run":"x","env":{"1A":"v"}}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":70000}}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(bad).unwrap();
+            assert!(!compiled.is_valid(&v), "{bad}");
+        }
     }
 }

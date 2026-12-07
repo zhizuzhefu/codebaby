@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/zhizuzhefu/codebaby/main/docs/schema/case.schema.json",
   "title": "codebaby 用例配置",
-  "description": "单个验收用例：HTTP / gRPC / WebSocket 接口，或 Web / Android / Mac 桌面界面。由 AI 生成或人工编写，codebaby validate 可校验。",
+  "description": "单个验收用例：HTTP / gRPC / WebSocket 接口，Web / Android / Mac 桌面界面，或本机命令（exec）。由 AI 生成或人工编写，codebaby validate 可校验。",
   "type": "object",
   "additionalProperties": false,
   "required": [],
@@ -43,6 +43,10 @@
       "$ref": "#/definitions/vnc",
       "description": "远程桌面验收（与 request / grpc / ws / web / android / desktop 七选一）：经 VNC（RFB）连上任意开了屏幕共享 / VNC 的机器，按屏幕上看到的文字（ocr）定位、用键鼠操作，每一步截图留证。expect.body 是结束时的 {host, desktop}"
     },
+    "exec": {
+      "$ref": "#/definitions/exec",
+      "description": "本机命令（与 request / grpc / ws / web / android / desktop / vnc 互斥，一个用例写一种）：用 shell 在本机执行一整行命令（类 Unix /bin/sh -c，Windows cmd /C），退出码 / 标准输出 / 标准错误当作响应，可用 expect.exitCode / stdout / stderr 断言。会在本机执行，只运行你信任的项目，详见 guide exec 主题"
+    },
     "regions": {
       "type": "object",
       "description": "给屏幕上的区域起名（界面用例）：同一块区域在很多步骤里反复用时，定位里写 \"region\": \"名字\" 即可，不用每次重复 x / y / w / h",
@@ -53,6 +57,26 @@
       "additionalProperties": false,
       "description": "声明式断言（推荐，不用写 JS）。失败时报告写明「哪个字段、期望什么、实际是什么」。示例：{\"status\": 200, \"body\": {\"code\": 0, \"data.items[*].price\": {\"gt\": 0}}}",
       "properties": {
+        "exitCode": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0, "maximum": 65535 },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 0, "maximum": 65535 }
+            },
+            { "type": "string", "pattern": "^\\{\\{[^{}]+\\}\\}$" }
+          ],
+          "description": "exec 用例的退出码：0、[0, 3]，或数据驱动行里的变量 \"{{code}}\"；不写时隐含「退出码 = 0」"
+        },
+        "stdout": {
+          "$ref": "#/definitions/matcher",
+          "description": "exec 用例的标准输出（比较前去掉末尾换行）：字符串 = 相等，也可写 {\"contains\": \"OK\"} 等运算符；stdout 是 JSON 时用 body 按路径断言"
+        },
+        "stderr": {
+          "$ref": "#/definitions/matcher",
+          "description": "exec 用例的标准错误（比较前去掉末尾换行），写法同 stdout"
+        },
         "status": {
           "oneOf": [
             { "type": "integer", "minimum": 0, "maximum": 599 },
@@ -127,7 +151,7 @@
     },
     "capture": {
       "type": "object",
-      "description": "声明式捕获（推荐，不用写 post 脚本）：变量名 → 来源。来源是响应体路径（如 data.token、data.items[0].id），或 header:名称（如 header:X-Trace-Id）。捕获的变量后续用例可用 {{变量名}} 引用；取不到值时本用例失败",
+      "description": "声明式捕获（推荐，不用写 post 脚本）：变量名 → 来源。来源是响应体路径（如 data.token、data.items[0].id），或 header:名称（如 header:X-Trace-Id）；exec 用例还可写 exec:stdout / exec:stderr / exec:exitCode。捕获的变量后续用例可用 {{变量名}} 引用；取不到值时本用例失败",
       "additionalProperties": { "type": "string", "minLength": 1 }
     },
     "cases": {
@@ -176,6 +200,22 @@
     }
   },
   "definitions": {
+    "exec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run"],
+      "properties": {
+        "run": { "type": "string", "minLength": 1, "description": "一整行 shell 文本（管道、重定向、&& 都可以）；{{var}} 原样替换进去，引号和转义由你负责" },
+        "cwd": { "type": "string", "description": "工作目录：缺省项目根；相对路径按项目根解析；支持 {{var}}" },
+        "env": {
+          "type": "object",
+          "description": "追加 / 覆盖的环境变量（继承 codebaby 进程的环境）；值支持 {{var}}",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "type": "string" }
+        },
+        "timeout": { "type": "string", "description": "超时，写人话：\"5s\" / \"500ms\" / \"2m\"（缺省 30s）；超时会结束整个进程组" }
+      }
+    },
     "region": {
       "type": "object",
       "additionalProperties": false,

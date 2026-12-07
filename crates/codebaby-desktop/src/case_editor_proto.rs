@@ -119,6 +119,8 @@ impl CaseEditor {
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
             }
+            // exec 用例不能从别的协议切过去（协议下拉不提供 Exec）
+            Protocol::Exec => {}
         }
         self.ui_snapshot = None;
         self.sync_ui_target_placeholder(window, cx);
@@ -807,6 +809,6 @@ pub(super) fn default_status(p: Protocol) -> &'static str {
         Protocol::Grpc => "OK",
         Protocol::Ws => "101",
         Protocol::Web => "200",
-        Protocol::Android | Protocol::Desktop | Protocol::Vnc => "",
+        Protocol::Android | Protocol::Desktop | Protocol::Vnc | Protocol::Exec => "",
     }
 }

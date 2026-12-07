@@ -605,6 +605,8 @@ impl CaseForm {
             Protocol::Desktop
         } else if d.get("vnc").is_some_and(Value::is_object) {
             Protocol::Vnc
+        } else if d.get("exec").is_some_and(Value::is_object) {
+            Protocol::Exec
         } else {
             Protocol::Http
         };
@@ -907,6 +909,8 @@ impl CaseForm {
             Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                 self.write_ui(req, was)?
             }
+            // exec 的命令在 JSON 里编辑：保存时原样保留 exec 对象
+            Protocol::Exec => {}
         }
         let number = |t: &str| -> Result<Option<Value>, String> {
             let t = t.trim();

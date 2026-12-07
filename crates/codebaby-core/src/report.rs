@@ -872,6 +872,7 @@ mod tests {
                 "sid=sess-0123456789; Path=/; HttpOnly".into(),
             )],
             body: format!(r#"{{"data":{{"token":"{TOKEN}","uid":42}}}}"#),
+            stderr: String::new(),
             duration_ms: 1,
             truncated: false,
             size: 0,

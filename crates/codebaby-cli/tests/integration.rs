@@ -2536,7 +2536,7 @@ fn grpc_and_ws_cases_validate_dry_run_and_fmt() {
     has(
         "08-both.json",
         "protocol",
-        "request / grpc / ws / web / android / desktop / vnc 只能写一个",
+        "request / grpc / ws / web / android / desktop / vnc / exec 只能写一个",
     );
     has("09-ws-url.json", "ws-url", "缺少协议");
 }

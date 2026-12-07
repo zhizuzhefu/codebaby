@@ -632,6 +632,7 @@ fn cmd_send(
             Protocol::Android => ("", "结束时的界面"),
             Protocol::Desktop => ("", "结束时的窗口"),
             Protocol::Vnc => ("", "结束时的远端"),
+            Protocol::Exec => ("", "标准输出"),
         };
         // 界面用例：步骤时间线（每一步的截图）+ 运行环境 + 失败现场
         if let Some(ev) = &resp.evidence {

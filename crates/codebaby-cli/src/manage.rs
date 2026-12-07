@@ -137,6 +137,12 @@ pub(crate) fn cmd_new(what: NewCmd) -> u8 {
         NewCmd::Case(NewCaseArgs {
             dir,
             name: Some(name),
+            exec: Some(run),
+            ..
+        }) => scaffold::new_exec_case(&PathBuf::from(dir), &name, &run),
+        NewCmd::Case(NewCaseArgs {
+            dir,
+            name: Some(name),
             method,
             url,
             ..

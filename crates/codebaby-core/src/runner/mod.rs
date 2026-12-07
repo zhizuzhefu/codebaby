@@ -69,6 +69,9 @@ pub struct RequestSnapshot {
     /// body 被截断
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// exec 用例的工作目录（解析后的绝对路径）；其他协议为空
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
 }
 
 /// 响应快照（进报告与运行历史：通过的保留 8000 字符供回看，失败的保留 16000 字符辅助 AI 自修复）
@@ -77,6 +80,9 @@ pub struct ResponseSnapshot {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// exec 用例的标准错误（截断上限与 body 相同）；其他协议为空
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
     pub duration_ms: u64,
     /// body 被截断（完整响应需重新发送）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -115,6 +121,7 @@ pub fn status_is_bad(protocol: Protocol, status: u16, responded: bool) -> bool {
             Protocol::Ws => status != 101,
             Protocol::Grpc => status != 0,
             Protocol::Android | Protocol::Desktop | Protocol::Vnc => false,
+            Protocol::Exec => status != 0,
         }
 }
 
@@ -957,6 +964,11 @@ impl Runner {
             }
             Protocol::Desktop => self.exchange_desktop(dc, case, row, &vars, &mut result, opts),
             Protocol::Vnc => self.exchange_vnc(dc, case, row, &vars, &mut result, opts),
+            Protocol::Exec => {
+                // 引擎在 Task 3 接上
+                result.error = Some("exec 用例还不能运行".into());
+                None
+            }
         };
         let Some(Exchanged {
             resp: resp_data,
@@ -974,6 +986,7 @@ impl Runner {
             status: resp_data.status,
             headers: &resp_data.headers,
             body: &resp_data.body,
+            stderr: &resp_data.stderr,
             protocol,
         };
         // ---- capture：声明式捕获，先于 post 脚本（脚本里可直接用捕获到的变量）----
@@ -1477,6 +1490,7 @@ impl Runner {
             size: reply.size,
             headers: reply.metadata.clone(),
             body: reply.body().to_string(),
+            stderr: String::new(),
             protocol: Protocol::Grpc,
             frames,
             evidence: None,
@@ -1627,6 +1641,7 @@ impl Runner {
                 size: hs.body.len() as u64,
                 headers: hs.headers,
                 body: hs.body,
+                stderr: String::new(),
                 protocol: Protocol::Ws,
                 frames: vec![],
                 evidence: None,
@@ -1721,6 +1736,7 @@ impl Runner {
                                     status: 101,
                                     headers: &[],
                                     body: &data,
+                                    stderr: "",
                                     protocol: Protocol::Ws,
                                 };
                                 let checks = crate::expect::evaluate(&expect, &actual, &v);
@@ -1781,6 +1797,7 @@ impl Runner {
                                     status: 101,
                                     headers: &[],
                                     body: &data,
+                                    stderr: "",
                                     protocol: Protocol::Ws,
                                 };
                                 let captured = crate::expect::capture(&step.capture, &actual);
@@ -1845,6 +1862,7 @@ impl Runner {
             size: session.received_bytes,
             headers,
             body: serde_json::Value::Array(received).to_string(),
+            stderr: String::new(),
             protocol: Protocol::Ws,
             frames: session.frames.clone(),
             evidence: None,
@@ -1883,6 +1901,7 @@ impl Runner {
             headers: resp_data.headers.clone(),
             truncated: !binary && resp_data.body.chars().count() > limit,
             body,
+            stderr: String::new(),
             size: resp_data.size,
             duration_ms: resp_data.time_ms,
             protocol: resp_data.protocol,
@@ -2018,6 +2037,7 @@ impl Runner {
                 body
             },
             truncated,
+            cwd: String::new(),
         }
     }
 

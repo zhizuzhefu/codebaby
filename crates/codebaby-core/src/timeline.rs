@@ -59,6 +59,7 @@ pub fn side_label(p: Protocol) -> &'static str {
         Protocol::Android => "Android",
         Protocol::Desktop => "Mac 桌面",
         Protocol::Vnc => "远程桌面",
+        Protocol::Exec => "命令",
     }
 }
 
@@ -273,6 +274,7 @@ mod tests {
             status: 0,
             headers: vec![],
             body: String::new(),
+            stderr: String::new(),
             duration_ms: dur,
             truncated: false,
             size: 0,

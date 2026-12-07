@@ -440,6 +440,19 @@ pub fn new_vnc_case(dir: &Path, name: &str, host: &str) -> Result<PathBuf> {
     write_case(dir, name, &doc)
 }
 
+/// 新建本机命令用例：执行一整行 shell 命令，退出码为 0 即通过（会在本机执行，见 `codebaby guide exec`）
+pub fn new_exec_case(dir: &Path, name: &str, run: &str) -> Result<PathBuf> {
+    if run.trim().is_empty() {
+        bail!("写要执行的命令，如 \"redis-cli GET key\"");
+    }
+    let doc = serde_json::json!({
+        "name": name.trim(),
+        "exec": { "run": run.trim(), "timeout": "10s" },
+        "expect": { "exitCode": 0 },
+    });
+    write_case(dir, name, &doc)
+}
+
 fn write_case(dir: &Path, name: &str, doc: &serde_json::Value) -> Result<PathBuf> {
     if name.trim().is_empty() {
         bail!("用例名不能为空");
@@ -836,5 +849,26 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(col.join("collection.json")).unwrap())
                 .unwrap();
         assert_eq!(c["name"], "demo-copy");
+    }
+
+    #[test]
+    fn new_exec_case_writes_runnable_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = new_exec_case(dir.path(), "查缓存", "redis-cli GET k").unwrap();
+        assert_eq!(f.file_name().unwrap(), "01-查缓存.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "name": "查缓存",
+                "exec": {"run": "redis-cli GET k", "timeout": "10s"},
+                "expect": {"exitCode": 0}
+            })
+        );
+        let err = new_exec_case(dir.path(), "空", "  ")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("写要执行的命令"), "{err}");
     }
 }
