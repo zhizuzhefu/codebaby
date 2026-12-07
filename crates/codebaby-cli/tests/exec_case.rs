@@ -471,11 +471,17 @@ mod run {
         assert!(marker.exists(), "对照：真正执行时 marker 应被创建");
     }
 
-    /// 在 codebaby 自己的进程组里起 `run`（模拟终端前台进程组）
-    fn spawn_run(f: &Fixture) -> std::process::Child {
+    /// 在 codebaby 自己的进程组里起 `run`（模拟终端前台进程组）；`ignore` 非空时先用 shell 的
+    /// `trap '' <信号>` 把它设成忽略再 exec 成 codebaby（与 nohup、脚本里的 `cmd &` 一样继承忽略）
+    fn spawn_run(f: &Fixture, ignore: &str) -> std::process::Child {
         use std::os::unix::process::CommandExt;
-        Command::new(BIN)
-            .args(["run", "collections/ex"])
+        let mut script = String::new();
+        if !ignore.is_empty() {
+            script.push_str(&format!("trap '' {ignore}; "));
+        }
+        script.push_str("exec \"$0\" run collections/ex");
+        Command::new("/bin/sh")
+            .args(["-c", &script, BIN])
             .current_dir(f.root.path())
             .env("CODEBABY_HOME", f.home.path())
             .stdout(std::process::Stdio::null())
@@ -502,34 +508,90 @@ mod run {
         }
     }
 
-    /// 终端 Ctrl-C（SIGINT 发给 codebaby 所在的前台进程组）：exec 命令在自己的进程组里收不到，
-    /// 由 codebaby 取消运行、结束命令的整个进程组，命令的副作用不会发生
+    /// 起 run，等命令真正开始（started 标志出现）后向 codebaby 的进程组发信号，返回 codebaby 的退出状态
+    fn run_and_signal(f: &Fixture, sig: &str, ignore: &str) -> std::process::ExitStatus {
+        let started_flag = PathBuf::from(format!("{}.started", f.marker().display()));
+        let _ = std::fs::remove_file(&started_flag);
+        let _ = std::fs::remove_file(f.marker());
+        let mut child = spawn_run(f, ignore);
+        let t0 = Instant::now();
+        while !started_flag.exists() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "命令没有开始");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("kill -{sig} -- -{}", child.id()))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        wait_with_deadline(&mut child, Duration::from_secs(10))
+    }
+
+    /// 终端 Ctrl-C / SIGTERM / SIGHUP 发给 codebaby 所在的进程组：exec 命令在自己的进程组里收不到，
+    /// 由 codebaby 取消运行、结束命令的整个进程组，命令的副作用不会发生；退出码为 128 + 信号号
     #[test]
     fn interrupt_kills_command_group() {
         let f = Fixture::new();
         f.case(
             "01-slow.json",
-            r#"{"exec":{"run":"sleep 4; touch '{{marker}}'","timeout":"30s"}}"#,
+            r#"{"exec":{"run":"touch '{{marker}}.started'; sleep 3; touch '{{marker}}'","timeout":"30s"}}"#,
         );
-        let mut child = spawn_run(&f);
-        std::thread::sleep(Duration::from_secs(1));
-        let pgid = child.id();
-        let st = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("kill -INT -- -{pgid}"))
-            .status()
-            .unwrap();
-        assert!(st.success());
-        let st = wait_with_deadline(&mut child, Duration::from_secs(3));
-        assert_eq!(st.code(), Some(130), "{st:?}");
-        std::thread::sleep(Duration::from_secs(5));
-        assert!(!f.marker().exists(), "Ctrl-C 后命令仍在运行");
+        for (sig, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let t0 = Instant::now();
+            let st = run_and_signal(&f, sig, "");
+            assert_eq!(st.code(), Some(code), "SIG{sig}: {st:?}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "SIG{sig} 后没有及时退出"
+            );
+            // 命令原本 3 秒后 touch marker：等过这个时间点仍不存在，说明进程组被结束了
+            std::thread::sleep(Duration::from_millis(3500));
+            assert!(!f.marker().exists(), "SIG{sig} 后命令仍在运行");
+        }
+    }
 
-        // 对照：不发信号时命令跑完，marker 被创建
-        let mut child = spawn_run(&f);
-        let st = wait_with_deadline(&mut child, Duration::from_secs(10));
-        assert_eq!(st.code(), Some(0), "{st:?}");
-        assert!(f.marker().exists(), "对照：不中断时 marker 应被创建");
+    /// 启动时已被忽略的信号（nohup 忽略 SIGHUP、脚本里后台运行忽略 SIGINT）保持忽略：run 跑完、命令副作用发生
+    #[test]
+    fn ignored_signals_stay_ignored() {
+        let f = Fixture::new();
+        f.case(
+            "01-slow.json",
+            r#"{"exec":{"run":"touch '{{marker}}.started'; sleep 1; touch '{{marker}}'","timeout":"30s"}}"#,
+        );
+        for sig in ["HUP", "INT"] {
+            let st = run_and_signal(&f, sig, sig);
+            assert_eq!(st.code(), Some(0), "忽略的 SIG{sig}: {st:?}");
+            assert!(f.marker().exists(), "忽略的 SIG{sig} 不应取消运行");
+        }
+        // 对照：不忽略时同一信号会取消运行
+        let st = run_and_signal(&f, "HUP", "");
+        assert_eq!(st.code(), Some(129), "{st:?}");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!f.marker().exists());
+    }
+
+    /// codebaby 自己的文件描述符（如中断用的自管道）不泄进命令：命令里看到的 fd 与直接在 shell 里跑同一命令一致
+    #[test]
+    fn no_fd_leaks_into_command() {
+        let fd_list = |text: &str| -> Vec<u32> {
+            text.split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect()
+        };
+        // 基线：stdin 为空、stdout/stderr 为管道时 ls 自己会多打开几个 fd（macOS 上是 3、4）
+        let base = Command::new("/bin/sh")
+            .args(["-c", "ls /dev/fd"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let base = fd_list(&String::from_utf8_lossy(&base.stdout));
+        let f = Fixture::new();
+        f.case("01-fd.json", r#"{"exec":{"run":"ls /dev/fd"}}"#);
+        let (r, _) = f.report(&["run", "collections/ex", "--report", "json"]);
+        let fds = fd_list(find(&r, "01-fd.json")["response"]["body"].as_str().unwrap());
+        assert!(fds.contains(&0) && fds.contains(&2), "{fds:?}");
+        assert_eq!(fds, base, "命令继承了多余的 fd");
     }
 
     #[test]
