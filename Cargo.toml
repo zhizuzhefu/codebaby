@@ -5,7 +5,7 @@ members = ["crates/rkvm", "crates/codebaby-core", "crates/codebaby-cli", "crates
 default-members = ["crates/rkvm", "crates/codebaby-core", "crates/codebaby-cli"]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/zhizuzhefu/codebaby"
