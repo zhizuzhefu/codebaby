@@ -702,14 +702,12 @@ fn mask_body_check(t: &mut TestReport) {
     }
 }
 
-fn json_string_re() -> &'static Regex {
+fn detail_json_str_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    regex(&RE, r#""((?:[^"\\]|\\.)*)""#)
-}
-
-fn clipped_json_string_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    regex(&RE, r#"(实际 |期望 )"((?:[^"\\]|\\.)*)…$"#)
+    regex(
+        &RE,
+        r#"(?:(实际 |期望 )"((?:[^"\\]|\\.)*?\\?)…([，；]|$)|"((?:[^"\\]|\\.)*)")"#,
+    )
 }
 
 fn unescape_partial_json_str(s: &str) -> String {
@@ -721,6 +719,8 @@ fn unescape_partial_json_str(s: &str) -> String {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
                 Some('/') => out.push('/'),
+                Some('b') => out.push('\x08'),
+                Some('f') => out.push('\x0c'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
@@ -738,36 +738,34 @@ fn unescape_partial_json_str(s: &str) -> String {
 }
 
 fn mask_fields_in_detail(detail: &str) -> String {
-    let step1 = json_string_re()
+    let step1 = detail_json_str_re()
         .replace_all(detail, |c: &Captures| {
-            let Ok(inner) = serde_json::from_str::<String>(&c[0]) else {
-                return c[0].to_string();
-            };
-            let masked = mask_fields_in_text(&inner, false);
-            if masked == inner {
-                c[0].to_string()
-            } else {
-                serde_json::to_string(&masked).unwrap_or_else(|_| c[0].to_string())
-            }
-        })
-        .into_owned();
-    let step2 = clipped_json_string_re()
-        .replace(&step1, |c: &Captures| {
-            let inner = unescape_partial_json_str(&c[2]);
-            let masked = mask_fields_in_text(&inner, false);
-            if masked == inner {
-                c[0].to_string()
-            } else {
+            if let (Some(prefix), Some(raw), Some(sep)) = (c.get(1), c.get(2), c.get(3)) {
+                let inner = unescape_partial_json_str(raw.as_str());
+                let masked = mask_fields_in_text(&inner, false);
+                if masked == inner {
+                    return c[0].to_string();
+                }
                 let encoded = serde_json::to_string(&masked).unwrap_or_default();
                 let body = encoded
                     .strip_prefix('"')
                     .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(&c[2]);
-                format!("{}\"{body}…", &c[1])
+                    .unwrap_or(raw.as_str());
+                format!("{}\"{body}…{}", prefix.as_str(), sep.as_str())
+            } else {
+                let Ok(inner) = serde_json::from_str::<String>(&c[0]) else {
+                    return c[0].to_string();
+                };
+                let masked = mask_fields_in_text(&inner, false);
+                if masked == inner {
+                    c[0].to_string()
+                } else {
+                    serde_json::to_string(&masked).unwrap_or_else(|_| c[0].to_string())
+                }
             }
         })
         .into_owned();
-    mask_json_fields(&step2)
+    mask_json_fields(&step1)
 }
 
 /// `stdout …` / `stderr …` 断言：实际值（原始文本）和 detail（JSON 转义字符串）按字段名打码
@@ -1846,6 +1844,73 @@ mod tests {
                 && ct.detail.as_deref().unwrap().contains(r#"\"password\":\"****\""#),
             "{ct:?}"
         );
+
+        // 多运算符超长截断 detail（；分隔）、双侧超长（，分隔）、截断在末尾 \ 处、左截断右短串
+        let pad = "x".repeat(80);
+        let multi_cases = [
+            (
+                "multi_op_clipped",
+                format!(
+                    "期望包含 \"a\"，实际 \"{{\\\"password\\\":\\\"pw1-0123456789\\\",\\\"pad\\\":\\\"{pad}…；期望以 \"b\" 结尾，实际 \"{{\\\"password\\\":\\\"pw2-0123456789\\\",\\\"pad\\\":\\\"{pad}…"
+                ),
+                vec!["pw1-0123456789", "pw2-0123456789"],
+                2usize,
+            ),
+            (
+                "multi_op_len_clipped",
+                format!(
+                    "期望包含 \"a\"，实际 \"{{\\\"password\\\":\\\"pw1-0123456789\\\",\\\"pad\\\":\\\"{pad}…；期望长度为 5（实际 42），实际 \"{{\\\"password\\\":\\\"pw2-0123456789\\\",\\\"pad\\\":\\\"{pad}…"
+                ),
+                vec!["pw1-0123456789", "pw2-0123456789"],
+                2usize,
+            ),
+            (
+                "both_sides_clipped",
+                format!(
+                    "期望 \"{{\\\"password\\\":\\\"exp-0123456789\\\",\\\"pad\\\":\\\"{pad}…，实际 \"{{\\\"password\\\":\\\"act-0123456789\\\",\\\"pad\\\":\\\"{pad}…"
+                ),
+                vec!["exp-0123456789", "act-0123456789"],
+                2usize,
+            ),
+            (
+                "clipped_at_trailing_backslash",
+                format!(
+                    "期望包含 \"a\"，实际 \"{{\\\"password\\\":\\\"bs-0123456789\\\",\\\"pad\\\":\\\"{pad}\\…"
+                ),
+                vec!["bs-0123456789"],
+                1usize,
+            ),
+            (
+                "left_clipped_right_short_json",
+                format!(
+                    "期望 \"{{\\\"password\\\":\\\"left-0123456789\\\",\\\"pad\\\":\\\"{pad}…，实际 \"{{\\\"password\\\":\\\"right-0123456789\\\"}}\""
+                ),
+                vec!["left-0123456789", "right-0123456789"],
+                2usize,
+            ),
+        ];
+        for (label, detail, leaks, want_masks) in multi_cases {
+            let mut mc = case(label);
+            mc.tests = vec![TestReport {
+                expr: "stdout contains \"a\" · endsWith \"b\"".into(),
+                pass: false,
+                detail: Some(detail),
+                actual: None,
+            }];
+            let out = mask_for_export(&report(vec![mc]));
+            let d = out.results[0].tests[0].detail.as_deref().unwrap();
+            for leak in leaks {
+                assert!(!d.contains(leak), "{label} 泄漏了 {leak}: {d}");
+            }
+            assert_eq!(
+                d.matches(r#"\"password\":\"****\""#).count(),
+                want_masks,
+                "{label} 应有 {want_masks} 处打码标记: {d}"
+            );
+            // 幂等
+            let out2 = mask_for_export(&out);
+            assert_eq!(out2.results[0].tests[0].detail.as_deref(), Some(d), "{label} 幂等");
+        }
 
         // 终端 Masker 对 exec 收集命令与 env 密值并用 command_for / url_for 打码
         use crate::runner::CaseResult;
