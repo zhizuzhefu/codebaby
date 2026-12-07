@@ -512,5 +512,14 @@ mod run {
         for want in ["标准输出", "out", "标准错误", "err", "状态 2"] {
             assert!(t.contains(want), "缺 {want}：{t}");
         }
+
+        // 标准错误段与响应体同样经 secret 变量脱敏
+        f.case(
+            "02-s.json",
+            r#"{"exec":{"run":"echo e={{redisPass}} 1>&2"}}"#,
+        );
+        let t = text(&f.cli(&["send", "collections/ex/02-s.json"]));
+        assert!(t.contains("标准错误") && t.contains("e=****"), "{t}");
+        assert!(!t.contains("exec-secret-0123456789"), "{t}");
     }
 }
