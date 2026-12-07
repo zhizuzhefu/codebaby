@@ -1135,15 +1135,8 @@ impl CaseEditor {
                 .child(self.render_snapshot_button(cx))
                 .child(self.render_ocr_button(cx))
                 .into_any_element(),
-            Protocol::Exec => bar
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .child("exec 用例的命令在 JSON 文件里编辑（codebaby guide exec）"),
-                )
-                .into_any_element(),
+            // 说明与命令在请求页（render_exec_parts）
+            Protocol::Exec => bar.into_any_element(),
         }
     }
 

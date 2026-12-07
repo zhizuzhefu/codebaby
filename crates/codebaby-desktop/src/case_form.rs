@@ -897,6 +897,11 @@ impl CaseForm {
 
         // 协议切换：换掉请求部分（新协议的字段全部写入），断言 / 捕获 / 脚本保留
         let switched = self.protocol != was.protocol;
+        if switched && (self.protocol == Protocol::Exec || was.protocol == Protocol::Exec) {
+            return Err(
+                "exec 用例不能切换协议：命令在 JSON 文件里编辑（codebaby guide exec）".into(),
+            );
+        }
         if switched {
             for p in Protocol::ALL {
                 if p != self.protocol {
@@ -1353,6 +1358,16 @@ mod tests {
         assert!(!pick.contains(&Protocol::Exec));
         assert_eq!(pick.len(), Protocol::ALL.len() - 1);
         assert!(pick.contains(&Protocol::Vnc) && pick.contains(&Protocol::Http));
+
+        // 切到 / 切离 Exec：保存报错，不写出 `exec: {}`，也不删掉 exec 对象
+        let http = json!({"name": "h", "request": {"method": "GET", "url": "{{baseUrl}}/x"}});
+        let mut to_exec = CaseForm::from_doc(&http);
+        to_exec.protocol = Protocol::Exec;
+        assert!(to_exec.to_doc(&http).is_err());
+        let mut from_exec = f.clone();
+        from_exec.protocol = Protocol::Http;
+        assert!(from_exec.to_doc(&base).is_err());
+        assert_eq!(base["exec"]["run"], "echo hi", "原文档没被改动");
     }
 
     /// 打开后不做任何修改就保存：文件一个字节都不变

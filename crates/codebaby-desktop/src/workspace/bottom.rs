@@ -412,19 +412,7 @@ impl Workspace {
             CaseStatus::Skipped => (IconName::Ban, muted),
         };
         let tests_pass = r.tests.iter().filter(|t| t.pass).count();
-        // 报告给 gRPC / 界面用例存状态文字（"-" = 没拿到响应）；HTTP / WebSocket 的 0 = 没拿到响应
-        let responded = match r.protocol {
-            Protocol::Grpc
-            | Protocol::Web
-            | Protocol::Android
-            | Protocol::Desktop
-            | Protocol::Vnc => !r.status_text.is_empty() && r.status_text != "-",
-            // exec 的退出码 0 是正常结果：拿到响应快照就算有响应（超时 / 启动失败没有快照）
-            Protocol::Exec => r.response.is_some(),
-            _ => r.status > 0,
-        };
-        let status = codebaby_core::runner::status_text(r.protocol, r.status, responded);
-        let bad = codebaby_core::runner::status_is_bad(r.protocol, r.status, responded);
+        let (responded, status, bad) = row_status(r);
         let status_color = if bad && (responded || !dry_run) {
             cx.theme().danger
         } else {
@@ -1242,4 +1230,52 @@ fn empty_state(icon: IconName, hint: String, cx: &Context<Workspace>) -> AnyElem
         .child(Icon::new(icon).large())
         .child(div().text_xs().child(hint))
         .into_any_element()
+}
+
+/// 结果行的状态列：（是否拿到响应，状态文字，是否异常）
+fn row_status(r: &CaseReport) -> (bool, String, bool) {
+    // 报告给 gRPC / 界面用例存状态文字（"-" = 没拿到响应）；HTTP / WebSocket 的 0 = 没拿到响应
+    let responded = match r.protocol {
+        Protocol::Grpc | Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
+            !r.status_text.is_empty() && r.status_text != "-"
+        }
+        // exec 的退出码 0 是正常结果：拿到响应快照就算有响应（超时 / 启动失败没有快照）
+        Protocol::Exec => r.response.is_some(),
+        _ => r.status > 0,
+    };
+    let status = codebaby_core::runner::status_text(r.protocol, r.status, responded);
+    let bad = codebaby_core::runner::status_is_bad(r.protocol, r.status, responded);
+    (responded, status, bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec_report(exit: u16, with_response: bool) -> CaseReport {
+        let mut v = serde_json::json!({
+            "file": "ex/a.json", "name": "a", "method": "EXEC", "url": "echo hi",
+            "protocol": "exec", "status": exit, "duration_ms": 5,
+            "skipped": false, "passed": exit == 0,
+        });
+        if with_response {
+            v["response"] = serde_json::json!({
+                "status": exit, "headers": [], "body": "hi\n", "duration_ms": 5,
+                "protocol": "exec"
+            });
+        }
+        serde_json::from_value(v).expect("CaseReport")
+    }
+
+    /// exec 的退出码 0 是成功：显示 "0"、不标红；非 0 显示数字且标红；超时没有快照显示 "-" 且标红
+    #[test]
+    fn exec_row_status_follows_exit_code_not_status_gt_zero() {
+        let (responded, text, bad) = row_status(&exec_report(0, true));
+        assert_eq!((responded, text.as_str(), bad), (true, "0", false));
+        // 否定对照：退出码 3 / 超时没有快照
+        let (responded, text, bad) = row_status(&exec_report(3, true));
+        assert_eq!((responded, text.as_str(), bad), (true, "3", true));
+        let (responded, text, bad) = row_status(&exec_report(0, false));
+        assert_eq!((responded, text.as_str(), bad), (false, "-", true));
+    }
 }
