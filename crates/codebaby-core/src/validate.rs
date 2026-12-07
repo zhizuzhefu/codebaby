@@ -2318,11 +2318,14 @@ mod tests {
             r[0].starts_with("protocol:") && r[0].contains("exec"),
             "{r:?}"
         );
-        // 未定义变量沿用现有检查（run、cwd、env 值）
+        // 未定义变量沿用现有检查（run、cwd、env 值、expect.stdout / stderr / exitCode）
         for body in [
             r#"{"exec":{"run":"echo {{nobody}}"}}"#,
             r#"{"exec":{"run":"x","cwd":"{{nobody}}"}}"#,
             r#"{"exec":{"run":"x","env":{"K":"{{nobody}}"}}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"stdout":"{{nobody}}"}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"stderr":{"contains":"{{nobody}}"}}}"#,
+            r#"{"exec":{"run":"x"},"expect":{"exitCode":"{{nobody}}"}}"#,
         ] {
             must(body, "nobody");
         }

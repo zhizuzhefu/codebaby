@@ -758,7 +758,7 @@ mod tests {
         );
     }
 
-    /// 字段参考由 schema 生成：每个字段都必须有说明，否则参考表里会出现空格子
+    /// exec 主题：说明会在本机执行、引号由用户负责；control 主题如实改写；别名归 exec
     #[test]
     fn exec_topic() {
         let t = topic("exec").expect("exec 主题");
@@ -781,6 +781,7 @@ mod tests {
         );
     }
 
+    /// 字段参考由 schema 生成：每个字段都必须有说明，否则参考表里会出现空格子
     #[test]
     fn every_schema_field_is_described() {
         for schema in [

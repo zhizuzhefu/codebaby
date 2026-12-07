@@ -659,4 +659,51 @@ mod run {
         assert!(t.contains("标准错误") && t.contains("e=****"), "{t}");
         assert!(!t.contains("exec-secret-0123456789"), "{t}");
     }
+
+    #[test]
+    fn send_suggest_for_exec() {
+        let f = Fixture::new();
+        f.case("01-plain.json", r#"{"exec":{"run":"echo PONG"}}"#);
+        let out = f.cli(&["send", "collections/ex/01-plain.json", "--suggest"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let t = text(&out);
+        assert!(
+            t.contains(r#""exitCode": 0"#) && t.contains(r#""stdout": "PONG""#),
+            "{t}"
+        );
+        assert!(
+            !t.contains(r#""status""#) && !t.contains(r#""headers""#),
+            "{t}"
+        );
+
+        f.case(
+            "02-json.json",
+            r#"{"exec":{"run":"printf '{\"code\":0,\"id\":7}'"}}"#,
+        );
+        let out = f.cli(&["send", "collections/ex/02-json.json", "--suggest"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let t = text(&out);
+        assert!(
+            t.contains(r#""exitCode": 0"#)
+                && t.contains(r#""body": { … }"#)
+                && t.contains(r#""code": 0"#)
+                && t.contains(r#""id": 7"#),
+            "{t}"
+        );
+        assert!(
+            !t.contains(r#""status""#) && !t.contains(r#""headers""#),
+            "{t}"
+        );
+
+        f.case("03-bad.json", r#"{"exec":{"run":"exit 3"}}"#);
+        let t = text(&f.cli(&["send", "collections/ex/03-bad.json", "--suggest"]));
+        assert!(
+            t.contains("异常退出码") && t.contains(r#""exitCode": 3"#),
+            "{t}"
+        );
+        assert!(
+            !t.contains(r#""status""#) && !t.contains(r#""headers""#),
+            "{t}"
+        );
+    }
 }
