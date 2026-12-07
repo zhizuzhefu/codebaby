@@ -81,7 +81,7 @@ details.curl{margin:8px 0}details.curl>summary{cursor:pointer;font-size:12px;col
 #lb .hint{font-size:12px;color:var(--dim)}
 .th img:not([src]),.step img:not([src]){font-size:11px;color:var(--dim);padding:6px}
 .side{font-size:11px;padding:0 6px;border-radius:4px;font-weight:600;flex:none;background:#334155;color:#cbd5e1}
-.side.s-http,.side.s-grpc,.side.s-ws{background:#1e3a5f;color:#93c5fd}.side.s-web{background:#14532d;color:#86efac}.side.s-android{background:#581c87;color:#d8b4fe}.side.s-desktop{background:#7c2d12;color:#fdba74}
+.side.s-http,.side.s-grpc,.side.s-ws{background:#1e3a5f;color:#93c5fd}.side.s-web{background:#14532d;color:#86efac}.side.s-android{background:#581c87;color:#d8b4fe}.side.s-desktop{background:#7c2d12;color:#fdba74}.side.s-exec{background:#334155;color:#cbd5e1}
 .tabs{display:inline-flex;gap:0;margin-right:6px}.tabs button{border-radius:0}.tabs button:first-child{border-radius:6px 0 0 6px}.tabs button:last-child{border-radius:0 6px 6px 0}
 details.art{margin:4px 0}details.art>summary{cursor:pointer;font-size:12px}
 details.art pre{max-height:420px}
@@ -144,8 +144,8 @@ if (m) {
 const flaky = new Set(((R.compare || {}).flaky || []).map(c => c.file + '\u0000' + c.name));
 const state = r => r.skipped ? 'skip' : (r.passed ? 'pass' : 'fail');
 const mark = r => r.skipped ? '⇣' : (r.passed ? '✔' : '✘');
-const sideName = p => ({ http: 'API', grpc: 'gRPC', ws: 'WebSocket', web: 'Web', android: 'Android', desktop: 'Mac 桌面' })[p] || p;
-const bad = r => r.protocol === 'grpc' ? r.status_text !== 'OK' : r.protocol === 'ws' ? r.status !== 101 : r.protocol === 'android' || r.protocol === 'desktop' ? false : (r.status >= 400 || (!r.status && r.protocol !== 'web'));
+const sideName = p => ({ http: 'API', grpc: 'gRPC', ws: 'WebSocket', web: 'Web', android: 'Android', desktop: 'Mac 桌面', exec: '命令' })[p] || p;
+const bad = r => r.protocol === 'exec' ? r.status !== 0 : r.protocol === 'grpc' ? r.status_text !== 'OK' : r.protocol === 'ws' ? r.status !== 101 : r.protocol === 'android' || r.protocol === 'desktop' ? false : (r.status >= 400 || (!r.status && r.protocol !== 'web'));
 const evOf = r => r.response && r.response.evidence;
 const shotKey = (ev, s) => s.screenshot ? ev.dir + '/' + s.screenshot : null;
 
@@ -238,12 +238,24 @@ function checksHtml(r) {
 }
 function requestHtml(r) {
   const q = r.request;
+  if (r.protocol === 'exec') {
+    const cwd = q.cwd ? `<table class="kv req-cwd"><tr><td class="dim">工作目录</td><td>${esc(q.cwd)}</td></tr></table>` : '';
+    const env = (q.headers || []).length ? `<div class="sub">环境变量</div>${kvHtml('req-h', q.headers)}` : '';
+    return `<div class="sub">命令</div><div class="req"><pre class="payload req-cmd">${esc(q.url)}</pre>${cwd}${env}</div>`;
+  }
   return `<div class="sub">请求</div><div class="req"><div class="line">${esc(q.method)} ${esc(q.url)}</div>${kvHtml('req-h', q.headers)}` +
     (q.body ? `<pre class="payload req-body">${esc(q.truncated ? q.body : fmtPayload(q.body))}</pre>` : '') +
     (q.truncated ? '<div class="dim trunc">请求体较长，只保存了前一部分</div>' : '') + '</div>';
 }
 function responseHtml(r) {
   const p = r.response;
+  if (r.protocol === 'exec') {
+    const line = [`退出码 ${p.status}`, `耗时 ${p.duration_ms}ms`].concat(p.size ? [`${p.size} 字节`] : []).join(' · ');
+    const out = p.body ? `<div class="sub">标准输出</div><pre class="payload resp-body">${esc(p.truncated ? p.body : fmtPayload(p.body))}</pre>` : '';
+    const err = p.stderr ? `<div class="sub">标准错误</div><pre class="payload resp-stderr">${esc(p.stderr)}</pre>` : '';
+    const trunc = p.truncated ? `<div class="dim trunc">输出较长，已截断保存${p.size ? `（stdout 原始 ${p.size} 字节）` : ''}</div>` : '';
+    return `<div class="sub">响应</div><div class="resp"><div class="line">${esc(line)}</div>${out}${err}${trunc}</div>`;
+  }
   const line = [r.status_text || p.status || '-', `${p.duration_ms}ms`].concat(p.size ? [`${p.size} 字节`] : []).join(' · ');
   const frames = (p.frames || []).map(f => `<div class="frame ${f.sent ? 'sent' : 'recv'}">${f.sent ? '→' : '←'} <span class="dim">${esc(f.kind)}</span><pre>${esc(f.data)}</pre></div>`).join('');
   return `<div class="sub">响应</div><div class="resp"><div class="line">${esc(line)}</div>${kvHtml('resp-h', p.headers)}` +

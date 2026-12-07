@@ -202,6 +202,35 @@ fn detail_text(results: &[CaseReport]) -> String {
                 .and_then(|r| r.evidence.as_ref())
                 .map_or(0, |e| e.steps.len());
             lines.push(format!("    {steps} 步"));
+        } else if c.protocol == crate::config::Protocol::Exec {
+            let cmd = c
+                .request
+                .as_ref()
+                .map_or(c.url.as_str(), |r| r.url.as_str());
+            lines.push(format!("    命令: {cmd}"));
+            if let Some(req) = &c.request {
+                if !req.cwd.is_empty() {
+                    lines.push(format!("    工作目录: {}", req.cwd));
+                }
+            }
+            match &c.response {
+                Some(r) => {
+                    lines.push(format!("    退出码 {} · {}ms", r.status, r.duration_ms));
+                    for (label, text) in
+                        [("标准输出", r.body.as_str()), ("标准错误", r.stderr.as_str())]
+                    {
+                        let body = text.trim_end_matches(['\r', '\n']);
+                        if !body.is_empty() {
+                            lines.push(format!("    {label}:"));
+                            for line in body.lines() {
+                                lines.push(format!("      {line}"));
+                            }
+                        }
+                    }
+                }
+                None if !c.skipped => lines.push("    → 没有收到响应".into()),
+                None => {}
+            }
         } else if c.method != "-" {
             let (method, url) = c
                 .request
@@ -469,6 +498,20 @@ mod tests {
         assert!(text.contains("✔ 页面（c.json）\n    2 步"), "{text}");
         assert!(text.contains("✔ 标题含「首页」（实际 首页）"), "{text}");
         assert!(!text.contains("http://127.0.0.1/skip →"), "{text}");
+
+        let exec_case = vec![case(serde_json::json!({
+            "file": "d.json", "name": "查缓存", "method": "EXEC", "url": "echo out-1; echo err-1 1>&2; exit 3",
+            "protocol": "exec", "status": 3, "status_text": "3", "duration_ms": 11, "skipped": false, "passed": false,
+            "request": {"method": "EXEC", "url": "echo out-1; echo err-1 1>&2; exit 3", "headers": [], "body": "", "cwd": "/tmp/demo"},
+            "response": {"status": 3, "headers": [], "body": "out-1\n", "stderr": "err-1\n", "duration_ms": 11, "protocol": "exec"},
+            "tests": [{"expr": "exitCode = 0", "pass": false, "detail": "实际 3", "actual": "3"}]
+        }))];
+        let ex_text = detail_text(&exec_case);
+        assert!(ex_text.contains("    命令: echo out-1; echo err-1 1>&2; exit 3"), "{ex_text}");
+        assert!(ex_text.contains("    工作目录: /tmp/demo"), "{ex_text}");
+        assert!(ex_text.contains("    退出码 3 · 11ms"), "{ex_text}");
+        assert!(ex_text.contains("    标准输出:\n      out-1"), "{ex_text}");
+        assert!(ex_text.contains("    标准错误:\n      err-1"), "{ex_text}");
     }
 
     #[test]

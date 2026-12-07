@@ -2070,7 +2070,13 @@ impl Runner {
             let secrets = result
                 .request
                 .as_ref()
-                .map(|r| crate::mask::header_secrets(&r.headers))
+                .map(|r| {
+                    if resp_data.protocol == Protocol::Exec {
+                        crate::mask::exec_secrets(&r.headers, &r.url)
+                    } else {
+                        crate::mask::header_secrets(&r.headers)
+                    }
+                })
                 .unwrap_or_default();
             let headers: Vec<(String, String)> = resp_data
                 .headers
@@ -2246,6 +2252,9 @@ impl Runner {
             t.expr = self.redact_str(&t.expr);
             if let Some(d) = &mut t.detail {
                 *d = self.redact_str(d);
+            }
+            if let Some(a) = &mut t.actual {
+                *a = self.redact_str(a);
             }
         }
     }

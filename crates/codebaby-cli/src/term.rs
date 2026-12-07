@@ -61,7 +61,7 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
     let masker = codebaby_core::mask::Masker::for_results(results);
     let urls: Vec<String> = results
         .iter()
-        .map(|r| display_url(&masker.url(&r.url)))
+        .map(|r| display_url(&masker.url_for(r.protocol, &r.url)))
         .collect();
     let url_w = urls.iter().map(|u| display_width(u)).max().unwrap_or(3);
 
@@ -95,7 +95,7 @@ pub fn print_results(results: &[CaseResult], verbose: bool) {
 
         if verbose {
             if let Some(cmd) = &r.curl_cmd {
-                println!("    {CYAN}$ {}{RESET}", masker.command(cmd));
+                println!("    {CYAN}$ {}{RESET}", masker.command_for(r.protocol, cmd));
             }
             if let Some(b) = &r.body_preview {
                 println!("    {DIM}body: {}{RESET}", masker.text(b));

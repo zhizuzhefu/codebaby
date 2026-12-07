@@ -201,6 +201,192 @@ pub fn mask_command(cmd: &str) -> String {
     mask_command_collect(cmd, &mut vec![])
 }
 
+/// shell 值：escaped 单引号（`sh -c '...'` 内）、单引号、双引号或不含空白/分隔符的一段
+const SHELL_VAL: &str = r#"(?:'\\''([^']*)'\\''|'([^']*)'|"((?:[^"\\]|\\.)*)"|([^\s'";&|()]+))"#;
+
+fn shell_val<'a>(c: &'a Captures<'a>, start: usize) -> &'a str {
+    (start..start + 4)
+        .find_map(|i| c.get(i).map(|m| m.as_str()))
+        .unwrap_or("")
+}
+
+fn shell_assign_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        &format!(r#"(^|[\s;|&'])([A-Za-z_][A-Za-z0-9_]*)={SHELL_VAL}"#),
+    )
+}
+
+fn shell_long_opt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        &format!(r#"(^|[\s'";&|])--([A-Za-z][A-Za-z0-9_-]*)(=|\s+){SHELL_VAL}"#),
+    )
+}
+
+fn redis_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r#"(?:^|[\s/\\;|&'"])redis-cli(?:$|[\s;|&'"])"#)
+}
+
+fn redis_auth_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, &format!(r#"(^|[\s'";&|])-a(\s*){SHELL_VAL}"#))
+}
+
+fn mysql_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r#"(?:^|[\s/\\;|&'"])(?:mysql|mariadb|mysqldump)(?:$|[\s;|&'"])"#,
+    )
+}
+
+fn mysql_pass_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, &format!(r#"(^|[\s'";&|])-p{SHELL_VAL}"#))
+}
+
+fn userinfo_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &RE,
+        r#"([A-Za-z][A-Za-z0-9+.-]*://[^:/@\s'"<>\\]*:)([^/@\s'"<>\\]+)(@)"#,
+    )
+}
+
+fn any_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s'"<>\\;]+"#)
+}
+
+fn is_sensitive_env_or_opt(name: &str) -> bool {
+    is_sensitive_name(name) || is_sensitive_field(name) || name == "REDISCLI_AUTH"
+}
+
+fn is_sensitive_long_opt(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    is_sensitive_name(name)
+        || is_sensitive_field(name)
+        || matches!(low.as_str(), "pass" | "auth" | "requirepass")
+}
+
+/// 单个 `&` 前面处于同一个 URL 查询串里（如 `https://a/b?x=1&token=v#f`）时留给 `mask_query` 处理
+fn in_url_query(cmd: &str, pos: usize) -> bool {
+    let before = &cmd[..pos];
+    let token_start = before
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';'))
+        .map_or(0, |i| i + 1);
+    let prefix = &cmd[token_start..pos];
+    prefix.contains("://") && prefix.contains('?') && !prefix.ends_with('&')
+}
+
+fn mask_shell_command_collect(cmd: &str, found: &mut Vec<String>) -> String {
+    // 1. 赋值 NAME=value
+    let mut out = shell_assign_re()
+        .replace_all(cmd, |c: &Captures| {
+            let lead = &c[1];
+            let name = &c[2];
+            let val = shell_val(c, 3);
+            let m = c.get(0).expect("整段");
+            if val.is_empty()
+                || !is_sensitive_env_or_opt(name)
+                || (lead == "&" && in_url_query(cmd, m.start()))
+            {
+                return m.as_str().to_string();
+            }
+            piece(val, found);
+            format!("{lead}{name}={MASK}")
+        })
+        .into_owned();
+    // 2. 长选项 --name=value / --name value
+    out = shell_long_opt_re()
+        .replace_all(&out, |c: &Captures| {
+            let (lead, name, sep) = (&c[1], &c[2], &c[3]);
+            let val = shell_val(c, 4);
+            if val.is_empty() || !is_sensitive_long_opt(name) {
+                return c[0].to_string();
+            }
+            piece(val, found);
+            format!("{lead}--{name}{sep}{MASK}")
+        })
+        .into_owned();
+    // 3. redis-cli -a / mysql -p
+    if redis_word_re().is_match(&out) {
+        out = redis_auth_re()
+            .replace_all(&out, |c: &Captures| {
+                let (lead, space) = (&c[1], &c[2]);
+                let val = shell_val(c, 3);
+                if val.is_empty() {
+                    return c[0].to_string();
+                }
+                piece(val, found);
+                format!("{lead}-a{space}{MASK}")
+            })
+            .into_owned();
+    }
+    if mysql_word_re().is_match(&out) {
+        out = mysql_pass_re()
+            .replace_all(&out, |c: &Captures| {
+                let lead = &c[1];
+                let val = shell_val(c, 2);
+                if val.is_empty() {
+                    return c[0].to_string();
+                }
+                piece(val, found);
+                format!("{lead}-p{MASK}")
+            })
+            .into_owned();
+    }
+    // 4. URL userinfo 密码 scheme://user:pw@
+    out = userinfo_re()
+        .replace_all(&out, |c: &Captures| {
+            piece(&c[2], found);
+            format!("{}{MASK}{}", &c[1], &c[3])
+        })
+        .into_owned();
+    // 5. URL 敏感查询参数
+    any_url_re()
+        .replace_all(&out, |c: &Captures| mask_query(&c[0], found))
+        .into_owned()
+}
+
+/// exec shell 命令打码（纯函数、幂等）
+pub fn mask_shell_command(cmd: &str) -> String {
+    mask_shell_command_collect(cmd, &mut vec![])
+}
+
+/// exec shell 命令里的原文密值片段（长度 ≥ MIN_SECRET_LEN，长的在前，去重）
+pub fn shell_command_secrets(cmd: &str) -> Vec<String> {
+    let mut found = vec![];
+    mask_shell_command_collect(cmd, &mut found);
+    prepare(found)
+}
+
+/// exec 用例环境变量与命令行密值合并（用于 `-o` 落盘等按长到短替换）
+pub fn exec_secrets(headers: &[(String, String)], cmd: &str) -> Vec<String> {
+    let mut found = vec![];
+    for (k, v) in headers {
+        found.extend(mask_env_or_header(k, v).1);
+    }
+    mask_shell_command_collect(cmd, &mut found);
+    prepare(found)
+}
+
+fn mask_env_or_header(name: &str, value: &str) -> (String, Vec<String>) {
+    if is_sensitive_name(name) {
+        mask_header_value(name, value)
+    } else if !value.trim().is_empty() && is_sensitive_env_or_opt(name) {
+        let mut found = vec![];
+        piece(value, &mut found);
+        (MASK.to_string(), found)
+    } else {
+        (value.to_string(), vec![])
+    }
+}
+
 /// 头列表里的原文密值片段（按头名判定）：只留长度 ≥ MIN_SECRET_LEN 的，长的在前，可直接交给 [`replace_secrets`]
 pub fn header_secrets(headers: &[(String, String)]) -> Vec<String> {
     prepare(
@@ -237,19 +423,36 @@ fn header_check_name(expr: &str) -> Option<&str> {
 
 /// 按名字打码（头 / 参数 / 命令 / 头断言的实际值），收集原文密值
 fn mask_structure(c: &mut CaseReport, found: &mut Vec<String>) {
-    c.url = mask_query(&c.url, found);
+    let is_exec = c.protocol == crate::config::Protocol::Exec;
+    c.url = if is_exec {
+        mask_shell_command_collect(&c.url, found)
+    } else {
+        mask_query(&c.url, found)
+    };
     if let Some(cmd) = &mut c.curl {
-        *cmd = mask_command_collect(cmd, found);
+        *cmd = if is_exec {
+            mask_shell_command_collect(cmd, found)
+        } else {
+            mask_command_collect(cmd, found)
+        };
     }
     let mask_headers = |headers: &mut Vec<(String, String)>, found: &mut Vec<String>| {
         for (k, v) in headers.iter_mut() {
-            let (m, p) = mask_header_value(k, v);
+            let (m, p) = if is_exec {
+                mask_env_or_header(k, v)
+            } else {
+                mask_header_value(k, v)
+            };
             *v = m;
             found.extend(p);
         }
     };
     if let Some(r) = &mut c.request {
-        r.url = mask_query(&r.url, found);
+        r.url = if is_exec {
+            mask_shell_command_collect(&r.url, found)
+        } else {
+            mask_query(&r.url, found)
+        };
         mask_headers(&mut r.headers, found);
     }
     if let Some(r) = &mut c.response {
@@ -277,10 +480,12 @@ fn replace_in_case(c: &mut CaseReport, secrets: &[String]) {
     if let Some(req) = &mut c.request {
         r(&mut req.url);
         r(&mut req.body);
+        r(&mut req.cwd);
         req.headers.iter_mut().for_each(|(_, v)| r(v));
     }
     if let Some(resp) = &mut c.response {
         r(&mut resp.body);
+        r(&mut resp.stderr);
         resp.headers.iter_mut().for_each(|(_, v)| r(v));
         resp.frames.iter_mut().for_each(|f| r(&mut f.data));
     }
@@ -497,10 +702,98 @@ fn mask_body_check(t: &mut TestReport) {
     }
 }
 
+fn json_string_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r#""((?:[^"\\]|\\.)*)""#)
+}
+
+fn clipped_json_string_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    regex(&RE, r#"(实际 |期望 )"((?:[^"\\]|\\.)*)…$"#)
+}
+
+fn unescape_partial_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn mask_fields_in_detail(detail: &str) -> String {
+    let step1 = json_string_re()
+        .replace_all(detail, |c: &Captures| {
+            let Ok(inner) = serde_json::from_str::<String>(&c[0]) else {
+                return c[0].to_string();
+            };
+            let masked = mask_fields_in_text(&inner, false);
+            if masked == inner {
+                c[0].to_string()
+            } else {
+                serde_json::to_string(&masked).unwrap_or_else(|_| c[0].to_string())
+            }
+        })
+        .into_owned();
+    let step2 = clipped_json_string_re()
+        .replace(&step1, |c: &Captures| {
+            let inner = unescape_partial_json_str(&c[2]);
+            let masked = mask_fields_in_text(&inner, false);
+            if masked == inner {
+                c[0].to_string()
+            } else {
+                let encoded = serde_json::to_string(&masked).unwrap_or_default();
+                let body = encoded
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(&c[2]);
+                format!("{}\"{body}…", &c[1])
+            }
+        })
+        .into_owned();
+    mask_json_fields(&step2)
+}
+
+/// `stdout …` / `stderr …` 断言：实际值（原始文本）和 detail（JSON 转义字符串）按字段名打码
+fn mask_stream_check(t: &mut TestReport) {
+    if !(t.expr.starts_with("stdout ") || t.expr.starts_with("stderr ")) {
+        return;
+    }
+    if let Some(a) = &mut t.actual {
+        *a = mask_fields_in_text(a, false);
+    }
+    if let Some(d) = &mut t.detail {
+        *d = mask_fields_in_detail(d);
+    }
+}
+
 /// 单个用例的字段名打码（导出层的后半段；`--json-stream` 的 caseFinished 也用它）。
 /// 只做字段名打码，凭据的基础层打码由调用方保证已经做过
 pub fn mask_case_fields(c: &mut CaseReport) {
+    let is_exec = c.protocol == crate::config::Protocol::Exec;
+    if is_exec {
+        c.url = mask_json_fields(&c.url);
+    }
     if let Some(req) = &mut c.request {
+        if is_exec {
+            req.url = mask_json_fields(&req.url);
+        }
         let content_type = |part: &str| {
             req.headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("content-type") && v.to_lowercase().contains(part)
@@ -513,15 +806,23 @@ pub fn mask_case_fields(c: &mut CaseReport) {
         };
     }
     if let Some(cmd) = &mut c.curl {
-        *cmd = mask_fields_in_command(cmd);
+        *cmd = if is_exec {
+            mask_json_fields(cmd)
+        } else {
+            mask_fields_in_command(cmd)
+        };
     }
     if let Some(resp) = &mut c.response {
         resp.body = mask_fields_in_text(&resp.body, false);
+        resp.stderr = mask_fields_in_text(&resp.stderr, false);
         for f in &mut resp.frames {
             f.data = mask_fields_in_text(&f.data, false);
         }
     }
-    c.tests.iter_mut().for_each(mask_body_check);
+    for t in &mut c.tests {
+        mask_body_check(t);
+        mask_stream_check(t);
+    }
     c.logs.iter_mut().for_each(|l| *l = mask_fields_in_log(l));
 }
 
@@ -566,17 +867,32 @@ impl Masker {
     pub fn for_results(results: &[crate::runner::CaseResult]) -> Self {
         let mut found = vec![];
         for r in results {
-            mask_query(&r.url, &mut found);
+            let is_exec = r.protocol == crate::config::Protocol::Exec;
+            if is_exec {
+                mask_shell_command_collect(&r.url, &mut found);
+            } else {
+                mask_query(&r.url, &mut found);
+            }
             if let Some(cmd) = &r.curl_cmd {
-                mask_command_collect(cmd, &mut found);
+                if is_exec {
+                    mask_shell_command_collect(cmd, &mut found);
+                } else {
+                    mask_command_collect(cmd, &mut found);
+                }
             }
             if let Some(req) = &r.request {
-                mask_query(&req.url, &mut found);
-                found.extend(
-                    req.headers
-                        .iter()
-                        .flat_map(|(k, v)| mask_header_value(k, v).1),
-                );
+                if is_exec {
+                    mask_shell_command_collect(&req.url, &mut found);
+                } else {
+                    mask_query(&req.url, &mut found);
+                }
+                found.extend(req.headers.iter().flat_map(|(k, v)| {
+                    if is_exec {
+                        mask_env_or_header(k, v).1
+                    } else {
+                        mask_header_value(k, v).1
+                    }
+                }));
             }
             if let Some(resp) = &r.response_snapshot {
                 found.extend(
@@ -596,9 +912,29 @@ impl Masker {
         replace_secrets(&mask_command(cmd), &self.secrets)
     }
 
+    /// 按协议选择命令打码规则（exec 用 shell 打码，其余用 curl 打码），再替换密值
+    pub fn command_for(&self, protocol: crate::config::Protocol, cmd: &str) -> String {
+        let masked = if protocol == crate::config::Protocol::Exec {
+            mask_shell_command(cmd)
+        } else {
+            mask_command(cmd)
+        };
+        replace_secrets(&masked, &self.secrets)
+    }
+
     /// 结果表的地址列
     pub fn url(&self, url: &str) -> String {
         replace_secrets(&mask_url(url), &self.secrets)
+    }
+
+    /// 按协议选择地址/命令列打码规则，再替换密值
+    pub fn url_for(&self, protocol: crate::config::Protocol, url: &str) -> String {
+        let masked = if protocol == crate::config::Protocol::Exec {
+            mask_shell_command(url)
+        } else {
+            mask_url(url)
+        };
+        replace_secrets(&masked, &self.secrets)
     }
 
     /// 错误、检查表达式与失败详情等其余文字
@@ -1312,5 +1648,241 @@ mod tests {
         );
         // 短值、无关文本不动
         assert_eq!(m.text("期望 43，实际 42"), "期望 43，实际 42");
+    }
+
+    #[test]
+    fn shell_command() {
+        let cases = [
+            (
+                "PGPASSWORD=pg-secret-123 psql -h db.example.test",
+                "PGPASSWORD=**** psql -h db.example.test",
+            ),
+            (
+                "REDISCLI_AUTH='r3dis pass' redis-cli GET k",
+                "REDISCLI_AUTH=**** redis-cli GET k",
+            ),
+            (
+                "redis-cli -h 127.0.0.1 -p 6379 -a 'r3dis pass' GET k",
+                "redis-cli -h 127.0.0.1 -p 6379 -a **** GET k",
+            ),
+            (
+                "mysql -uroot -pMyPass123 -e 'select 1'",
+                "mysql -uroot -p**** -e 'select 1'",
+            ),
+            (
+                "tool --password=abc12345 --token xyz98765 --port 6379",
+                "tool --password=**** --token **** --port 6379",
+            ),
+            (
+                "redis-cli -u redis://:s3cret-pw@127.0.0.1:6379 PING",
+                "redis-cli -u redis://:****@127.0.0.1:6379 PING",
+            ),
+            (
+                r#"mongosh "mongodb://admin:p%40ss@db.example.test/x?authSource=admin""#,
+                r#"mongosh "mongodb://admin:****@db.example.test/x?authSource=admin""#,
+            ),
+            (
+                "echo hello --port 1 FOO=bar -a x",
+                "echo hello --port 1 FOO=bar -a x",
+            ),
+            ("ssh -p 2222 host", "ssh -p 2222 host"),
+            (
+                "redis-cli -asecret123 GET k",
+                "redis-cli -a**** GET k",
+            ),
+            (
+                "mariadb -uroot -pmaria123 -e 'select 1'",
+                "mariadb -uroot -p**** -e 'select 1'",
+            ),
+            (
+                "mysqldump -uroot -p 'not_pw' db",
+                "mysqldump -uroot -p 'not_pw' db",
+            ),
+            (
+                "tool --requirepass s3cret --auth=tok123 --pass mypass",
+                "tool --requirepass **** --auth=**** --pass ****",
+            ),
+            (
+                r#"curl "https://example.test/x?token=qtok1234&page=1""#,
+                r#"curl "https://example.test/x?token=****&page=1""#,
+            ),
+            (
+                "echo ok;PGPASSWORD=s1 && API_TOKEN=\"s 2\" | SECRET_KEY=s3",
+                "echo ok;PGPASSWORD=**** && API_TOKEN=**** | SECRET_KEY=****",
+            ),
+        ];
+        for (input, want) in cases {
+            let got = mask_shell_command(input);
+            assert_eq!(got, want, "input: {input}");
+            assert_eq!(mask_shell_command(&got), got, "idempotent: {input}");
+        }
+        assert_eq!(
+            shell_command_secrets("tool --password=abc12345 --token xyz98765 --port 6379"),
+            vec!["abc12345".to_string(), "xyz98765".to_string()]
+        );
+        assert_eq!(
+            shell_command_secrets(
+                "PGPASSWORD=short redis-cli -a 'long-secret-123' --token=longer-secret-1234 --password=long-secret-123"
+            ),
+            vec![
+                "longer-secret-1234".to_string(),
+                "long-secret-123".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_stderr_and_checks_are_masked() {
+        let mut c = case("exec");
+        c.protocol = crate::config::Protocol::Exec;
+        c.method = "EXEC".into();
+        c.url = "redis-cli -a lit-pass-0123456789 GET k".into();
+        c.curl = Some(
+            "cd '/tmp' && API_TOKEN='env-tok-0123456789' sh -c 'redis-cli -a lit-pass-0123456789 GET k'"
+                .into(),
+        );
+        c.request = Some(RequestSnapshot {
+            method: "EXEC".into(),
+            url: c.url.clone(),
+            headers: vec![("API_TOKEN".into(), "env-tok-0123456789".into())],
+            body: String::new(),
+            truncated: false,
+            cwd: "/tmp".into(),
+        });
+        let mut resp = response(&[], r#"{"password":"json-pw-0123456789","n":1}"#);
+        resp.stderr = r#"err env-tok-0123456789 lit-pass-0123456789 {"token":"json-tok-0123456789"}"#.into();
+        c.response = Some(resp);
+        c.tests = vec![
+            TestReport {
+                expr: "stdout contains \"nomatch\"".into(),
+                pass: false,
+                detail: Some(
+                    r#"期望包含 "nomatch"，实际 "{\"password\":\"json-pw-0123456789\",\"n\":1}""#
+                        .into(),
+                ),
+                actual: Some(r#"{"password":"json-pw-0123456789","n":1}"#.into()),
+            },
+            TestReport {
+                expr: "stderr = \"x\"".into(),
+                pass: false,
+                detail: Some(
+                    r#"期望 "x"，实际 "{\"secret\":\"sec-0123456789\"}""#.into(),
+                ),
+                actual: Some(r#"{"secret":"sec-0123456789"}"#.into()),
+            },
+        ];
+
+        // 基础层：命令与 env 里的密值在 stderr 里替换掉，字段名不动
+        let mut base = report(vec![c.clone()]);
+        mask_report(&mut base);
+        let bc = &base.results[0];
+        assert_eq!(bc.url, "redis-cli -a **** GET k");
+        assert_eq!(
+            bc.response.as_ref().unwrap().stderr,
+            r#"err **** **** {"token":"json-tok-0123456789"}"#
+        );
+
+        // 导出层：stderr 和 stdout/stderr 断言的 actual/detail 按字段名打码
+        let mut exp_resp = response(&[], r#"{"password":"json-pw-0123456789","n":1}"#);
+        exp_resp.stderr = r#"{"token":"json-tok-0123456789"}"#.into();
+        c.response = Some(exp_resp);
+        let exported = mask_for_export(&report(vec![c.clone()]));
+        let ec = &exported.results[0];
+        assert_eq!(
+            ec.response.as_ref().unwrap().stderr,
+            r#"{"token":"****"}"#
+        );
+        assert_eq!(
+            ec.tests[0].actual.as_deref(),
+            Some(r#"{"password":"****","n":1}"#)
+        );
+        assert_eq!(
+            ec.tests[0].detail.as_deref(),
+            Some(r#"期望包含 "nomatch"，实际 "{\"password\":\"****\",\"n\":1}""#)
+        );
+        assert_eq!(
+            ec.tests[1].actual.as_deref(),
+            Some(r#"{"secret":"****"}"#)
+        );
+        assert_eq!(
+            ec.tests[1].detail.as_deref(),
+            Some(r#"期望 "x"，实际 "{\"secret\":\"****\"}""#)
+        );
+
+        // 事件流 CaseFinished 同样对 stderr 字段名打码
+        let Some(RunEvent::CaseFinished { result }) =
+            mask_event_fields(&RunEvent::CaseFinished { result: c })
+        else {
+            panic!("caseFinished 应打码");
+        };
+        assert_eq!(
+            result.response.as_ref().unwrap().stderr,
+            r#"{"token":"****"}"#
+        );
+
+        // 超过 120 字符被 show() 截断成 … 的 stdout 失败 detail 也打码
+        let mut clipped = case("clipped");
+        clipped.tests = vec![TestReport {
+            expr: "stdout contains \"nomatch\"".into(),
+            pass: false,
+            detail: Some(format!(
+                "期望包含 \"nomatch\"，实际 \"{{\\\"password\\\":\\\"json-pw-0123456789\\\",\\\"pad\\\":\\\"{}…",
+                "x".repeat(80)
+            )),
+            actual: Some(format!(
+                r#"{{"password":"json-pw-0123456789","pad":"{}…"#,
+                "x".repeat(80)
+            )),
+        }];
+        let clipped_out = mask_for_export(&report(vec![clipped]));
+        let ct = &clipped_out.results[0].tests[0];
+        assert!(
+            !ct.actual.as_deref().unwrap().contains("json-pw-0123456789")
+                && ct.actual.as_deref().unwrap().contains(r#""password":"****""#),
+            "{ct:?}"
+        );
+        assert!(
+            !ct.detail.as_deref().unwrap().contains("json-pw-0123456789")
+                && ct.detail.as_deref().unwrap().contains(r#"\"password\":\"****\""#),
+            "{ct:?}"
+        );
+
+        // 终端 Masker 对 exec 收集命令与 env 密值并用 command_for / url_for 打码
+        use crate::runner::CaseResult;
+        let mut ex = CaseResult::placeholder("collections/ex/01.json", "exec", None);
+        ex.protocol = crate::config::Protocol::Exec;
+        ex.method = "EXEC".into();
+        ex.url = "redis-cli -a lit-pass-0123456789; echo $API_TOKEN".into();
+        ex.curl_cmd = Some(
+            "cd '/tmp' && API_TOKEN='env-tok-0123456789' sh -c 'redis-cli -a lit-pass-0123456789; echo $API_TOKEN'"
+                .into(),
+        );
+        ex.request = Some(RequestSnapshot {
+            method: "EXEC".into(),
+            url: ex.url.clone(),
+            headers: vec![("API_TOKEN".into(), "env-tok-0123456789".into())],
+            body: String::new(),
+            truncated: false,
+            cwd: "/tmp".into(),
+        });
+        let m = Masker::for_results(&[ex]);
+        assert_eq!(
+            m.url_for(
+                crate::config::Protocol::Exec,
+                "redis-cli -a lit-pass-0123456789; echo $API_TOKEN"
+            ),
+            "redis-cli -a ****; echo $API_TOKEN"
+        );
+        assert_eq!(
+            m.command_for(
+                crate::config::Protocol::Exec,
+                "cd '/tmp' && API_TOKEN='env-tok-0123456789' sh -c 'redis-cli -a lit-pass-0123456789'"
+            ),
+            "cd '/tmp' && API_TOKEN=**** sh -c 'redis-cli -a ****'"
+        );
+        assert_eq!(
+            m.text("env-tok-0123456789 lit-pass-0123456789"),
+            "**** ****"
+        );
     }
 }
