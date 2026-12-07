@@ -1,0 +1,23 @@
+---
+title: Unix 子进程设独立进程组时父进程必须转发中断且保留 SIG_IGN
+date: 2026-12-07
+tags: [process, signal, process-group, sig-ign, exec]
+files: ["crates/codebaby-core/src/engine/exec.rs", "crates/codebaby-core/src/interrupt.rs", "crates/codebaby-cli/src/main.rs"]
+applies_when: ["Unix 子进程使用 process_group(0) 隔离", "在 CLI 或核心层安装 SIGINT/SIGTERM/SIGHUP 信号处理器", "超时或取消后清理子进程组"]
+rules: [R-9076]
+---
+
+## 原以为 → 实际
+
+- 原以为在 Unix 上对子进程设置 `process_group(0)` 就能通过 `kill(-pgid, SIGKILL)` 隔离清理孙进程。实际 `process_group(0)` 会让子进程脱离终端的前台进程组，终端按下 Ctrl-C 时 `SIGINT` 只发给前台进程组，`codebaby` 自身被默认处理杀掉后，子进程和孙进程收不到信号也失去了超时监控，变成孤儿继续执行完副作用（例如 `sleep` 后的写操作）。
+- 原以为父进程直接用 `sigaction` 接管 `SIGINT`、`SIGTERM`、`SIGHUP` 就能解决 Ctrl-C 取消。实际这会覆盖从父 shell 继承的 `SIG_IGN`：例如 `nohup codebaby run` 依赖 `SIGHUP` 为 `SIG_IGN`，非交互脚本里 `codebaby run &` 会将 `SIGINT` 设为 `SIG_IGN`。盲目安装处理器会把本该忽略的信号当作中断取消任务。
+
+## 做法
+
+- **CLI 接管并转发取消**：在启动会运行独立进程组子进程的 CLI 入口（`run`、`workflow`、`verify`、`send`）安装中断处理器，触发共享 `CancelToken`，由执行引擎结束整个进程组；按 `128 + 信号号` 返回退出码，第二次收到信号直接 `_exit(128 + sig)`。
+- **保留 `SIG_IGN` 与信号安全**：安装每个信号前先调用 `libc::sigaction(sig, null, &mut old)`，若 `old.sa_sigaction == libc::SIG_IGN` 则跳过不装。处理函数内只做原子写与 `write(2)` 写自管道 1 字节；自管道两端必须设 `FD_CLOEXEC`，防止内部 fd 泄露进子进程。
+- **先杀进程组再回收**：Unix 上对已回收 pid 发 `kill(-pgid, SIGKILL)` 存在组号被复用的理论风险。收尾阶段先用 `waitid(P_PID, pid, WEXITED|WNOHANG|WNOWAIT)` 只探查退出状态、不回收僵尸，等所有 `kill(-pgid, SIGKILL)` 完成之后再 `child.wait()`。
+
+## 证据
+
+`.dev-ce-sdd/exec-vnc-cli/task-3-review.md`、`.dev-ce-sdd/exec-vnc-cli/task-3-report.md`；`crates/codebaby-core/src/engine/exec.rs`（`shell`、`kill_tree`、`has_exited`）与 `crates/codebaby-core/src/interrupt.rs`（`ignored`、`install`、`on_signal`）。

@@ -14,6 +14,14 @@
 
 - R-8a08 新增或改动报告、导出、终端、`-o` 落盘、history 的输出字段时，每个会带出请求、响应或变量内容的出口都要经过 mask.rs 的打码，不能只改已知的那一处；落盘前先对内容整体脱敏，再做凭据替换。来源：docs/compound/solutions/report/2026-12-06-redaction-exits.md · 2026-12-06
 
+## 协议
+
+- R-d3bd 新增或调整协议时，一并检查所有非穷尽的协议判断（用状态码推算是否有响应、按原始 JSON 字段改写旧写法，以及表单保存时协议分支后的共享字段写回），不要只补穷尽 match。来源：docs/compound/solutions/protocol/2026-12-07-add-protocol-checklist.md · 2026-12-07
+
+## 进程与信号
+
+- R-9076 Unix 子进程设独立进程组时，调用它的 CLI 入口必须接管中断信号并取消进程组；安装信号处理器前先查旧处理方式，保持已被忽略的信号（SIG_IGN）不被覆盖。来源：docs/compound/solutions/process/2026-12-07-process-group-and-sig-ign.md · 2026-12-07
+
 ## Web
 
 - R-343a Web 的文字、占位文字、testId 和 css，在行内容器里必须按页面脚本命中的元素选目标，不能改成按无障碍角色筛选；查找根既不是元素也不是文档时先升到父元素，元素根自己满足条件时选择器结果要包含它。来源：docs/compound/solutions/web/2026-12-02-within-dom-not-role.md · 2026-12-02
