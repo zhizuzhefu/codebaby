@@ -100,9 +100,9 @@ CLI_BINARIES=()
 for t in "${TARGETS[@]}"; do
   if [[ "$USE_RAMREMOTE" == "1" ]]; then
     echo "==> cargo ramremote build --release ($t · $EXECUTABLE)"
-    cargo ramremote build --target "$t" --bin "$EXECUTABLE" --output "$TARGET_DIR/$t/release/$EXECUTABLE"
+    cargo ramremote build --target "$t" --bin "$EXECUTABLE" --output "$TARGET_DIR/$t/release/$EXECUTABLE" -- --release --locked -p "$EXECUTABLE" --bin "$EXECUTABLE"
     echo "==> cargo ramremote build --release ($t · $CLI)"
-    cargo ramremote build --target "$t" --bin "$CLI" --output "$TARGET_DIR/$t/release/$CLI"
+    cargo ramremote build --target "$t" --bin "$CLI" --output "$TARGET_DIR/$t/release/$CLI" -- --release --locked -p "$CLI" --bin "$CLI"
   else
     echo "==> cargo build --release ($t)"
     nice -n 10 cargo build --release --locked -p codebaby-desktop -p codebaby --target "$t"
