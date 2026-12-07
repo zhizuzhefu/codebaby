@@ -260,6 +260,10 @@ fn main() -> ExitCode {
             json,
         } => cmd_history(limit, json),
     };
+    // 被 Ctrl-C / SIGTERM 取消：用 shell 惯例的 130，不按用例结果算
+    if codebaby_core::interrupt::fired() {
+        return ExitCode::from(codebaby_core::interrupt::INTERRUPTED_EXIT_CODE);
+    }
     ExitCode::from(code)
 }
 
@@ -284,7 +288,12 @@ fn cmd_run(
     if let Err(e) = check_report_format(fmt) {
         return err(e);
     }
-    let mut spec = req.to_spec(std::path::Path::new("."), run_source(), false, None);
+    let mut spec = req.to_spec(
+        std::path::Path::new("."),
+        run_source(),
+        false,
+        interrupt_cancel(),
+    );
     spec.record_history = !no_history;
     // --failed 且历史里没有失败：没有要重跑的，属于好消息，不当错误
     if req.failed {
@@ -350,7 +359,7 @@ fn cmd_workflow(a: WorkflowArgs) -> u8 {
         send_mode: false,
         source: run_source().into(),
         record_history: !a.no_history,
-        cancel: None,
+        cancel: interrupt_cancel(),
         artifacts: None,
         skip_needs: a.no_needs,
         base: None,
@@ -483,7 +492,7 @@ fn cmd_verify(
         send_mode: false,
         source: run_source().into(),
         record_history: !no_history,
-        cancel: None,
+        cancel: interrupt_cancel(),
     };
     let is_term = fmt == "term" && !json_stream;
     let outcome = verify::run(&spec, run_hook(json_stream, is_term), |phase| {
@@ -548,6 +557,16 @@ fn print_suggestions(status: &str, body: &str, is_bad: bool) {
     }
 }
 
+/// 执行用例的命令（run / workflow / verify / send）接住 Ctrl-C、SIGTERM、SIGHUP：
+/// 先取消运行（exec 命令在自己的进程组里收不到终端的 Ctrl-C，由引擎结束整个进程组），
+/// 2 秒内没收尾就直接以 130 退出；再按一次 Ctrl-C 立即退出
+fn interrupt_cancel() -> Option<runner::CancelToken> {
+    codebaby_core::interrupt::install(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(codebaby_core::interrupt::INTERRUPTED_EXIT_CODE.into());
+    })
+}
+
 fn cmd_send(
     case: &str,
     env: Option<&str>,
@@ -559,7 +578,13 @@ fn cmd_send(
     if !path.exists() {
         return err(format!("用例不存在 {case}"));
     }
-    let mut spec = session::send_spec(path, case, env.map(String::from), run_source(), None);
+    let mut spec = session::send_spec(
+        path,
+        case,
+        env.map(String::from),
+        run_source(),
+        interrupt_cancel(),
+    );
     spec.opts.headed = headed;
     let out = match session::run(&spec, None, |_, _, _| {}) {
         Ok(o) => o,

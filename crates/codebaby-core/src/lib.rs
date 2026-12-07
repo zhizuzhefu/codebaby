@@ -18,6 +18,7 @@ pub mod hint;
 pub mod history;
 pub mod importer;
 pub mod inspect;
+pub mod interrupt;
 pub mod mask;
 pub mod protocols;
 pub mod proxy_setting;

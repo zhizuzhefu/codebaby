@@ -341,6 +341,15 @@ mod run {
         assert!(c["response"].is_null(), "超时不写响应快照：{c:#}");
         std::thread::sleep(Duration::from_secs(3));
         assert!(!f.marker().exists(), "孙进程没有被结束");
+
+        // 对照：同一形状、不超时，孙进程会创建 marker（证明 touch 写法有效）
+        f.case(
+            "01-slow.json",
+            r#"{"exec":{"run":"(sleep 1; touch '{{marker}}') & sleep 2","timeout":"10s"}}"#,
+        );
+        let (r, _) = f.report(&["run", "collections/ex", "--report", "json"]);
+        assert_eq!(find(&r, "01-slow.json")["passed"], true, "{r:#}");
+        assert!(f.marker().exists(), "对照：不超时时 marker 应被创建");
     }
 
     #[test]
@@ -455,6 +464,72 @@ mod run {
             )
         );
         assert!(c["error"].is_null(), "{c:#}");
+
+        // 对照：去掉 --dry-run 真正执行，marker 被创建（证明 touch 写法有效）
+        let out = f.cli(&["run", "collections/ex"]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(marker.exists(), "对照：真正执行时 marker 应被创建");
+    }
+
+    /// 在 codebaby 自己的进程组里起 `run`（模拟终端前台进程组）
+    fn spawn_run(f: &Fixture) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        Command::new(BIN)
+            .args(["run", "collections/ex"])
+            .current_dir(f.root.path())
+            .env("CODEBABY_HOME", f.home.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_with_deadline(
+        child: &mut std::process::Child,
+        max: Duration,
+    ) -> std::process::ExitStatus {
+        let started = Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                return st;
+            }
+            if started.elapsed() > max {
+                let _ = child.kill();
+                panic!("codebaby {max:?} 内没有退出");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 终端 Ctrl-C（SIGINT 发给 codebaby 所在的前台进程组）：exec 命令在自己的进程组里收不到，
+    /// 由 codebaby 取消运行、结束命令的整个进程组，命令的副作用不会发生
+    #[test]
+    fn interrupt_kills_command_group() {
+        let f = Fixture::new();
+        f.case(
+            "01-slow.json",
+            r#"{"exec":{"run":"sleep 4; touch '{{marker}}'","timeout":"30s"}}"#,
+        );
+        let mut child = spawn_run(&f);
+        std::thread::sleep(Duration::from_secs(1));
+        let pgid = child.id();
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("kill -INT -- -{pgid}"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let st = wait_with_deadline(&mut child, Duration::from_secs(3));
+        assert_eq!(st.code(), Some(130), "{st:?}");
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(!f.marker().exists(), "Ctrl-C 后命令仍在运行");
+
+        // 对照：不发信号时命令跑完，marker 被创建
+        let mut child = spawn_run(&f);
+        let st = wait_with_deadline(&mut child, Duration::from_secs(10));
+        assert_eq!(st.code(), Some(0), "{st:?}");
+        assert!(f.marker().exists(), "对照：不中断时 marker 应被创建");
     }
 
     #[test]

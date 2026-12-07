@@ -154,7 +154,8 @@ fn shell(run: &str) -> Command {
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        // process_group(0) 后进程组号就是子进程 pid
+        // process_group(0) 后进程组号就是子进程 pid；run() 在发信号之后才回收子进程，
+        // 所以这里的 pid 还没被回收，进程组号不会被别的进程复用
         let pgid = child.id() as libc::pid_t;
         // SAFETY: 只发信号，不涉及内存；pgid 是本函数起的进程组
         unsafe {
@@ -165,6 +166,42 @@ fn kill_tree(child: &mut Child) {
     {
         let _ = child.kill();
     }
+}
+
+/// 子进程是否已退出（Unix 用 WNOWAIT 只查看不回收：在 wait 之前 pid 与进程组号都不会被复用）
+#[cfg(unix)]
+fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+    let pid = child.id() as libc::id_t;
+    loop {
+        // SAFETY: info 是零初始化的 siginfo_t，waitid 只写入它
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        // WNOHANG 且没有状态变化时 si_pid 为 0
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let got = unsafe { info.si_pid() };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let got = info.si_pid;
+        return Ok(got != 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
 }
 
 fn exit_code(status: &ExitStatus) -> Option<i32> {
@@ -203,10 +240,11 @@ pub fn run(req: &ExecRequest) -> std::io::Result<ExecOutput> {
 
     let deadline = started.checked_add(req.timeout);
     let (mut timed_out, mut cancelled) = (false, false);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {}
+    // 子进程退出后先不回收（僵尸进程仍占着 pid），收尾阶段对 -pgid 发信号才不会落到被复用的进程组上
+    loop {
+        match has_exited(&mut child) {
+            Ok(true) => break,
+            Ok(false) => {}
             Err(e) => {
                 kill_tree(&mut child);
                 let _ = child.wait();
@@ -220,10 +258,10 @@ pub fn run(req: &ExecRequest) -> std::io::Result<ExecOutput> {
         }
         if cancelled || timed_out {
             kill_tree(&mut child);
-            break child.wait()?;
+            break;
         }
         std::thread::sleep(POLL);
-    };
+    }
 
     // 命令结束后管道还没关：后台孙进程拿着它，结束整个进程组再收尾
     let grace = Duration::from_millis(EXEC_DRAIN_GRACE_MS);
@@ -232,6 +270,8 @@ pub fn run(req: &ExecRequest) -> std::io::Result<ExecOutput> {
         // 逃出进程组的进程仍拿着管道时不再等，读线程随管道关闭自行退出
         wait_drained(&shared, Instant::now() + grace);
     }
+    // 到这里才回收子进程
+    let status = child.wait()?;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let (lock, _) = &*shared;
@@ -349,6 +389,24 @@ mod tests {
         assert!(out.timed_out);
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!marker.exists(), "孙进程没有被结束");
+
+        // 对照：同一形状的命令不超时，孙进程确实会创建 marker（证明上面的 touch 写法有效）
+        let out = run(&ExecRequest {
+            run: format!("(sleep 0.2; touch '{}') & sleep 1", marker.display()),
+            ..req("", Duration::from_secs(5))
+        })
+        .unwrap();
+        assert!(!out.timed_out);
+        assert_eq!(out.exit, Some(0));
+        assert!(marker.exists(), "对照：不超时时 marker 应被创建");
+    }
+
+    /// 后台进程拿着管道、命令先退出：收尾时结束进程组，退出码取命令自己的
+    #[test]
+    fn drain_kill_keeps_command_exit_code() {
+        let out = run(&req("sleep 30 & exit 4", Duration::from_secs(10))).unwrap();
+        assert_eq!(out.exit, Some(4));
+        assert!(!out.timed_out && !out.cancelled);
     }
 
     #[test]
