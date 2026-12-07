@@ -17,35 +17,35 @@
     "skip": { "type": "boolean", "default": false, "description": "跳过该用例" },
     "request": {
       "$ref": "#/definitions/request",
-      "description": "HTTP 请求：method + url 必填，其余可选。request / grpc / ws 三选一，决定这个用例的协议"
+      "description": "HTTP 请求：method + url 必填，其余可选。request / grpc / ws / web / android / desktop / vnc / exec 只能写一个，决定这个用例的协议"
     },
     "grpc": {
       "$ref": "#/definitions/grpc",
-      "description": "gRPC 调用（与 request / ws 三选一）。expect.status 写 gRPC 状态（\"OK\" / \"NOT_FOUND\" 或 0–16），expect.headers 是响应元数据，expect.body 是响应消息（服务端流 / 双向流时是消息数组）"
+      "description": "gRPC 调用（与其他协议的键互斥，一个用例写一种）。expect.status 写 gRPC 状态（\"OK\" / \"NOT_FOUND\" 或 0–16），expect.headers 是响应元数据，expect.body 是响应消息（服务端流 / 双向流时是消息数组）"
     },
     "ws": {
       "$ref": "#/definitions/ws",
-      "description": "WebSocket 对话（与 request / grpc 三选一）。expect.status 是握手状态（成功 101），expect.body 是收到的全部消息数组；对话过程写在 steps"
+      "description": "WebSocket 对话（与其他协议的键互斥，一个用例写一种）。expect.status 是握手状态（成功 101），expect.body 是收到的全部消息数组；对话过程写在 steps"
     },
     "web": {
       "$ref": "#/definitions/web",
-      "description": "Web 界面验收（与 request / grpc / ws / android / desktop / vnc 七选一）：用本机 Chrome / Edge 打开页面按步骤操作，每一步截图留证。expect.status 是页面的 HTTP 状态，expect.body 是结束时的 {url, title}"
+      "description": "Web 界面验收（与其他协议的键互斥，一个用例写一种）：用本机 Chrome / Edge 打开页面按步骤操作，每一步截图留证。expect.status 是页面的 HTTP 状态，expect.body 是结束时的 {url, title}"
     },
     "android": {
       "$ref": "#/definitions/android",
-      "description": "Android 应用验收（七选一）：adb + uiautomator 启动应用按步骤操作，每一步截图留证。expect.body 是结束时的 {package, activity}"
+      "description": "Android 应用验收（与其他协议的键互斥，一个用例写一种）：adb + uiautomator 启动应用按步骤操作，每一步截图留证。expect.body 是结束时的 {package, activity}"
     },
     "desktop": {
       "$ref": "#/definitions/desktop",
-      "description": "Mac 桌面应用验收（七选一）：agent-desktop 通过系统无障碍树启动 / 接管应用按步骤操作，每一步截图留证。expect.body 是结束时的 {app, window}"
+      "description": "Mac 桌面应用验收（与其他协议的键互斥，一个用例写一种）：agent-desktop 通过系统无障碍树启动 / 接管应用按步骤操作，每一步截图留证。expect.body 是结束时的 {app, window}"
     },
     "vnc": {
       "$ref": "#/definitions/vnc",
-      "description": "远程桌面验收（与 request / grpc / ws / web / android / desktop 七选一）：经 VNC（RFB）连上任意开了屏幕共享 / VNC 的机器，按屏幕上看到的文字（ocr）定位、用键鼠操作，每一步截图留证。expect.body 是结束时的 {host, desktop}"
+      "description": "远程桌面验收（与其他协议的键互斥，一个用例写一种）：经 VNC（RFB）连上任意开了屏幕共享 / VNC 的机器，按屏幕上看到的文字（ocr）定位、用键鼠操作，每一步截图留证。expect.body 是结束时的 {host, desktop}"
     },
     "exec": {
       "$ref": "#/definitions/exec",
-      "description": "本机命令（与 request / grpc / ws / web / android / desktop / vnc 互斥，一个用例写一种）：用 shell 在本机执行一整行命令（类 Unix /bin/sh -c，Windows cmd /C），退出码 / 标准输出 / 标准错误当作响应，可用 expect.exitCode / stdout / stderr 断言。会在本机执行，只运行你信任的项目，详见 guide exec 主题"
+      "description": "本机命令（与其他协议的键互斥，一个用例写一种）：用 shell 在本机执行一整行命令（类 Unix /bin/sh -c，Windows cmd /C），退出码 / 标准输出 / 标准错误当作响应，可用 expect.exitCode / stdout / stderr 断言。会在本机执行，只运行你信任的项目，详见 guide exec 主题"
     },
     "regions": {
       "type": "object",

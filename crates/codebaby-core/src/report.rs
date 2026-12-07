@@ -85,6 +85,7 @@ impl CaseReport {
                     | crate::config::Protocol::Web
                     | crate::config::Protocol::Android
                     | crate::config::Protocol::Desktop
+                    | crate::config::Protocol::Exec
             ) {
                 r.status_text()
             } else {
@@ -858,6 +859,37 @@ mod tests {
         assert!(report.failure_text().contains("无法完成: 校验未通过"));
         let clean = RunReport::from_cases(vec![case("ok", "http://h/ok", true)], None);
         assert!(clean.failure_text().is_empty());
+    }
+
+    #[test]
+    fn exec_status_column_shows_exit_code() {
+        use crate::config::Protocol;
+        use crate::runner::{status_is_bad, status_text};
+        assert_eq!(status_text(Protocol::Exec, 0, true), "0");
+        assert_eq!(status_text(Protocol::Exec, 3, true), "3");
+        assert_eq!(status_text(Protocol::Exec, 0, false), "-");
+        assert!(!status_is_bad(Protocol::Exec, 0, true));
+        assert!(status_is_bad(Protocol::Exec, 3, true));
+        assert!(status_is_bad(Protocol::Exec, 0, false));
+        // 报告里退出码 0 也有状态文字（桌面端据此判断「拿到了响应」）
+        let mut ok = CaseResult::placeholder("collections/ex/01-a.json", "a", None);
+        ok.protocol = Protocol::Exec;
+        ok.response_snapshot = Some(ResponseSnapshot {
+            status: 0,
+            headers: vec![],
+            body: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: false,
+            size: 0,
+            protocol: Protocol::Exec,
+            frames: vec![],
+            evidence: None,
+        });
+        assert_eq!(CaseReport::from_result(&ok, false).status_text, "0");
+        let mut bad = ok.clone();
+        bad.status = 3;
+        assert_eq!(CaseReport::from_result(&bad, false).status_text, "3");
     }
 
     #[test]
