@@ -116,9 +116,15 @@ if [[ "$VERSION" != "$CURRENT" ]]; then
   git push -q origin main
 fi
 
-echo "==> 测试与 clippy"
-nice -n 10 cargo test --workspace --locked
-nice -n 10 cargo clippy --workspace --all-targets --locked -- -D warnings
+if [[ "${CARGO:-}" == "cargo" ]] || ! command -v cargo-ramremote >/dev/null 2>&1; then
+  CARGO_CMD=(cargo)
+else
+  CARGO_CMD=(cargo ramremote)
+fi
+
+echo "==> 测试与 clippy（${CARGO_CMD[*]}）"
+nice -n 10 "${CARGO_CMD[@]}" test --workspace --locked
+nice -n 10 "${CARGO_CMD[@]}" clippy --workspace --all-targets --locked -- -D warnings
 
 echo "==> 构建 DMG（签名 + 公证，几分钟）"
 scripts/build-mac-release.sh

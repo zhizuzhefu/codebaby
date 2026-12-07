@@ -82,17 +82,31 @@ case "$ARCH" in
   x86_64) TARGETS=(x86_64-apple-darwin) ;;
   *) echo "✘ MAC_ARCH 只能是 universal / arm64 / x86_64" >&2; exit 2 ;;
 esac
-INSTALLED_TARGETS=$(rustup target list --installed)
-for t in "${TARGETS[@]}"; do
-  grep -qx "$t" <<<"$INSTALLED_TARGETS" || rustup target add "$t"
-done
+USE_RAMREMOTE=0
+if [[ "${CARGO:-}" != "cargo" ]] && command -v cargo-ramremote >/dev/null 2>&1; then
+  USE_RAMREMOTE=1
+fi
+
+if [[ "$USE_RAMREMOTE" != "1" ]]; then
+  INSTALLED_TARGETS=$(rustup target list --installed)
+  for t in "${TARGETS[@]}"; do
+    grep -qx "$t" <<<"$INSTALLED_TARGETS" || rustup target add "$t"
+  done
+fi
 
 export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
 BINARIES=()
 CLI_BINARIES=()
 for t in "${TARGETS[@]}"; do
-  echo "==> cargo build --release ($t)"
-  nice -n 10 cargo build --release --locked -p codebaby-desktop -p codebaby --target "$t"
+  if [[ "$USE_RAMREMOTE" == "1" ]]; then
+    echo "==> cargo ramremote build --release ($t · $EXECUTABLE)"
+    cargo ramremote build --target "$t" --bin "$EXECUTABLE" --output "$TARGET_DIR/$t/release/$EXECUTABLE"
+    echo "==> cargo ramremote build --release ($t · $CLI)"
+    cargo ramremote build --target "$t" --bin "$CLI" --output "$TARGET_DIR/$t/release/$CLI"
+  else
+    echo "==> cargo build --release ($t)"
+    nice -n 10 cargo build --release --locked -p codebaby-desktop -p codebaby --target "$t"
+  fi
   BINARIES+=("$TARGET_DIR/$t/release/$EXECUTABLE")
   CLI_BINARIES+=("$TARGET_DIR/$t/release/$CLI")
 done
