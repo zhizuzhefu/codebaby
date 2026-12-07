@@ -81,6 +81,8 @@ struct Shown {
     error: Option<String>,
     headers: Vec<(String, String)>,
     body: Option<String>,
+    /// exec 用例的标准错误（其他协议为空）
+    stderr: String,
     /// 响应体是 JSON 时的格式化文本（展示与复制共用，只计算一次）
     body_pretty: Option<String>,
     body_truncated: bool,
@@ -110,6 +112,8 @@ pub struct ResponsePanel {
     field_filter: Entity<InputState>,
     tab: RespTab,
     body: Entity<EditorState>,
+    /// exec 用例的标准错误（只读文本）
+    stderr: Entity<EditorState>,
     /// 响应体按原始文本展示（默认 JSON 格式化）
     raw_body: bool,
     /// 项目根：界面用例的截图路径相对它
@@ -145,6 +149,11 @@ impl ResponsePanel {
                 .line_number(true)
                 .soft_wrap(true)
         });
+        let stderr = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(true)
+        });
         let field_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("筛选字段路径 / 值")
@@ -161,6 +170,7 @@ impl ResponsePanel {
             field_filter,
             tab: RespTab::Body,
             body,
+            stderr,
             raw_body: false,
             root: None,
             steps_scroll: ScrollHandle::new(),
@@ -216,6 +226,7 @@ impl ResponsePanel {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = None;
         self.body.update(cx, |s, cx| s.set_value("", window, cx));
+        self.stderr.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -248,6 +259,7 @@ impl ResponsePanel {
             error: r.error.clone(),
             headers: resp.map(|x| x.headers.clone()).unwrap_or_default(),
             body: resp.map(|x| x.body.clone()),
+            stderr: resp.map(|x| x.stderr.clone()).unwrap_or_default(),
             body_pretty: None,
             body_truncated: false,
             raw: r.raw_body.clone(),
@@ -333,6 +345,7 @@ impl ResponsePanel {
             error: r.error.clone(),
             headers: snap.map(|s| s.headers.clone()).unwrap_or_default(),
             body: snap.map(|s| s.body.clone()),
+            stderr: snap.map(|s| s.stderr.clone()).unwrap_or_default(),
             body_pretty: None,
             body_truncated: snap.is_some_and(|s| s.truncated),
             raw: None,
@@ -387,9 +400,12 @@ impl ResponsePanel {
                 RespTab::Body
             };
         }
+        let stderr = shown.stderr.clone();
         self.shown = Some(shown);
         let text = self.body_text().unwrap_or_default();
         self.body.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.stderr
+            .update(cx, |s, cx| s.set_value(stderr, window, cx));
         cx.notify();
     }
 
@@ -1088,6 +1104,11 @@ impl ResponsePanel {
                                 ),
                             )
                         })
+                        .when(s.protocol == Protocol::Exec, |this| {
+                            // exec：上半「标准输出」、下半「标准错误」
+                            let muted = cx.theme().muted_foreground;
+                            this.child(div().text_xs().text_color(muted).child("标准输出"))
+                        })
                         .child(
                             div().flex_1().min_h_0().child(
                                 Editor::new(&self.body)
@@ -1096,6 +1117,18 @@ impl ResponsePanel {
                                     .h_full(),
                             ),
                         )
+                        .when(s.protocol == Protocol::Exec, |this| {
+                            let muted = cx.theme().muted_foreground;
+                            this.child(div().text_xs().text_color(muted).child("标准错误"))
+                                .child(
+                                    div().flex_1().min_h_0().child(
+                                        Editor::new(&self.stderr)
+                                            .readonly(true)
+                                            .bordered(false)
+                                            .h_full(),
+                                    ),
+                                )
+                        })
                         .into_any_element()
                 }
                 None => empty_hint(

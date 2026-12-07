@@ -419,6 +419,8 @@ impl Workspace {
             | Protocol::Android
             | Protocol::Desktop
             | Protocol::Vnc => !r.status_text.is_empty() && r.status_text != "-",
+            // exec 的退出码 0 是正常结果：拿到响应快照就算有响应（超时 / 启动失败没有快照）
+            Protocol::Exec => r.response.is_some(),
             _ => r.status > 0,
         };
         let status = codebaby_core::runner::status_text(r.protocol, r.status, responded);

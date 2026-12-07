@@ -563,6 +563,15 @@ fn set(obj: &mut Map<String, Value>, key: &str, v: Option<Value>) {
     }
 }
 
+/// 协议下拉里能选的协议：不含 Exec（不能把别的用例切成 exec，exec 用例在 JSON 里写）
+pub fn selectable_protocols() -> Vec<Protocol> {
+    Protocol::ALL
+        .iter()
+        .copied()
+        .filter(|p| *p != Protocol::Exec)
+        .collect()
+}
+
 impl CaseForm {
     pub fn from_doc(d: &Value) -> CaseForm {
         let status = d.pointer("/expect/status").filter(|v| !v.is_null());
@@ -1281,6 +1290,7 @@ mod tests {
         docs.extend(doc_cases(&repo.join("README.md")));
         // 表单难以表达、最容易被「打开即改写」的写法
         docs.extend([
+            json!({"name": "e", "exec": {"run": "echo hi", "env": {"A": "1"}}, "expect": {"exitCode": 0}}),
             json!({"name": "  带空格的名字 ", "request": {"method": "GET", "url": " {{baseUrl}}/x "}}),
             json!({"request": {"method": "GET", "url": "{{baseUrl}}/x"}, "expect": {"status": [200]}}),
             json!({"request": {"method": "GET", "url": "{{baseUrl}}/x"}, "expectStatus": [200, 409], "tests": ["data.list\n  .every(x => x.ok)", "  res.status === 200  "]}),
@@ -1315,6 +1325,34 @@ mod tests {
         assert_eq!(f.to_doc(&plain).unwrap(), plain);
         f.description = "新场景".into();
         assert_eq!(f.to_doc(&plain).unwrap()["description"], "新场景");
+    }
+
+    /// exec 用例：读出协议；只改名字写回时 exec 对象原样保留、不多出 request 键；协议下拉不含 Exec
+    #[test]
+    fn exec_case_round_trips() {
+        let base = json!({
+            "name": "旧名字",
+            "exec": {"run": "echo hi", "cwd": "tools", "env": {"A": "1"}, "timeout": "5s"},
+            "expect": {"exitCode": [0, 3], "stdout": {"contains": "hi"}},
+            "capture": {"out": "exec:stdout"}
+        });
+        let f = CaseForm::from_doc(&base);
+        assert_eq!(f.protocol, Protocol::Exec);
+        assert_eq!(f.to_doc(&base).unwrap(), base, "没改原样写回");
+
+        let mut g = f.clone();
+        g.name = "新名字".into();
+        let out = g.to_doc(&base).unwrap();
+        assert_eq!(out["name"], "新名字");
+        assert_eq!(out["exec"], base["exec"], "exec 对象逐字段相等");
+        assert!(out.get("request").is_none(), "不多出 request 键");
+        assert_eq!(out["expect"], base["expect"], "exitCode / stdout 断言保留");
+
+        // 下拉里选不到 Exec，但其余协议都在
+        let pick = selectable_protocols();
+        assert!(!pick.contains(&Protocol::Exec));
+        assert_eq!(pick.len(), Protocol::ALL.len() - 1);
+        assert!(pick.contains(&Protocol::Vnc) && pick.contains(&Protocol::Http));
     }
 
     /// 打开后不做任何修改就保存：文件一个字节都不变

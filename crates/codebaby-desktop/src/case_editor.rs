@@ -253,7 +253,8 @@ impl CaseEditor {
             InputState::new(window, cx)
                 .placeholder("./data/users.csv（相对用例目录；CSV 首行表头或 JSON 数组）")
         });
-        let protocols: Vec<SharedString> = Protocol::ALL
+        // 下拉不含 Exec（D9）：exec 用例不能从别的协议切过去，也不能切到别的协议
+        let protocols: Vec<SharedString> = crate::case_form::selectable_protocols()
             .iter()
             .map(|p| SharedString::from(p.label()))
             .collect();
@@ -368,8 +369,11 @@ impl CaseEditor {
             window,
             |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(label)) = ev {
-                    if let Some(p) = Protocol::ALL.iter().find(|p| p.label() == label.as_ref()) {
-                        this.set_protocol(*p, window, cx);
+                    if let Some(p) = crate::case_form::selectable_protocols()
+                        .into_iter()
+                        .find(|p| p.label() == label.as_ref())
+                    {
+                        this.set_protocol(p, window, cx);
                     }
                 }
             },
@@ -651,8 +655,11 @@ impl CaseEditor {
         let protocol_changed = self.protocol != f.protocol;
         self.protocol = f.protocol;
         let label: SharedString = f.protocol.label().into();
-        self.protocol_select
-            .update(cx, |st, cx| st.set_selected_value(&label, window, cx));
+        // exec 不在下拉里，地址栏另行只读显示
+        if f.protocol != Protocol::Exec {
+            self.protocol_select
+                .update(cx, |st, cx| st.set_selected_value(&label, window, cx));
+        }
         for (input, value) in [
             (&self.grpc_target, &f.grpc.target),
             (&self.grpc_method, &f.grpc.method),
@@ -1036,21 +1043,54 @@ impl CaseEditor {
                 Protocol::Web | Protocol::Android | Protocol::Desktop | Protocol::Vnc => {
                     this.child(self.render_ui_parts(cx))
                 }
-                Protocol::Exec => this.child(
-                    div()
-                        .text_sm()
-                        .child("exec 用例的命令在 JSON 文件里编辑（codebaby guide exec）"),
-                ),
+                Protocol::Exec => this.child(self.render_exec_parts(cx)),
             })
+    }
+
+    /// exec 用例的请求页：只读。命令在 JSON 里编辑，保存时 exec 对象原样保留
+    fn render_exec_parts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let run = self
+            .base
+            .pointer("/exec/run")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("exec 用例的命令在 JSON 文件里编辑（codebaby guide exec）；点运行会执行本机命令"),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm()
+                    .child(run),
+            )
+            .into_any_element()
     }
 
     /// 顶部地址栏：协议 + （HTTP：方法 + URL / gRPC：地址 + 方法 / WebSocket：地址）
     fn render_address_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bar = h_flex().gap_2().child(
-            div()
-                .w(px(140.))
-                .child(Select::new(&self.protocol_select).small()),
-        );
+        // exec 用例不在下拉里（不能切换协议）：只读显示协议名
+        let proto: AnyElement = if self.protocol == Protocol::Exec {
+            Tag::secondary()
+                .outline()
+                .small()
+                .child(Protocol::Exec.label())
+                .into_any_element()
+        } else {
+            Select::new(&self.protocol_select)
+                .small()
+                .into_any_element()
+        };
+        let bar = h_flex().gap_2().child(div().w(px(140.)).child(proto));
         match self.protocol {
             Protocol::Http => bar
                 .child(div().w(px(110.)).child(Select::new(&self.method).small()))
