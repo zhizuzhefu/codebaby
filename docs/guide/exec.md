@@ -49,7 +49,7 @@ codebaby case new collections/cache 查缓存 --exec "redis-cli GET k"
 | `env` | 追加或覆盖的环境变量，值支持 `{{变量}}`；其余环境继承 codebaby 进程。变量名只能是字母、数字、下划线，不以数字开头 |
 | `timeout` | 人话时长：`"500ms"`、`"5s"`、`"2m"`。缺省 `30s` |
 
-exec 用例不支持 `pre` 脚本；`post` 和 `tests` 可用（`res.body` 是 stdout，`res.status` 是退出码，`res.stderr` 是标准错误）。一个用例只能有一种协议，不能同时写 `exec` 和 `request`。
+exec 用例不支持 `pre` 脚本；`post` 和 `tests` 可用：`res.text()` 是 stdout 文本，`res.json()` 把 stdout 解析成 JSON（`res.json('a.b')` 按路径安全取值；`data` 是解析好的 stdout，不是 JSON 时为 undefined），`res.status` 是退出码，`res.stderr` 是标准错误文本。一个用例只能有一种协议，不能同时写 `exec` 和 `request`。
 
 ## 断言
 
