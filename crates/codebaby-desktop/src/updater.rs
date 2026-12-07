@@ -18,6 +18,30 @@ use gpui_kit::{
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// 还没暂存好时，状态栏「新版本」入口的默认动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BadgeAction {
+    /// 满足自动更新条件（只是尚未到 24h 冷静期或未开自动下载）：点进去默认走自动下载暂存
+    AutoStage,
+    /// 无法自动更新（开发构建 / 无写权限 / 从 DMG 运行 / 本版本自动准备失败）：退回手动下载 DMG
+    ManualDmg,
+}
+
+fn resolve_badge_action(has_blocker: bool, stage_failed_same_version: bool) -> BadgeAction {
+    if has_blocker || stage_failed_same_version {
+        BadgeAction::ManualDmg
+    } else {
+        BadgeAction::AutoStage
+    }
+}
+
+fn current_self_update_blocker() -> Option<String> {
+    match update_app::current_app() {
+        None => Some("当前是开发构建，不在 .app 里".to_string()),
+        Some(app) => update_app::self_update_blocker(&app),
+    }
+}
+
 /// 应用级的更新状态：不依赖打开的项目（欢迎页也会检查），由窗口外壳持有，工作区只负责展示入口
 #[derive(Default)]
 pub struct Updater {
@@ -30,6 +54,10 @@ pub struct Updater {
     ready: Option<update_app::Pending>,
     /// 正在后台下载 / 校验新版本
     staging: bool,
+    /// 当前运行环境无法自动更新的原因（None 表示支持自动更新）
+    auto_blocker: Option<String>,
+    /// 本次会话自动准备失败的版本（避免反复点自动更新卡住，退回手动 DMG）
+    stage_failed_version: Option<String>,
 }
 
 /// 弹出菜单项：对更新状态执行一个操作
@@ -110,13 +138,18 @@ impl Updater {
         self.busy = true;
         let root = self.root.clone();
         let task = cx.background_spawn(async move {
-            let proxy = codebaby_core::protocols::default_proxy(root.as_deref())?;
-            update::latest(&proxy)
+            let blocker = current_self_update_blocker();
+            let res = (|| {
+                let proxy = codebaby_core::protocols::default_proxy(root.as_deref())?;
+                update::latest(&proxy)
+            })();
+            (res, blocker)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let res = task.await;
+            let (res, blocker) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                this.auto_blocker = blocker;
                 let mut prefs = Prefs::load();
                 prefs.last_check_ms = codebaby_core::history::now_ms();
                 prefs.save();
@@ -145,6 +178,13 @@ impl Updater {
         .detach();
     }
 
+    /// 状态栏主动触发自动下载并暂存当前检查到的新版本
+    fn stage_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rel) = self.update.clone() {
+            self.stage_update(rel, true, window, cx);
+        }
+    }
+
     /// 后台下载并校验新版本，暂存在 App 旁边。不能自动更新时保持原来的「点状态栏手动下载 DMG」
     fn stage_update(
         &mut self,
@@ -156,10 +196,8 @@ impl Updater {
         if self.staging {
             return;
         }
-        let blocker = match update_app::current_app() {
-            None => Some("当前是开发构建，不在 .app 里".to_string()),
-            Some(app) => update_app::self_update_blocker(&app),
-        };
+        let blocker = current_self_update_blocker();
+        self.auto_blocker = blocker.clone();
         if let Some(why) = blocker {
             if manual {
                 window.push_notification(
@@ -170,6 +208,7 @@ impl Updater {
                     cx,
                 );
             }
+            cx.notify();
             return;
         }
         if manual {
@@ -195,6 +234,7 @@ impl Updater {
                 this.staging = false;
                 match res {
                     Ok(p) => {
+                        this.stage_failed_version = None;
                         let version = p.version.clone();
                         this.ready = Some(p);
                         if manual {
@@ -204,8 +244,12 @@ impl Updater {
                         }
                     }
                     // 自动准备失败：当前版本不受影响，状态栏仍可手动下载 DMG；后台检查时不打扰
-                    Err(e) if manual => window.push_notification(Notification::error(format!("自动准备 {version} 失败，当前版本没有改动：{e:#}。可点状态栏「新版本」手动下载")), cx),
-                    Err(_) => {}
+                    Err(e) => {
+                        this.stage_failed_version = Some(version.clone());
+                        if manual {
+                            window.push_notification(Notification::error(format!("自动准备 {version} 失败，当前版本没有改动：{e:#}。可点状态栏「新版本」手动下载")), cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -322,6 +366,14 @@ impl Updater {
         }
         let (version, page) = (rel.version.clone(), rel.page.clone());
         let notes: Vec<String> = rel.notes.lines().take(8).map(String::from).collect();
+        let action = resolve_badge_action(
+            self.auto_blocker.is_some(),
+            self.stage_failed_version.as_deref() == Some(rel.version.as_str()),
+        );
+        let tooltip = match action {
+            BadgeAction::AutoStage => "有新版本：点击下载并自动更新，完成后重启生效",
+            BadgeAction::ManualDmg => "无法自动更新：下载 DMG 手动替换，或 codebaby upgrade",
+        };
         Some(
             Button::new("update-badge")
                 .xsmall()
@@ -329,16 +381,31 @@ impl Updater {
                 .rounded(crate::style::PILL)
                 .icon(Icon::new(IconName::ArrowDown))
                 .label(format!("新版本 {version}"))
-                .tooltip("无法自动更新：下载 DMG 手动替换，或 codebaby upgrade")
+                .tooltip(tooltip)
                 .dropdown_menu(move |menu, _, _| {
                     let page = page.clone();
-                    menu.item(item(
-                        &view,
-                        format!("下载 {version}（DMG）"),
-                        IconName::ArrowDown,
-                        |w, window, cx| w.download_update(window, cx),
-                    ))
-                    .item(
+                    let menu = match action {
+                        BadgeAction::AutoStage => menu
+                            .item(item(
+                                &view,
+                                format!("下载并自动更新 {version}"),
+                                IconName::RefreshCw,
+                                |w, window, cx| w.stage_current(window, cx),
+                            ))
+                            .item(item(
+                                &view,
+                                format!("下载 {version}（DMG 手动安装）"),
+                                IconName::ArrowDown,
+                                |w, window, cx| w.download_update(window, cx),
+                            )),
+                        BadgeAction::ManualDmg => menu.item(item(
+                            &view,
+                            format!("下载 {version}（DMG）"),
+                            IconName::ArrowDown,
+                            |w, window, cx| w.download_update(window, cx),
+                        )),
+                    };
+                    menu.item(
                         PopupMenuItem::new("查看更新说明")
                             .icon(IconName::ExternalLink)
                             .on_click(move |_, _, cx| cx.open_url(&page)),
@@ -396,5 +463,22 @@ impl Updater {
                     cx,
                 );
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_badge_action, BadgeAction};
+
+    #[test]
+    fn badge_prefers_auto_stage_when_self_update_is_available() {
+        assert_eq!(resolve_badge_action(false, false), BadgeAction::AutoStage);
+    }
+
+    #[test]
+    fn badge_falls_back_to_manual_dmg_when_blocked_or_stage_failed() {
+        assert_eq!(resolve_badge_action(true, false), BadgeAction::ManualDmg);
+        assert_eq!(resolve_badge_action(false, true), BadgeAction::ManualDmg);
+        assert_eq!(resolve_badge_action(true, true), BadgeAction::ManualDmg);
     }
 }
