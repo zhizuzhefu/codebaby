@@ -13,6 +13,7 @@
 ## 报告与打码
 
 - R-8a08 新增或改动报告、导出、终端、`-o` 落盘、history 的输出字段时，每个会带出请求、响应或变量内容的出口都要经过 mask.rs 的打码，不能只改已知的那一处；落盘前先对内容整体脱敏，再做凭据替换。来源：docs/compound/solutions/report/2026-12-06-redaction-exits.md · 2026-12-06
+- R-9112 不要把整段错误文本直接传给单 URL 脱敏函数；须按 UTF-8 字符边界逐个抽取 URL 片段后再脱敏，避免吞掉正文或漏脱敏，也不要用字节下标切分含多字节标点的文本。来源：docs/compound/solutions/report/2026-12-11-proxy-url-redaction.md · 2026-12-11
 
 ## 协议
 
@@ -20,7 +21,11 @@
 
 ## 进程与信号
 
-- R-9076 Unix 子进程设独立进程组时，调用它的 CLI 入口必须接管中断信号并取消进程组；安装信号处理器前先查旧处理方式，保持已被忽略的信号（SIG_IGN）不被覆盖。来源：docs/compound/solutions/process/2026-12-07-process-group-and-sig-ign.md · 2026-12-07
+- R-9076 Unix 子进程设独立进程组时，调用它的 CLI 入口必须接管中断信号并取消进程组；安装信号处理器前先查旧处理方式，保持已被忽略的信号（SIG_IGN）不被覆盖；宽限终止进程组时无论直接子进程是否已退出，都要在回收 PID 前强杀整组兜底。来源：docs/compound/solutions/process/2026-12-07-process-group-and-sig-ign.md · 2026-12-11
+
+## 路径
+
+- R-eb6d 查找项目根或调用 canonicalize 前，先把相对路径按当前工作目录转为绝对路径并将空路径兜底为当前目录，不要把未绝对化的相对路径直接传给向上退父目录的根查找函数。来源：7cc3a06 · 2026-12-11
 
 ## Web
 

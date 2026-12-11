@@ -2,8 +2,8 @@
 title: Unix 子进程设独立进程组时父进程必须转发中断且保留 SIG_IGN
 date: 2026-12-07
 tags: [process, signal, process-group, sig-ign, exec]
-files: ["crates/codebaby-core/src/engine/exec.rs", "crates/codebaby-core/src/interrupt.rs", "crates/codebaby-cli/src/main.rs"]
-applies_when: ["Unix 子进程使用 process_group(0) 隔离", "在 CLI 或核心层安装 SIGINT/SIGTERM/SIGHUP 信号处理器", "超时或取消后清理子进程组"]
+files: ["crates/codebaby-core/src/engine/exec.rs", "crates/codebaby-core/src/interrupt.rs", "crates/codebaby-cli/src/main.rs", "crates/codebaby-core/src/remote/server.rs"]
+applies_when: ["Unix 子进程使用 process_group(0) 隔离", "在 CLI 或核心层安装 SIGINT/SIGTERM/SIGHUP 信号处理器", "超时或取消后清理子进程组", "SIGTERM 宽限期后回收独立进程组子进程"]
 rules: [R-9076]
 ---
 
@@ -21,3 +21,9 @@ rules: [R-9076]
 ## 证据
 
 `.dev-ce-sdd/exec-vnc-cli/task-3-review.md`、`.dev-ce-sdd/exec-vnc-cli/task-3-report.md`；`crates/codebaby-core/src/engine/exec.rs`（`shell`、`kill_tree`、`has_exited`）与 `crates/codebaby-core/src/interrupt.rs`（`ignored`、`install`、`on_signal`）。
+
+## 补充：SIGTERM 宽限期内直接子进程退出后仍须强杀进程组（2026-12-11）
+
+- **原以为 → 实际**：原以为在 `SIGTERM` 宽限循环里检测到直接子进程退出即可直接 `return` 跳过 `kill_tree`。实际直接子进程退出时，同进程组中忽略 `SIGTERM` 的孙进程仍在运行；若随后 `child.wait()` 回收了直接子进程 PID，不仅漏杀孙进程，也失去利用原 `pgid` 清理整组的安全窗口。
+- **做法**：在宽限等待循环里检测到 `has_exited(child)` 为 `true` 时只 `break` 跳出等待、不得提前 `return`，在 `child.wait()` 回收 PID 前始终无条件调用 `kill_tree(child)` 对整组发 `SIGKILL` 兜底。
+- **证据**：`.dev-ce-sdd/remote-runner/task-3-report.md`、`crates/codebaby-core/src/remote/server.rs`（`terminate_worker_group` 与单测 `cancel_kills_sigterm_ignoring_grandchild_even_when_direct_worker_exits_early`）、提交 `b501488`。
