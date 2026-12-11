@@ -725,6 +725,7 @@ pub fn canonical_project_text(d: &serde_json::Value) -> String {
             "timeoutMs",
             "cookies",
             "proxy",
+            "remote",
             "grpc",
             "web",
             "android",
@@ -734,9 +735,35 @@ pub fn canonical_project_text(d: &serde_json::Value) -> String {
         ],
     );
     if let Some(o) = v.as_object_mut() {
+        if let Some(rm) = o.get("remote") {
+            let cleaned = canonical_remote(rm);
+            if cleaned.as_object().is_some_and(|m| m.is_empty()) {
+                o.remove("remote");
+            } else {
+                o.insert("remote".into(), cleaned);
+            }
+        }
         o.entry("version").or_insert(serde_json::json!(1));
     }
     pretty(&v)
+}
+
+fn canonical_remote(v: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = v.as_object() else {
+        return v.clone();
+    };
+    let mut cleaned = serde_json::Map::new();
+    for (k, val) in obj {
+        let is_empty_opt = val.is_null()
+            || (k.as_str() != "address" && val.as_str().is_some_and(|s| s.is_empty()));
+        if !is_empty_opt {
+            cleaned.insert(k.clone(), val.clone());
+        }
+    }
+    reorder(
+        &serde_json::Value::Object(cleaned),
+        &["address", "tokenEnv", "timeoutMs"],
+    )
 }
 
 #[cfg(test)]
@@ -997,5 +1024,53 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(keys, ["name", "vnc", "exec"]);
+    }
+
+    #[test]
+    fn project_remote_order_and_empty_cleanup() {
+        let doc = json!({
+            "workflows": {"smoke": {"steps": [{"run": "collections"}]}},
+            "grpc": {"protos": ["protos"]},
+            "remote": {"timeoutMs": 5000, "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN"},
+            "proxy": {"enabled": true, "url": "socks5://127.0.0.1:1080"},
+            "version": 1
+        });
+        let text = canonical_project_text(&doc);
+        let parsed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&text).unwrap();
+        let keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["version", "proxy", "remote", "grpc", "workflows"]);
+        let remote_keys: Vec<&str> = parsed["remote"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(remote_keys, ["address", "tokenEnv", "timeoutMs"]);
+
+        // 清理空的 remote 与 remote 内空可选字段
+        let empty_top = json!({"version": 1, "remote": {}});
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&canonical_project_text(&empty_top))
+                .unwrap()
+                .get("remote")
+                .is_none()
+        );
+
+        let null_top = json!({"version": 1, "remote": null});
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&canonical_project_text(&null_top))
+                .unwrap()
+                .get("remote")
+                .is_none()
+        );
+
+        let empty_opt = json!({
+            "version": 1,
+            "remote": {"address": "test-host", "tokenEnv": "", "timeoutMs": null}
+        });
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&canonical_project_text(&empty_opt)).unwrap();
+        assert_eq!(cleaned["remote"], json!({"address": "test-host"}));
     }
 }

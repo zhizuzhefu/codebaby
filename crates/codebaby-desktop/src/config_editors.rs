@@ -582,6 +582,9 @@ impl Render for CollectionEditor {
 
 // ------------------------------------------------------------------ codebaby.json
 
+/// `ProjectEditor::save` 写入时由其他专用入口或文本维护的字段以磁盘为准
+const PROJECT_DISK_FIELDS: &[&str] = &["vars", "workflows", "remote"];
+
 pub struct ProjectEditor {
     file: FileState,
     env: String,
@@ -768,7 +771,7 @@ impl ProjectEditor {
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let doc = self
             .file
-            .with_disk_fields(self.collect(cx), &["vars", "workflows"]);
+            .with_disk_fields(self.collect(cx), PROJECT_DISK_FIELDS);
         let text = fmt::canonical_project_text(&doc);
         let ok = self.file.save(doc, text);
         if ok {
@@ -948,5 +951,49 @@ impl Render for ProjectEditor {
                     )
                     .child(render_problems(&self.file, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_save_preserves_disk_remote_vars_and_workflows() {
+        let dir =
+            std::env::temp_dir().join(format!("codebaby-desktop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("codebaby.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 1,
+  "defaultEnv": "dev",
+  "vars": { "baseUrl": "http://127.0.0.1:8080" },
+  "remote": { "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN" },
+  "workflows": { "smoke": { "steps": [{ "run": "collections" }] } }
+}
+"#,
+        )
+        .unwrap();
+        let file = FileState::load(path, "codebaby.json".into(), fmt::canonical_project_text);
+        let edited = json!({
+            "version": 1,
+            "defaultEnv": "test",
+            "timeoutMs": 5000
+        });
+        let merged = file.with_disk_fields(edited, PROJECT_DISK_FIELDS);
+        assert_eq!(merged["defaultEnv"], "test");
+        assert_eq!(
+            merged["remote"],
+            json!({ "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN" })
+        );
+        assert_eq!(merged["vars"]["baseUrl"], "http://127.0.0.1:8080");
+        assert_eq!(
+            merged["workflows"]["smoke"]["steps"][0]["run"],
+            "collections"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

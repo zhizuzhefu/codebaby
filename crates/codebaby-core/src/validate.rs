@@ -71,6 +71,75 @@ fn webhook_problem(url: &str, at: &str) -> Option<String> {
     .then(|| format!("{at}：要写 http:// 或 https:// 开头的地址"))
 }
 
+/// remote.address 的问题：非空、无空白/控制字符、仅 http:// 或 主机[:端口] / [ipv6]:端口、不含 ?/#/userinfo @ 且端口合法
+fn remote_address_problem(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Some("remote.address 不能为空：写 主机[:端口] 或 http://主机:端口".into());
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("remote.address 不能包含空白或控制字符".into());
+    }
+    let hostport = if let Some((scheme, rest)) = raw.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Some(format!(
+                "remote.address 仅支持 http:// 或 主机[:端口]（不支持 {scheme}://）"
+            ));
+        }
+        rest
+    } else {
+        raw
+    };
+    if hostport.contains('@') {
+        return Some("remote.address 不能包含 @（userinfo 凭据）".into());
+    }
+    if hostport.contains('?') || hostport.contains('#') {
+        return Some("remote.address 不能包含 ? 或 #".into());
+    }
+    if hostport.contains('/') || hostport.contains('\\') {
+        return Some("remote.address 不能包含路径分隔符 / 或 \\".into());
+    }
+    if hostport.is_empty() {
+        return Some("remote.address 缺少主机名".into());
+    }
+    let check_port = |p: &str| -> Option<String> {
+        match p.parse::<u16>() {
+            Ok(n) if n > 0 => None,
+            _ => Some(format!("remote.address 端口不合法（需 1..=65535）: {p}")),
+        }
+    };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Some("remote.address 的 IPv6 地址缺少 ]".into());
+        };
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Some(format!("remote.address 的 IPv6 地址不合法: [{host}]"));
+        }
+        return match tail {
+            "" => None,
+            _ => match tail.strip_prefix(':') {
+                Some(p) => check_port(p),
+                None => {
+                    Some("remote.address 的 IPv6 地址端口格式不合法（应为 [ipv6]:端口）".into())
+                }
+            },
+        };
+    }
+    if hostport.contains('[') || hostport.contains(']') {
+        return Some("remote.address 的方括号不匹配".into());
+    }
+    let colons = hostport.bytes().filter(|&b| b == b':').count();
+    if colons > 1 {
+        return Some("remote.address 的 IPv6 地址需使用 [ipv6]:端口 格式".into());
+    }
+    if let Some((host, port)) = hostport.split_once(':') {
+        if host.is_empty() {
+            return Some("remote.address 缺少主机名".into());
+        }
+        return check_port(port);
+    }
+    None
+}
+
 pub const CASE_SCHEMA: &str = include_str!("../../../docs/schema/case.schema.json");
 pub const COLLECTION_SCHEMA: &str = include_str!("../../../docs/schema/collection.schema.json");
 pub const ENV_SCHEMA: &str = include_str!("../../../docs/schema/env.schema.json");
@@ -243,6 +312,17 @@ pub(crate) fn validate_selected(
                                 file: pf.display().to_string(),
                                 level: "error",
                                 rule: "proxy-url",
+                                message,
+                            });
+                        }
+                    }
+                    if let Some(rm) = &p.remote {
+                        if let Some(message) = remote_address_problem(&rm.address) {
+                            issues.push(ValidationIssue {
+                                fixable: false,
+                                file: pf.display().to_string(),
+                                level: "error",
+                                rule: "remote-address",
                                 message,
                             });
                         }
@@ -2356,5 +2436,71 @@ mod tests {
         assert!(r.iter().any(|m| m.starts_with("schema:")), "{r:?}");
         let r = check_case(r#"{"exec":{"run":["a"]}}"#);
         assert!(r.iter().any(|m| m.starts_with("schema:")), "{r:?}");
+    }
+
+    #[test]
+    fn remote_config_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let pf = dir.path().join("codebaby.json");
+        let check = |remote_json: &str| -> Vec<ValidationIssue> {
+            std::fs::write(&pf, format!(r#"{{"version":1,"remote":{remote_json}}}"#)).unwrap();
+            validate_file(&pf, "dev").unwrap()
+        };
+
+        for valid in [
+            r#"{"address":"test-host"}"#,
+            r#"{"address":"127.0.0.1:17420","tokenEnv":"CODEBABY_REMOTE_TOKEN","timeoutMs":5000}"#,
+            r#"{"address":"[::1]:17420"}"#,
+            r#"{"address":"http://runner.example:17420"}"#,
+        ] {
+            let issues = check(valid);
+            let errs: Vec<_> = issues.iter().filter(|i| i.level == "error").collect();
+            assert!(errs.is_empty(), "{valid} → {errs:?}");
+        }
+
+        for bad_addr in [
+            r#"{"address":""}"#,
+            r#"{"address":"   "}"#,
+            r#"{"address":"127.0.0.1 :17420"}"#,
+            r#"{"address":"test-host\n"}"#,
+            r#"{"address":"user@127.0.0.1:17420"}"#,
+            r#"{"address":"http://user:pass@127.0.0.1:17420"}"#,
+            r#"{"address":"127.0.0.1:17420/api"}"#,
+            r#"{"address":"127.0.0.1:17420?a=1"}"#,
+            r#"{"address":"127.0.0.1:17420#frag"}"#,
+            r#"{"address":"https://runner.example:17420"}"#,
+            r#"{"address":"127.0.0.1:0"}"#,
+            r#"{"address":"127.0.0.1:99999"}"#,
+            r#"{"address":"127.0.0.1:"}"#,
+            r#"{"address":":17420"}"#,
+            r#"{"address":"[::1"}"#,
+        ] {
+            let issues = check(bad_addr);
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.level == "error" && i.rule == "remote-address"),
+                "{bad_addr} 应报 remote-address error: {issues:?}"
+            );
+        }
+
+        for bad_schema in [
+            r#"{"address":"test-host","token":"secret-plaintext"}"#,
+            r#"{"address":"test-host","extra":true}"#,
+            r#"{"address":"test-host","tokenEnv":"1BAD"}"#,
+            r#"{"address":"test-host","tokenEnv":"BAD-NAME"}"#,
+            r#"{"address":"test-host","tokenEnv":""}"#,
+            r#"{"address":"test-host","timeoutMs":0}"#,
+            r#"{}"#,
+        ] {
+            let issues = check(bad_schema);
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.level == "error" && i.rule == "schema"),
+                "{bad_schema} 应报 schema error: {issues:?}"
+            );
+        }
     }
 }

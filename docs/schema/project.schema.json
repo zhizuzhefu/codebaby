@@ -109,6 +109,28 @@
         "noProxy": { "type": "array", "items": { "type": "string" }, "description": "不走代理的主机：example.com（含子域）/ *.corp / 10.0.0.0/8" }
       }
     },
+    "remote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address"],
+      "description": "远端执行节点：配置后 run / workflow / verify 默认发往该远端节点执行（--local 强制本地；只写环境变量名，不保存明文 Token）",
+      "properties": {
+        "address": {
+          "type": "string",
+          "description": "远端 Runner 地址：主机[:端口] / [IPv6]:端口 / http://主机:端口（缺省端口 17420）"
+        },
+        "tokenEnv": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Bearer Token 所在的环境变量名（如 CODEBABY_REMOTE_TOKEN）；codebaby 不保存明文 Token"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "远端控制连接与请求超时（毫秒）"
+        }
+      }
+    },
     "web": {
       "type": "object",
       "additionalProperties": false,

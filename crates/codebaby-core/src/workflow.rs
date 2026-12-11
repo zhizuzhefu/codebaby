@@ -460,6 +460,7 @@ pub fn run(
         git: (!spec.dry_run)
             .then(|| history::git_info(&spec.root))
             .flatten(),
+        remote: None,
     };
     let mut report = RunReport::new(&all, true, Some(meta));
     report.steps = step_reports;

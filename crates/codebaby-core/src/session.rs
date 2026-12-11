@@ -342,6 +342,7 @@ pub fn run(
             .as_deref()
             .filter(|_| !spec.opts.dry_run)
             .and_then(history::git_info),
+        remote: None,
     };
     let mut report = RunReport::new(&results, true, Some(meta));
     report.compare = baseline.and_then(|b| history::compare(&b, &report));

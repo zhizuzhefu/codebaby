@@ -638,6 +638,7 @@ pub fn run(
         workflow: None,
         verify: true,
         git: history::git_info(&spec.root),
+        remote: None,
     };
     let mut report = RunReport::new(&results, true, Some(meta));
     if blocked.is_none() {

@@ -48,6 +48,23 @@ pub struct Project {
     /// 代理：所有对外连接（HTTP / gRPC / WebSocket / 浏览器 / adb）经同一个代理；不配置则跟随系统（环境变量 → 系统代理设置）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
+    /// 远端执行节点：配置后 `run` / `workflow` / `verify` 默认提交到此节点执行（不保存明文 Token）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteConfig>,
+}
+
+/// 远端执行节点设置（codebaby.json 的 `remote`）
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RemoteConfig {
+    /// 远端 Runner 地址（主机[:端口] / [IPv6]:端口 / http://主机:端口；缺省端口 17420）
+    pub address: String,
+    /// Bearer Token 所在的环境变量名（只写变量名，不写明文 Token）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// 远端控制连接与请求超时（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// 通知设置（codebaby.json 的 `notify`）
@@ -167,6 +184,56 @@ impl Default for Project {
             ocr: Default::default(),
             notify: NotifyConfig::default(),
             proxy: None,
+            remote: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_remote_parses_and_rejects_plaintext_token() {
+        let ok: Project = serde_json::from_str(
+            r#"{
+                "remote": {
+                    "address": "runner.example:17420",
+                    "tokenEnv": "CODEBABY_REMOTE_TOKEN",
+                    "timeoutMs": 5000
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.remote,
+            Some(RemoteConfig {
+                address: "runner.example:17420".into(),
+                token_env: Some("CODEBABY_REMOTE_TOKEN".into()),
+                timeout_ms: Some(5000),
+            })
+        );
+
+        let min: Project = serde_json::from_str(r#"{"remote": {"address": "test-host"}}"#).unwrap();
+        assert_eq!(
+            min.remote,
+            Some(RemoteConfig {
+                address: "test-host".into(),
+                token_env: None,
+                timeout_ms: None,
+            })
+        );
+        assert!(Project::default().remote.is_none());
+
+        for bad in [
+            r#"{"remote": {"address": "test-host", "token": "plain-secret"}}"#,
+            r#"{"remote": {"address": "test-host", "extra": 1}}"#,
+            r#"{"remote": {}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Project>(bad).is_err(),
+                "应拒绝非法 remote 配置: {bad}"
+            );
         }
     }
 }

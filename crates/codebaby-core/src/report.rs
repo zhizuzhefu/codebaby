@@ -186,6 +186,9 @@ pub struct RunMeta {
     /// 运行时的代码版本
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
+    /// 远端执行目标显示名（不含 Token）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// 代码版本：提交 / 分支 / 工作区是否有未提交的改动
@@ -962,5 +965,37 @@ mod tests {
             !html.contains("含 </script>") && html.contains("含 <\\/script> 与 __IMAGES__ 字样")
         );
         assert!(!html.contains("__DATA__") && !html.contains("__PROJECT__"));
+    }
+
+    #[test]
+    fn run_meta_remote_compat_and_serialization() {
+        // 旧历史 JSON 不含 remote 字段时可正常反序列化
+        let legacy_json = r#"{
+            "id": "1700000000000-cli-1",
+            "source": "cli",
+            "command": "codebaby run",
+            "env": "dev",
+            "startedAtMs": 100,
+            "finishedAtMs": 200
+        }"#;
+        let legacy: RunMeta = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.remote, None);
+        let legacy_serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_serialized.contains("\"remote\""));
+
+        let remote_meta = RunMeta {
+            id: "1700000000001-cli-2".into(),
+            source: "cli".into(),
+            command: "codebaby run --remote runner.example:17420".into(),
+            env: "dev".into(),
+            started_at_ms: 100,
+            finished_at_ms: 200,
+            remote: Some("runner.example:17420".into()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&remote_meta).unwrap();
+        assert_eq!(v["remote"], "runner.example:17420");
+        let roundtrip: RunMeta = serde_json::from_value(v).unwrap();
+        assert_eq!(roundtrip.remote.as_deref(), Some("runner.example:17420"));
     }
 }
