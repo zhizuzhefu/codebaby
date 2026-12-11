@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby-core"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "codebaby-desktop"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "codebaby-core",
@@ -6023,7 +6023,7 @@ dependencies = [
 
 [[package]]
 name = "rkvm"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "aes",
  "anyhow",
