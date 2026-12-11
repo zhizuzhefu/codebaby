@@ -16,7 +16,7 @@ use codebaby_core::{
     config, envs, fmt, guide, history, importer, inspect, protocols, remote, report, runner,
     scaffold, session, validate, verify, workflow,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -402,17 +402,79 @@ fn execute_remote(spec: &remote::client::RemoteExecSpec) -> u8 {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn absolutize_from_cwd(p: &Path) -> PathBuf {
+    let joined = if p.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    std::fs::canonicalize(&joined).unwrap_or_else(|_| normalize_lexical(&joined))
+}
+
+fn resolve_project_root_from(probe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = probe {
+        let abs = absolutize_from_cwd(p);
+        if let Some(r) = session::project_root(&abs) {
+            return Some(absolutize_from_cwd(&r));
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    session::project_root(&cwd).map(|r| absolutize_from_cwd(&r))
+}
+
 fn relative_paths_from_cwd(root: Option<&std::path::Path>, raw: &[String]) -> Vec<PathBuf> {
     let Some(root_canon) = root.and_then(|r| std::fs::canonicalize(r).ok()) else {
         return raw.iter().map(PathBuf::from).collect();
     };
-    let cwd_rel = std::env::current_dir()
-        .ok()
+    let cwd = std::env::current_dir().ok();
+    let cwd_rel = cwd
+        .as_deref()
         .and_then(|d| std::fs::canonicalize(d).ok())
         .and_then(|c| c.strip_prefix(&root_canon).ok().map(PathBuf::from));
     raw.iter()
         .map(|p| {
             let pb = PathBuf::from(p);
+            let abs = if pb.is_absolute() {
+                pb.clone()
+            } else if let Some(dir) = &cwd {
+                dir.join(&pb)
+            } else {
+                pb.clone()
+            };
+            if let Ok(canon) = std::fs::canonicalize(&abs) {
+                if let Ok(rel) = canon.strip_prefix(&root_canon) {
+                    return if rel.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        rel.to_path_buf()
+                    };
+                }
+                return canon;
+            }
             if pb.is_absolute() {
                 pb
             } else if let Some(rel) = cwd_rel.as_ref().filter(|r| !r.as_os_str().is_empty()) {
@@ -436,13 +498,8 @@ fn cmd_run(
     if let Err(e) = check_report_format(fmt) {
         return err(e);
     }
-    let probe = req
-        .paths
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let root =
-        session::project_root(&probe).or_else(|| session::project_root(std::path::Path::new(".")));
+    let probe = req.paths.first().map(PathBuf::from);
+    let root = resolve_project_root_from(probe.as_deref());
     let project = match load_project_for_remote(root.as_deref(), &remote_opts) {
         Ok(p) => p,
         Err(code) => return code,
@@ -544,7 +601,7 @@ fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Opt
     if let Err(e) = check_report_format(fmt) {
         return err(e);
     }
-    let Some(root) = session::project_root(std::path::Path::new(".")) else {
+    let Some(root) = resolve_project_root_from(None) else {
         if remote_opts.remote.is_some() && !remote_opts.local {
             return fatal("未找到项目根（codebaby.json）");
         }
@@ -673,7 +730,7 @@ fn cmd_verify_plan(
     proxy_override: Option<String>,
 ) -> u8 {
     let root = match project_root_or_err() {
-        Ok(root) => root,
+        Ok(root) => absolutize_from_cwd(&root),
         Err(code) => return code,
     };
     let fmt = report.unwrap_or("term");
@@ -741,7 +798,7 @@ fn cmd_verify(
         ));
     }
     let root = match project_root_or_err() {
-        Ok(r) => r,
+        Ok(r) => absolutize_from_cwd(&r),
         Err(_) => return 2,
     };
     let project = match load_project_for_remote(Some(&root), &remote_opts) {
@@ -1518,7 +1575,7 @@ fn cmd_history(limit: usize, json: bool) -> u8 {
 
 fn cmd_history_clean(action: HistoryCmd) -> u8 {
     let root = match project_root_or_err() {
-        Ok(r) => r,
+        Ok(r) => absolutize_from_cwd(&r),
         Err(_) => return 2,
     };
     let r: anyhow::Result<String> = (|| match action {

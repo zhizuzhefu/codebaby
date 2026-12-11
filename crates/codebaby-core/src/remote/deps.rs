@@ -135,10 +135,19 @@ impl Collector {
     }
 }
 
+fn effective_root(root: &Path) -> &Path {
+    if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    }
+}
+
 /// 收集远端执行所需的全部项目依赖，排除本机状态与无关密钥，拒绝 `..` 逃逸项目根。
 pub fn collect_deps(spec: &DepSpec) -> Result<CollectedDeps> {
-    let root_canon = std::fs::canonicalize(&spec.root)
-        .with_context(|| format!("项目根目录不存在: {}", spec.root.display()))?;
+    let root_input = effective_root(&spec.root);
+    let root_canon = std::fs::canonicalize(root_input)
+        .with_context(|| format!("项目根目录不存在: {}", root_input.display()))?;
     let pf = discover::project_file(&root_canon)
         .ok_or_else(|| anyhow!("缺少 codebaby.json（{}）", spec.root.display()))?;
     let project = load_strict::<Project>(&pf).context("项目配置错误")?;
@@ -1063,5 +1072,15 @@ mod tests {
         assert!(files.contains("collections/01-login.json"));
         assert!(files.contains("collections/02-order.json"));
         assert!(!files.contains("collections/03-ok.json"));
+    }
+
+    #[test]
+    fn effective_root_treats_empty_path_as_current_dir() {
+        assert_eq!(effective_root(Path::new("")), Path::new("."));
+        assert_eq!(effective_root(Path::new(".")), Path::new("."));
+        assert_eq!(
+            effective_root(Path::new("nested/proj")),
+            Path::new("nested/proj")
+        );
     }
 }
