@@ -150,8 +150,25 @@ fn shell(run: &str) -> Command {
     c
 }
 
+/// 向整个进程组（Unix）或子进程（非 Unix）发送指定信号
+pub(crate) fn signal_tree(child: &mut Child, sig: i32) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as libc::pid_t;
+        // SAFETY: 只发信号，不涉及内存；pgid 是本函数或服务端以 process_group(0) 起的进程组
+        unsafe {
+            libc::kill(-pgid, sig);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sig;
+        let _ = child.kill();
+    }
+}
+
 /// 结束整个进程组（Unix）/ 命令本身（Windows）
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         // process_group(0) 后进程组号就是子进程 pid；run() 在发信号之后才回收子进程，
@@ -170,7 +187,7 @@ fn kill_tree(child: &mut Child) {
 
 /// 子进程是否已退出（Unix 用 WNOWAIT 只查看不回收：在 wait 之前 pid 与进程组号都不会被复用）
 #[cfg(unix)]
-fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+pub(crate) fn has_exited(child: &mut Child) -> std::io::Result<bool> {
     let pid = child.id() as libc::id_t;
     loop {
         // SAFETY: info 是零初始化的 siginfo_t，waitid 只写入它
@@ -200,11 +217,11 @@ fn has_exited(child: &mut Child) -> std::io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+pub(crate) fn has_exited(child: &mut Child) -> std::io::Result<bool> {
     Ok(child.try_wait()?.is_some())
 }
 
-fn exit_code(status: &ExitStatus) -> Option<i32> {
+pub(crate) fn exit_code(status: &ExitStatus) -> Option<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
