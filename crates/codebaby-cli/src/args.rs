@@ -50,12 +50,45 @@ pub(crate) enum Cmd {
         #[arg(long)]
         fix: bool,
     },
-    /// 环境自检（AI 调度前置）：引擎 / 配置完整性 / 环境 / 用例 / 历史
+    /// 环境自检（AI 调度前置）：引擎 / 配置完整性 / 环境 / 用例 / 历史；`--remote` 探测远端 Runner
     Doctor {
         /// 检查 baseUrl 可达性所用的环境（缺省 defaultEnv）
         #[arg(short, long)]
         env: Option<String>,
         /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+        /// 检查远端 Runner 健康与能力（host[:port]，默认端口 17420）
+        #[arg(long, value_name = "ADDR")]
+        remote: Option<String>,
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        #[arg(long, value_name = "VAR")]
+        remote_token_env: Option<String>,
+    },
+    /// 启动远端 Runner 服务端（暴露带鉴权与工作区隔离的 HTTP/1.1 端口协议）
+    Serve {
+        /// 监听地址（缺省读 CODEBABY_SERVE_LISTEN 或 127.0.0.1:17420；127.0.0.1:0 随机端口）
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// 认证 Bearer Token（也可通过 --token-env 或 CODEBABY_SERVE_TOKEN 提供）
+        #[arg(long, value_name = "TOKEN", conflicts_with_all = ["token_env", "no_auth"])]
+        token: Option<String>,
+        /// 从指定环境变量读取认证 Token
+        #[arg(long, value_name = "VAR", conflicts_with_all = ["token", "no_auth"])]
+        token_env: Option<String>,
+        /// 允许免密监听（仅限受信任的本地/隔离网络调试）
+        #[arg(long, conflicts_with_all = ["token", "token_env"])]
+        no_auth: bool,
+        /// 任务隔离工作根目录（缺省在系统临时目录创建并在退出时清理）
+        #[arg(long, value_name = "DIR")]
+        work_dir: Option<PathBuf>,
+        /// 最大并发任务数
+        #[arg(long, default_value_t = 4, value_name = "N")]
+        max_jobs: usize,
+        /// 单个依赖归档或产物归档最大体积（MB）
+        #[arg(long, default_value_t = 256, value_name = "MB")]
+        max_bundle_mb: u64,
+        /// 就绪后输出结构化 JSON 状态行
         #[arg(long)]
         json: bool,
     },
@@ -218,6 +251,15 @@ pub(crate) enum Cmd {
         /// 不运行依赖的流程（needs）：只跑本流程自己的步骤
         #[arg(long)]
         no_needs: bool,
+        /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
+        #[arg(long, value_name = "ADDR", conflicts_with = "local", requires = "name")]
+        remote: Option<String>,
+        /// 强制在本机执行（忽略 codebaby.json remote）
+        #[arg(long, requires = "name")]
+        local: bool,
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        #[arg(long, value_name = "VAR", requires = "name")]
+        remote_token_env: Option<String>,
     },
     /// 环境：list / show / new / rename / cp / rm / default（与 Desktop 环境管理页同一实现）
     Env {
@@ -259,6 +301,15 @@ pub(crate) enum Cmd {
         /// 不写入运行历史
         #[arg(long)]
         no_history: bool,
+        /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
+        #[arg(long, value_name = "ADDR", conflicts_with = "local")]
+        remote: Option<String>,
+        /// 强制在本机执行（忽略 codebaby.json remote）
+        #[arg(long)]
+        local: bool,
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        #[arg(long, value_name = "VAR")]
+        remote_token_env: Option<String>,
     },
     /// 监听配置变更自动重跑（开发时挂终端）
     Watch {
@@ -313,6 +364,15 @@ pub(crate) enum Cmd {
         /// Web 用例显示浏览器窗口（缺省无界面运行；也可设 CODEBABY_HEADED=1）
         #[arg(long)]
         headed: bool,
+        /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
+        #[arg(long, value_name = "ADDR", conflicts_with = "local")]
+        remote: Option<String>,
+        /// 强制在本机执行（忽略 codebaby.json remote）
+        #[arg(long)]
+        local: bool,
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        #[arg(long, value_name = "VAR")]
+        remote_token_env: Option<String>,
     },
     /// 导出验收结果交给别人：缺省 = 全部用例的最新结果，一份 HTML（截图已嵌入，直接用浏览器打开）；也可导出某一次运行（与桌面端「导出结果」同一实现）
     Export {
@@ -970,6 +1030,230 @@ impl ScopeArgs {
                 VarScope::Collection(rel)
             }
             _ => VarScope::Project,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_parses_defaults_and_rejects_conflicting_auth_flags() {
+        let cli = Cli::try_parse_from(["codebaby", "serve"]).expect("serve defaults");
+        match cli.cmd {
+            Cmd::Serve {
+                listen,
+                token,
+                token_env,
+                no_auth,
+                work_dir,
+                max_jobs,
+                max_bundle_mb,
+                json,
+            } => {
+                assert!(listen.is_none());
+                assert!(token.is_none());
+                assert!(token_env.is_none());
+                assert!(!no_auth);
+                assert!(work_dir.is_none());
+                assert_eq!(max_jobs, 4);
+                assert_eq!(max_bundle_mb, 256);
+                assert!(!json);
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--token",
+            "tok-demo",
+            "--work-dir",
+            "work-dir-sample",
+            "--max-jobs",
+            "2",
+            "--max-bundle-mb",
+            "64",
+            "--json",
+        ])
+        .expect("serve with options");
+        match cli.cmd {
+            Cmd::Serve {
+                listen,
+                token,
+                work_dir,
+                max_jobs,
+                max_bundle_mb,
+                json,
+                ..
+            } => {
+                assert_eq!(listen.as_deref(), Some("127.0.0.1:0"));
+                assert_eq!(token.as_deref(), Some("tok-demo"));
+                assert_eq!(work_dir, Some(PathBuf::from("work-dir-sample")));
+                assert_eq!(max_jobs, 2);
+                assert_eq!(max_bundle_mb, 64);
+                assert!(json);
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        for bad in [
+            vec!["codebaby", "serve", "--token", "a", "--token-env", "ENV_A"],
+            vec!["codebaby", "serve", "--token", "a", "--no-auth"],
+            vec!["codebaby", "serve", "--token-env", "ENV_A", "--no-auth"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "expected conflict error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_and_verify_remote_local_flags_and_conflicts() {
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "run",
+            "--remote",
+            "runner.example:17420",
+            "--remote-token-env",
+            "MY_REMOTE_TOKEN",
+            "collections",
+        ])
+        .expect("run --remote");
+        match cli.cmd {
+            Cmd::Run {
+                remote,
+                local,
+                remote_token_env,
+                paths,
+                ..
+            } => {
+                assert_eq!(remote.as_deref(), Some("runner.example:17420"));
+                assert!(!local);
+                assert_eq!(remote_token_env.as_deref(), Some("MY_REMOTE_TOKEN"));
+                assert_eq!(paths, vec!["collections"]);
+            }
+            _ => panic!("expected Cmd::Run"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["codebaby", "run", "--remote", "test-host", "--local",]).is_err()
+        );
+
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "verify",
+            "--remote",
+            "test-host",
+            "--remote-token-env",
+            "MY_REMOTE_TOKEN",
+            "--plan",
+        ])
+        .expect("verify --remote --plan");
+        match cli.cmd {
+            Cmd::Verify {
+                remote,
+                local,
+                remote_token_env,
+                plan,
+                ..
+            } => {
+                assert_eq!(remote.as_deref(), Some("test-host"));
+                assert!(!local);
+                assert_eq!(remote_token_env.as_deref(), Some("MY_REMOTE_TOKEN"));
+                assert!(plan);
+            }
+            _ => panic!("expected Cmd::Verify"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["codebaby", "verify", "--remote", "test-host", "--local",])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn workflow_remote_requires_name_and_rejects_subcommands_or_local_conflict() {
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "workflow",
+            "smoke",
+            "--remote",
+            "test-host",
+            "--remote-token-env",
+            "MY_REMOTE_TOKEN",
+        ])
+        .expect("workflow <name> --remote");
+        match cli.cmd {
+            Cmd::Workflow {
+                name,
+                remote,
+                local,
+                remote_token_env,
+                ..
+            } => {
+                assert_eq!(name.as_deref(), Some("smoke"));
+                assert_eq!(remote.as_deref(), Some("test-host"));
+                assert!(!local);
+                assert_eq!(remote_token_env.as_deref(), Some("MY_REMOTE_TOKEN"));
+            }
+            _ => panic!("expected Cmd::Workflow"),
+        }
+
+        for bad in [
+            vec![
+                "codebaby",
+                "workflow",
+                "smoke",
+                "--remote",
+                "test-host",
+                "--local",
+            ],
+            vec!["codebaby", "workflow", "--remote", "test-host"],
+            vec!["codebaby", "workflow", "--local"],
+            vec![
+                "codebaby",
+                "workflow",
+                "--remote-token-env",
+                "MY_REMOTE_TOKEN",
+            ],
+            vec!["codebaby", "workflow", "list", "--remote", "test-host"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "expected clap rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_remote_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "doctor",
+            "--remote",
+            "runner.example:17420",
+            "--remote-token-env",
+            "MY_REMOTE_TOKEN",
+            "--json",
+        ])
+        .expect("doctor --remote");
+        match cli.cmd {
+            Cmd::Doctor {
+                remote,
+                remote_token_env,
+                json,
+                ..
+            } => {
+                assert_eq!(remote.as_deref(), Some("runner.example:17420"));
+                assert_eq!(remote_token_env.as_deref(), Some("MY_REMOTE_TOKEN"));
+                assert!(json);
+            }
+            _ => panic!("expected Cmd::Doctor"),
         }
     }
 }

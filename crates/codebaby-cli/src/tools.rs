@@ -887,3 +887,170 @@ fn print_vnc(out: &codebaby_core::vnc::VncOutput, json: bool) -> u8 {
     }
     code
 }
+
+pub(crate) struct ServeCliArgs {
+    pub(crate) listen: Option<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) token_env: Option<String>,
+    pub(crate) no_auth: bool,
+    pub(crate) work_dir: Option<PathBuf>,
+    pub(crate) max_jobs: usize,
+    pub(crate) max_bundle_mb: u64,
+    pub(crate) json: bool,
+}
+
+pub(crate) fn resolve_serve_listen(cli_listen: Option<&str>) -> anyhow::Result<String> {
+    if let Some(addr) = cli_listen {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--listen 不能为空");
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Ok(env_addr) = std::env::var(codebaby_core::remote::ENV_SERVE_LISTEN) {
+        let trimmed = env_addr.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Ok(format!("127.0.0.1:{}", codebaby_core::remote::DEFAULT_PORT))
+}
+
+pub(crate) fn resolve_serve_token(
+    cli_token: Option<&str>,
+    cli_token_env: Option<&str>,
+    no_auth: bool,
+) -> anyhow::Result<Option<String>> {
+    if no_auth {
+        return Ok(None);
+    }
+    if let Some(tok) = cli_token {
+        if tok.is_empty() {
+            anyhow::bail!("--token 不能为空");
+        }
+        return Ok(Some(tok.to_string()));
+    }
+    if let Some(var) = cli_token_env {
+        let var = var.trim();
+        if var.is_empty() {
+            anyhow::bail!("--token-env 不能为空");
+        }
+        let val = std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("环境变量 `{var}` 未设置或为空，无法读取服务端认证 Token")
+            })?;
+        return Ok(Some(val));
+    }
+    Ok(std::env::var(codebaby_core::remote::ENV_SERVE_TOKEN)
+        .ok()
+        .filter(|v| !v.is_empty()))
+}
+
+pub(crate) fn cmd_serve(a: ServeCliArgs) -> u8 {
+    use codebaby_core::remote::server::{serve, ServeConfig, ServeInfo};
+    let listen = match resolve_serve_listen(a.listen.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return fatal(format!("{e:#}")),
+    };
+    let token = match resolve_serve_token(a.token.as_deref(), a.token_env.as_deref(), a.no_auth) {
+        Ok(t) => t,
+        Err(e) => return fatal(format!("{e:#}")),
+    };
+    let cfg = ServeConfig {
+        listen,
+        token,
+        no_auth: a.no_auth,
+        work_dir: a.work_dir,
+        max_jobs: a.max_jobs,
+        max_bundle_mb: a.max_bundle_mb,
+        worker_exe: None,
+    };
+    let cancel = interrupt_cancel();
+    let json = a.json;
+    let on_ready = move |info: &ServeInfo| {
+        if json {
+            println!("{}", serde_json::to_string(info).unwrap_or_default());
+        } else {
+            println!(
+                "\x1b[32m✔\x1b[0m codebaby serve 监听 http://{}  workDir={}  maxJobs={}  maxBundle={}MB  auth={}",
+                info.listen_addr,
+                info.work_dir.display(),
+                info.max_jobs,
+                info.max_bundle_mb,
+                if info.auth_required { "token" } else { "disabled" }
+            );
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    };
+    match serve(cfg, on_ready, cancel) {
+        Ok(()) => 0,
+        Err(e) => fatal(format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn serve_listen_and_token_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_listen = std::env::var_os(codebaby_core::remote::ENV_SERVE_LISTEN);
+        let old_token = std::env::var_os(codebaby_core::remote::ENV_SERVE_TOKEN);
+
+        std::env::remove_var(codebaby_core::remote::ENV_SERVE_LISTEN);
+        std::env::remove_var(codebaby_core::remote::ENV_SERVE_TOKEN);
+
+        assert_eq!(resolve_serve_listen(None).unwrap(), "127.0.0.1:17420");
+        std::env::set_var(codebaby_core::remote::ENV_SERVE_LISTEN, "127.0.0.1:19999");
+        assert_eq!(resolve_serve_listen(None).unwrap(), "127.0.0.1:19999");
+        assert_eq!(
+            resolve_serve_listen(Some("127.0.0.1:0")).unwrap(),
+            "127.0.0.1:0"
+        );
+
+        assert_eq!(resolve_serve_token(None, None, false).unwrap(), None);
+        std::env::set_var(codebaby_core::remote::ENV_SERVE_TOKEN, "env-tok");
+        assert_eq!(
+            resolve_serve_token(None, None, false).unwrap().as_deref(),
+            Some("env-tok")
+        );
+        std::env::set_var("CODEBABY_TEST_SERVE_TOK_CUSTOM", "custom-tok");
+        assert_eq!(
+            resolve_serve_token(None, Some("CODEBABY_TEST_SERVE_TOK_CUSTOM"), false)
+                .unwrap()
+                .as_deref(),
+            Some("custom-tok")
+        );
+        assert_eq!(
+            resolve_serve_token(
+                Some("cli-tok"),
+                Some("CODEBABY_TEST_SERVE_TOK_CUSTOM"),
+                false
+            )
+            .unwrap()
+            .as_deref(),
+            Some("cli-tok")
+        );
+        assert_eq!(
+            resolve_serve_token(Some("cli-tok"), None, true).unwrap(),
+            None
+        );
+        assert!(resolve_serve_token(None, Some("CODEBABY_TEST_SERVE_TOK_MISSING"), false).is_err());
+
+        std::env::remove_var("CODEBABY_TEST_SERVE_TOK_CUSTOM");
+        match old_listen {
+            Some(v) => std::env::set_var(codebaby_core::remote::ENV_SERVE_LISTEN, v),
+            None => std::env::remove_var(codebaby_core::remote::ENV_SERVE_LISTEN),
+        }
+        match old_token {
+            Some(v) => std::env::set_var(codebaby_core::remote::ENV_SERVE_TOKEN, v),
+            None => std::env::remove_var(codebaby_core::remote::ENV_SERVE_TOKEN),
+        }
+    }
+}

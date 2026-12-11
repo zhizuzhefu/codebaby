@@ -1,4 +1,5 @@
 mod args;
+mod doctor;
 mod manage;
 mod output;
 mod term;
@@ -12,7 +13,7 @@ use tools::*;
 use clap::{Args, Parser, Subcommand};
 use codebaby_core::varstore::{self, VarDef, VarScope};
 use codebaby_core::{
-    config, doctor, envs, fmt, guide, history, importer, inspect, protocols, report, runner,
+    config, envs, fmt, guide, history, importer, inspect, protocols, remote, report, runner,
     scaffold, session, validate, verify, workflow,
 };
 use std::path::PathBuf;
@@ -21,6 +22,11 @@ use std::sync::Arc;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let proxy_override = if cli.no_proxy {
+        Some("off".to_string())
+    } else {
+        cli.proxy.clone()
+    };
     // 本次运行的代理覆盖：交给 core 统一解析（与 CODEBABY_PROXY 同一入口）
     if cli.no_proxy {
         std::env::set_var(codebaby_core::engine::proxy::ENV_OVERRIDE, "off");
@@ -75,7 +81,36 @@ fn main() -> ExitCode {
         } => cmd_new(NewCmd::Collection(a)),
         Cmd::Collection { action } => cmd_item(action.into()),
         Cmd::Fmt { paths, check, fix } => cmd_fmt(&paths, check, fix),
-        Cmd::Doctor { env, json } => cmd_doctor(env.as_deref(), json),
+        Cmd::Doctor {
+            env,
+            json,
+            remote,
+            remote_token_env,
+        } => doctor::run(
+            env.as_deref(),
+            json,
+            remote.as_deref(),
+            remote_token_env.as_deref(),
+        ),
+        Cmd::Serve {
+            listen,
+            token,
+            token_env,
+            no_auth,
+            work_dir,
+            max_jobs,
+            max_bundle_mb,
+            json,
+        } => cmd_serve(ServeCliArgs {
+            listen,
+            token,
+            token_env,
+            no_auth,
+            work_dir,
+            max_jobs,
+            max_bundle_mb,
+            json,
+        }),
         Cmd::Guide {
             init: true,
             update,
@@ -169,16 +204,27 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             no_needs,
-        } => cmd_workflow(WorkflowArgs {
-            no_needs,
-            name,
-            env,
-            dry_run,
-            verbose,
-            report,
-            json_stream,
-            no_history,
-        }),
+            remote,
+            local,
+            remote_token_env,
+        } => cmd_workflow(
+            WorkflowArgs {
+                no_needs,
+                name,
+                env,
+                dry_run,
+                verbose,
+                report,
+                json_stream,
+                no_history,
+            },
+            RemoteCliOpts {
+                remote,
+                local,
+                remote_token_env,
+            },
+            proxy_override,
+        ),
         Cmd::Verify {
             env,
             workflow,
@@ -188,13 +234,27 @@ fn main() -> ExitCode {
             output,
             json_stream,
             no_history,
+            remote,
+            local,
+            remote_token_env,
         } => {
             let selection = verify::Selection {
                 workflow,
                 required_cases,
             };
+            let remote_opts = RemoteCliOpts {
+                remote,
+                local,
+                remote_token_env,
+            };
             if plan {
-                cmd_verify_plan(env.as_deref(), report.as_deref(), &selection)
+                cmd_verify_plan(
+                    env.as_deref(),
+                    report.as_deref(),
+                    &selection,
+                    remote_opts,
+                    proxy_override,
+                )
             } else {
                 cmd_verify(
                     env,
@@ -203,6 +263,8 @@ fn main() -> ExitCode {
                     json_stream,
                     no_history,
                     selection,
+                    remote_opts,
+                    proxy_override,
                 )
             }
         }
@@ -227,6 +289,9 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             headed,
+            remote,
+            local,
+            remote_token_env,
         } => {
             let req = session::RunRequest {
                 paths,
@@ -241,7 +306,18 @@ fn main() -> ExitCode {
                 output,
                 headed,
             };
-            cmd_run(req, report.as_deref(), json_stream, no_history)
+            cmd_run(
+                req,
+                report.as_deref(),
+                json_stream,
+                no_history,
+                RemoteCliOpts {
+                    remote,
+                    local,
+                    remote_token_env,
+                },
+                proxy_override,
+            )
         }
         Cmd::Export {
             id,
@@ -278,15 +354,136 @@ fn fatal(e: impl std::fmt::Display) -> u8 {
     2
 }
 
+struct RemoteCliOpts {
+    remote: Option<String>,
+    local: bool,
+    remote_token_env: Option<String>,
+}
+
+fn load_project_for_remote(
+    root: Option<&std::path::Path>,
+    remote_opts: &RemoteCliOpts,
+) -> Result<Option<config::Project>, u8> {
+    if remote_opts.local || remote_opts.remote.is_some() {
+        return Ok(None);
+    }
+    let Some(r) = root else {
+        return Ok(None);
+    };
+    let Some(pf) = runner::discover::project_file(r) else {
+        return Ok(None);
+    };
+    match config::load_strict::<config::Project>(&pf) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => {
+            // 仅当 codebaby.json 确实写了 remote 配置却非法时阻断；其余既有本地夹具交还原有本地路径
+            let has_remote = std::fs::read_to_string(&pf)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v| v.get("remote").is_some());
+            if has_remote {
+                Err(fatal(format!("项目配置错误: {e:#}")))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn execute_remote(spec: &remote::client::RemoteExecSpec) -> u8 {
+    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let mut io = remote::client::RemoteIO {
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+    };
+    match remote::client::execute(spec, &mut io, interrupt_cancel()) {
+        Ok(code) => code,
+        Err(e) => fatal(format!("{e:#}")),
+    }
+}
+
+fn relative_paths_from_cwd(root: Option<&std::path::Path>, raw: &[String]) -> Vec<PathBuf> {
+    let Some(root_canon) = root.and_then(|r| std::fs::canonicalize(r).ok()) else {
+        return raw.iter().map(PathBuf::from).collect();
+    };
+    let cwd_rel = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .and_then(|c| c.strip_prefix(&root_canon).ok().map(PathBuf::from));
+    raw.iter()
+        .map(|p| {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                pb
+            } else if let Some(rel) = cwd_rel.as_ref().filter(|r| !r.as_os_str().is_empty()) {
+                rel.join(pb)
+            } else {
+                pb
+            }
+        })
+        .collect()
+}
+
 fn cmd_run(
     req: session::RunRequest,
     report: Option<&str>,
     json_stream: bool,
     no_history: bool,
+    remote_opts: RemoteCliOpts,
+    proxy_override: Option<String>,
 ) -> u8 {
     let fmt = report.unwrap_or("term");
     if let Err(e) = check_report_format(fmt) {
         return err(e);
+    }
+    let probe = req
+        .paths
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let root =
+        session::project_root(&probe).or_else(|| session::project_root(std::path::Path::new(".")));
+    let project = match load_project_for_remote(root.as_deref(), &remote_opts) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let target = match remote::client::resolve_target(
+        project.as_ref(),
+        remote_opts.remote.as_deref(),
+        remote_opts.local,
+        remote_opts.remote_token_env.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return fatal(format!("{e:#}")),
+    };
+    if let Some(target) = target {
+        let local_root = root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut rspec =
+            remote::client::RemoteExecSpec::new(target, local_root, remote::JobKind::Run);
+        rspec.env = req.env;
+        rspec.paths = relative_paths_from_cwd(root.as_deref(), &req.paths);
+        rspec.tags = req.tags;
+        rspec.name = req.name;
+        rspec.failed = req.failed;
+        rspec.fail_fast = req.fail_fast;
+        rspec.dry_run = req.dry_run;
+        rspec.verbose = req.verbose;
+        rspec.parallel = req.parallel;
+        rspec.report = report.map(String::from);
+        rspec.json_stream = json_stream;
+        rspec.no_history = no_history;
+        rspec.headed = req.headed;
+        rspec.output_dir = req
+            .output
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+            .map(PathBuf::from);
+        rspec.html_report_path = (fmt == "html").then(|| PathBuf::from("report.html"));
+        rspec.proxy_override = proxy_override;
+        rspec.source = run_source().into();
+        return execute_remote(&rspec);
     }
     let mut spec = req.to_spec(
         std::path::Path::new("."),
@@ -342,14 +539,46 @@ struct WorkflowArgs {
     no_history: bool,
 }
 
-fn cmd_workflow(a: WorkflowArgs) -> u8 {
+fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Option<String>) -> u8 {
     let fmt = a.report.as_deref().unwrap_or("term");
     if let Err(e) = check_report_format(fmt) {
         return err(e);
     }
     let Some(root) = session::project_root(std::path::Path::new(".")) else {
+        if remote_opts.remote.is_some() && !remote_opts.local {
+            return fatal("未找到项目根（codebaby.json）");
+        }
         return err("未找到项目根（codebaby.json）");
     };
+    let project = match load_project_for_remote(Some(&root), &remote_opts) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let target = match remote::client::resolve_target(
+        project.as_ref(),
+        remote_opts.remote.as_deref(),
+        remote_opts.local,
+        remote_opts.remote_token_env.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return fatal(format!("{e:#}")),
+    };
+    if let Some(target) = target {
+        let mut rspec =
+            remote::client::RemoteExecSpec::new(target, root, remote::JobKind::Workflow);
+        rspec.env = a.env;
+        rspec.workflow = Some(a.name);
+        rspec.dry_run = a.dry_run;
+        rspec.verbose = a.verbose;
+        rspec.html_report_path = (fmt == "html").then(|| PathBuf::from("report.html"));
+        rspec.report = a.report;
+        rspec.json_stream = a.json_stream;
+        rspec.no_history = a.no_history;
+        rspec.no_needs = a.no_needs;
+        rspec.proxy_override = proxy_override;
+        rspec.source = run_source().into();
+        return execute_remote(&rspec);
+    }
     let spec = workflow::WorkflowSpec {
         root,
         name: a.name.clone(),
@@ -436,7 +665,13 @@ fn cmd_workflow(a: WorkflowArgs) -> u8 {
     }
 }
 
-fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::Selection) -> u8 {
+fn cmd_verify_plan(
+    env: Option<&str>,
+    report: Option<&str>,
+    selection: &verify::Selection,
+    remote_opts: RemoteCliOpts,
+    proxy_override: Option<String>,
+) -> u8 {
     let root = match project_root_or_err() {
         Ok(root) => root,
         Err(code) => return code,
@@ -446,6 +681,28 @@ fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::
         return fatal(format!(
             "不支持的报告格式 {fmt}（verify --plan 可选 term / json）"
         ));
+    }
+    // 特例：只读静态预览 `verify --plan` 仅在显式传 `--remote` 时走远端
+    if remote_opts.remote.is_some() && !remote_opts.local {
+        let target = match remote::client::resolve_target(
+            None,
+            remote_opts.remote.as_deref(),
+            remote_opts.local,
+            remote_opts.remote_token_env.as_deref(),
+        ) {
+            Ok(Some(t)) => t,
+            Ok(None) => unreachable!("显式传入 --remote 且未传 --local 必定解析出 RemoteTarget"),
+            Err(e) => return fatal(format!("{e:#}")),
+        };
+        let mut rspec = remote::client::RemoteExecSpec::new(target, root, remote::JobKind::Verify);
+        rspec.env = env.map(String::from);
+        rspec.workflow = selection.workflow.clone();
+        rspec.required_cases = selection.required_cases.clone();
+        rspec.plan = true;
+        rspec.report = report.map(String::from);
+        rspec.proxy_override = proxy_override;
+        rspec.source = run_source().into();
+        return execute_remote(&rspec);
     }
     let plan = match verify::preview(&root, env, selection) {
         Ok(plan) => plan,
@@ -466,6 +723,7 @@ fn cmd_verify_plan(env: Option<&str>, report: Option<&str>, selection: &verify::
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_verify(
     env: Option<String>,
     report: Option<&str>,
@@ -473,6 +731,8 @@ fn cmd_verify(
     json_stream: bool,
     no_history: bool,
     selection: verify::Selection,
+    remote_opts: RemoteCliOpts,
+    proxy_override: Option<String>,
 ) -> u8 {
     let fmt = report.unwrap_or("term");
     if !matches!(fmt, "term" | "json" | "junit") {
@@ -484,6 +744,36 @@ fn cmd_verify(
         Ok(r) => r,
         Err(_) => return 2,
     };
+    let project = match load_project_for_remote(Some(&root), &remote_opts) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let target = match remote::client::resolve_target(
+        project.as_ref(),
+        remote_opts.remote.as_deref(),
+        remote_opts.local,
+        remote_opts.remote_token_env.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return fatal(format!("{e:#}")),
+    };
+    if let Some(target) = target {
+        let mut rspec = remote::client::RemoteExecSpec::new(target, root, remote::JobKind::Verify);
+        rspec.env = env;
+        rspec.workflow = selection.workflow;
+        rspec.required_cases = selection.required_cases;
+        rspec.plan = false;
+        rspec.report = report.map(String::from);
+        rspec.output_dir = output
+            .as_deref()
+            .filter(|o| !o.trim().is_empty())
+            .map(PathBuf::from);
+        rspec.json_stream = json_stream;
+        rspec.no_history = no_history;
+        rspec.proxy_override = proxy_override;
+        rspec.source = run_source().into();
+        return execute_remote(&rspec);
+    }
     let spec = verify::VerifySpec {
         root,
         env,
@@ -579,7 +869,7 @@ fn print_suggestions(status: &str, body: &str, is_bad: bool, exit_code: Option<u
 /// 执行用例的命令（run / workflow / verify / send）接住 Ctrl-C、SIGTERM、SIGHUP：
 /// 先取消运行（exec 命令在自己的进程组里收不到终端的 Ctrl-C，由引擎结束整个进程组），
 /// 2 秒内没收尾就直接以 128 + 信号号退出；再按一次 Ctrl-C 立即退出；启动时已被忽略的信号不接管
-fn interrupt_cancel() -> Option<runner::CancelToken> {
+pub(crate) fn interrupt_cancel() -> Option<runner::CancelToken> {
     codebaby_core::interrupt::install(|code| {
         std::thread::sleep(std::time::Duration::from_secs(2));
         std::process::exit(code.into());
@@ -829,28 +1119,6 @@ fn cmd_fmt(paths: &[String], check: bool, fix: bool) -> u8 {
         1
     } else {
         0
-    }
-}
-
-fn cmd_doctor(env: Option<&str>, json: bool) -> u8 {
-    let r = doctor::run(std::path::Path::new("."), env);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-    } else {
-        println!("\x1b[1mcodebaby doctor\x1b[0m");
-        for c in &r.checks {
-            let mark = match c.level {
-                doctor::CheckLevel::Ok => "\x1b[32m✔\x1b[0m",
-                doctor::CheckLevel::Warn => "\x1b[33m⚠\x1b[0m",
-                doctor::CheckLevel::Error => "\x1b[31m✘\x1b[0m",
-            };
-            println!("  {mark} {}", c.message);
-        }
-    }
-    if r.ok() {
-        0
-    } else {
-        2
     }
 }
 

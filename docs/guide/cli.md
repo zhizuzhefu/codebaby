@@ -87,6 +87,23 @@ codebaby verify --workflow smoke -e test --report json \
 - `coverage.required` / `coverage.checked` 是必验与已检查数量，`coverage.unverified[]` 给出文件、阶段、用户和原因。已执行但失败的断言也计入 `checked`，其失败记录在 `results[].tests[]`。通常 `0` 为通过、`1` 为用例失败、`2` 为验收不完整。`steps[]` 为各阶段，`blocked` 为阻断原因。原始执行计数仍在 `total`、`passed`、`failed`、`skipped`。
 - 全量验证时，固定了其他环境的流程显示为 `notRun`。如果这个环境没有可验收的用例，结论为验收不完整。
 
+## 远端执行（Runner）
+
+```bash
+# 远端主机启动服务（默认 127.0.0.1:17420；必须设 Token，除非显式传 --no-auth）
+CODEBABY_SERVE_TOKEN=... codebaby serve --listen 127.0.0.1:17420
+codebaby doctor --remote runner.example:17420 --json   # 探测远端健康、平台与协议能力
+
+# 本机触发远端执行（默认端口 17420；Token 读 --remote-token-env / codebaby.json remote.tokenEnv / CODEBABY_REMOTE_TOKEN）
+codebaby run --remote runner.example:17420 -e test --report html -o out/
+codebaby workflow smoke --remote test-host -e test
+codebaby verify --workflow smoke -e test --remote runner.example:17420
+codebaby run --local                                   # 忽略 codebaby.json 的默认 remote 配置，强制本机执行
+```
+
+- 优先级：`--local` > `--remote <ADDR>` > `codebaby.json` 的 `remote.address`（`{"remote": {"address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN", "timeoutMs": 30000}}`）> 本机执行。`verify --plan` 仅在显式传 `--remote` 时走远端。
+- 控制通道直连远端节点，不走业务 `--proxy`；`--proxy` / `--no-proxy` 会转发给远端 worker。产物（`.codebaby/runs/` 含截图、`report.html`、`-o` 响应文件）执行后自动拉回本机并清理远端隔离工作区。
+
 ## 其他
 
 `CODEBABY_HOME` 指定用户级根目录，项目建在 `<根>/projects/<名字>`；没设置时用 `~/.codebaby`。
@@ -99,7 +116,8 @@ codebaby guide --init                  # 已有项目补 AI 入口（加 --claud
 codebaby schema --all                  # 四类配置文件的 JSON Schema
 codebaby about                         # 版本、官网、源码、文档与反馈地址
 codebaby upgrade                       # 升级到最新版本（--check 只检查，有新版本时 exit 1；在 App 里的命令行随 App 自动更新）
-codebaby doctor                        # 环境自检：引擎 / 配置 / 环境文件 / baseUrl 可达 / 浏览器 / adb / agent-desktop 与权限
+codebaby doctor                        # 环境自检：引擎 / 配置 / 环境文件 / baseUrl 可达 / 浏览器 / adb / agent-desktop 与权限（--remote 探测远端 Runner）
+codebaby serve                         # 启动远端 Runner HTTP/1.1 服务（--listen / --token / --token-env / --no-auth / --max-jobs / --json）
 codebaby import openapi.json -o api/   # OpenAPI 3 / Swagger 2 / Postman v2.1 → 用例
 codebaby grpc list                     # gRPC 服务的全部方法；grpc describe <方法> 看请求消息骨架
 codebaby new case collections/chat 连接 --ws "{{wsBase}}/chat"   # 也有 --grpc <方法> / --web <地址> / --android <包名> / --desktop <应用> / --vnc <主机> / --exec <命令>
