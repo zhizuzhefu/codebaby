@@ -36,6 +36,7 @@ const CANCEL_CANCEL_TIMEOUT: Duration = Duration::from_millis(700);
 const CANCEL_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DELETE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(2_000);
+const MAX_CONTROL_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// 解析后的远端目标（`Debug` 输出隐藏 Token 明文）
 #[derive(Clone)]
@@ -397,7 +398,7 @@ async fn execute_job_lifecycle(
 
     let run_status = resp.status();
     if !run_status.is_success() {
-        let body = collect_body_bounded(resp.into_body(), timeout).await?;
+        let body = collect_body_bounded(resp.into_body(), timeout, MAX_CONTROL_BODY_BYTES).await?;
         ensure_success(
             run_status,
             &body,
@@ -453,14 +454,17 @@ async fn execute_job_lifecycle(
     let want_output = spec.output_dir.is_some() && has_output_dir;
 
     if want_history || want_html || want_output {
+        let max_bytes = spec.max_bundle_mb.max(1).saturating_mul(1024 * 1024);
+        let max_body_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let artifacts_path = format!("/v1/jobs/{job_id}/artifacts");
-        let pull_fut = send_control(
+        let pull_fut = send_control_with_limit(
             &spec.target,
             Method::GET,
             &artifacts_path,
             None,
             Bytes::new(),
             timeout,
+            max_body_usize,
         );
         let Some((status, body)) = run_cancellable(pull_fut, cancel).await? else {
             cancel_and_cleanup(&spec.target, &job_id).await;
@@ -475,7 +479,6 @@ async fn execute_job_lifecycle(
             spec.proxy_override.as_deref(),
         )?;
 
-        let max_bytes = spec.max_bundle_mb.max(1).saturating_mul(1024 * 1024);
         let staging = StagingDir::new()?;
         bundle::decode_gzip_to_dir(&body, staging.path(), max_bytes)
             .context("解压远端产物归档失败")?;
@@ -648,7 +651,12 @@ fn persist_pulled_artifacts(
         if let Some(dest_dir) = &spec.output_dir {
             let staged_out = staging.join(REMOTE_OUTPUT_REL);
             if staged_out.is_dir() {
-                copy_tree_atomic(&staged_out, dest_dir)?;
+                copy_tree_atomic_redacted(
+                    &staged_out,
+                    dest_dir,
+                    &spec.target,
+                    spec.proxy_override.as_deref(),
+                )?;
             }
         }
     }
@@ -706,6 +714,7 @@ fn persist_history(
     meta.command = local_command_line(spec, deps);
 
     mask::mask_report(&mut report);
+    redact_report_long_secrets(&mut report, &spec.target, spec.proxy_override.as_deref());
     report.compare = history::compare(&baseline, &report);
     if let Some(c) = report.compare.as_mut() {
         let for_flaky = RunReport::from_cases(
@@ -759,6 +768,28 @@ fn validate_history_id(id: &str) -> Result<()> {
 }
 
 fn copy_tree_atomic(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    copy_tree_with(src_dir, dst_dir, |bytes| bytes)
+}
+
+fn copy_tree_atomic_redacted(
+    src_dir: &Path,
+    dst_dir: &Path,
+    target: &RemoteTarget,
+    proxy_override: Option<&str>,
+) -> Result<()> {
+    copy_tree_with(src_dir, dst_dir, |bytes| {
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => redact_long_secrets(text, target, proxy_override).into_bytes(),
+            Err(_) => bytes,
+        }
+    })
+}
+
+fn copy_tree_with(
+    src_dir: &Path,
+    dst_dir: &Path,
+    transform: impl Fn(Vec<u8>) -> Vec<u8>,
+) -> Result<()> {
     for entry in WalkDir::new(src_dir).follow_links(false) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -774,6 +805,7 @@ fn copy_tree_atomic(src_dir: &Path, dst_dir: &Path) -> Result<()> {
         }
         let bytes = std::fs::read(entry.path())
             .with_context(|| format!("读取暂存产物失败: {}", entry.path().display()))?;
+        let bytes = transform(bytes);
         fsx::write(&target, &bytes)
             .with_context(|| format!("写入本机产物失败: {}", target.display()))?;
     }
@@ -932,19 +964,54 @@ async fn send_control(
     body: Bytes,
     timeout: Duration,
 ) -> Result<(StatusCode, Bytes)> {
+    send_control_with_limit(
+        target,
+        method,
+        path,
+        content_type,
+        body,
+        timeout,
+        MAX_CONTROL_BODY_BYTES,
+    )
+    .await
+}
+
+async fn send_control_with_limit(
+    target: &RemoteTarget,
+    method: Method,
+    path: &str,
+    content_type: Option<&str>,
+    body: Bytes,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(StatusCode, Bytes)> {
     let (resp, _guard) =
         open_stream_with_body(target, method, path, content_type, body, timeout).await?;
     let status = resp.status();
-    let bytes = collect_body_bounded(resp.into_body(), timeout).await?;
+    let bytes = collect_body_bounded(resp.into_body(), timeout, max_bytes).await?;
     Ok((status, bytes))
 }
 
-async fn collect_body_bounded(body: Incoming, timeout: Duration) -> Result<Bytes> {
-    let collected = tokio::time::timeout(timeout, body.collect())
-        .await
-        .map_err(|_| anyhow!("读取远端 Runner 响应体超时"))?
-        .map_err(|e| anyhow!("读取远端 Runner 响应体失败: {e}"))?;
-    Ok(collected.to_bytes())
+async fn collect_body_bounded(
+    mut body: Incoming,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Bytes> {
+    tokio::time::timeout(timeout, async {
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| anyhow!("读取远端 Runner 响应体失败: {e}"))?;
+            if let Some(data) = frame.data_ref() {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    bail!("远端 Runner 响应体大小超过上限（{max_bytes} 字节）");
+                }
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(Bytes::from(out))
+    })
+    .await
+    .map_err(|_| anyhow!("读取远端 Runner 响应体超时"))?
 }
 
 fn ensure_success(
@@ -1074,34 +1141,25 @@ fn redact_error(
 }
 
 fn redact_str(text: &str, target: &RemoteTarget, proxy_override: Option<&str>) -> String {
-    let mut out = text.to_string();
-    if let Some(tok) = target.token.as_deref().filter(|t| !t.is_empty()) {
-        if out.contains(tok) {
-            out = out.replace(tok, mask::MASK);
-        }
-    }
-    if let Some(p) = proxy_override.filter(|s| !s.is_empty()) {
-        let redacted_p = proxy::redact(p);
-        if out.contains(p) {
-            out = out.replace(p, &redacted_p);
-        }
-        if let Ok(parsed) = proxy::Proxy::parse(p) {
-            if let Some(pw) = parsed.pass.as_deref().filter(|s| !s.is_empty()) {
-                if out.contains(pw) {
-                    out = out.replace(pw, mask::MASK);
-                }
-            }
-        }
-    }
+    let out = redact_known_secrets(text, target, proxy_override, 1);
     redact_embedded_urls(&out)
 }
 
 fn redact_long_secrets(text: &str, target: &RemoteTarget, proxy_override: Option<&str>) -> String {
+    redact_known_secrets(text, target, proxy_override, mask::MIN_SECRET_LEN)
+}
+
+fn redact_known_secrets(
+    text: &str,
+    target: &RemoteTarget,
+    proxy_override: Option<&str>,
+    min_len: usize,
+) -> String {
     let mut out = text.to_string();
     if let Some(tok) = target
         .token
         .as_deref()
-        .filter(|t| t.chars().count() >= mask::MIN_SECRET_LEN)
+        .filter(|t| t.chars().count() >= min_len)
     {
         if out.contains(tok) {
             out = out.replace(tok, mask::MASK);
@@ -1116,7 +1174,7 @@ fn redact_long_secrets(text: &str, target: &RemoteTarget, proxy_override: Option
             if let Some(pw) = parsed
                 .pass
                 .as_deref()
-                .filter(|s| s.chars().count() >= mask::MIN_SECRET_LEN)
+                .filter(|s| s.chars().count() >= min_len)
             {
                 if out.contains(pw) {
                     out = out.replace(pw, mask::MASK);
@@ -1125,6 +1183,40 @@ fn redact_long_secrets(text: &str, target: &RemoteTarget, proxy_override: Option
         }
     }
     out
+}
+
+fn redact_report_long_secrets(
+    report: &mut RunReport,
+    target: &RemoteTarget,
+    proxy_override: Option<&str>,
+) {
+    let r = |s: &mut String| *s = redact_long_secrets(s, target, proxy_override);
+    report.blocked.iter_mut().for_each(r);
+    for issue in &mut report.issues {
+        r(&mut issue.message);
+    }
+    for c in &mut report.results {
+        r(&mut c.url);
+        c.curl.iter_mut().for_each(r);
+        c.error.iter_mut().for_each(r);
+        c.logs.iter_mut().for_each(r);
+        if let Some(req) = &mut c.request {
+            r(&mut req.url);
+            r(&mut req.body);
+            req.headers.iter_mut().for_each(|(_, v)| r(v));
+        }
+        if let Some(resp) = &mut c.response {
+            r(&mut resp.body);
+            r(&mut resp.stderr);
+            resp.headers.iter_mut().for_each(|(_, v)| r(v));
+            resp.frames.iter_mut().for_each(|f| r(&mut f.data));
+        }
+        for t in &mut c.tests {
+            r(&mut t.expr);
+            t.detail.iter_mut().for_each(r);
+            t.actual.iter_mut().for_each(r);
+        }
+    }
 }
 
 /// 对文本中夹带的 `scheme://user:pass@host` URL 片段调用 `proxy::redact`
@@ -1137,8 +1229,9 @@ fn redact_embedded_urls(text: &str) -> String {
     while let Some(scheme_sep) = rest.find("://") {
         let prefix = &rest[..scheme_sep];
         let scheme_start = prefix
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '.' && c != '-')
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && c != '+' && c != '.' && c != '-')
+            .map_or(0, |(i, c)| i + c.len_utf8());
         out.push_str(&rest[..scheme_start]);
         let after_scheme = &rest[scheme_start..];
         let url_end = after_scheme
@@ -2142,5 +2235,82 @@ mod tests {
         }
 
         assert!(res.unwrap().ok);
+    }
+
+    #[test]
+    fn redacts_credentialed_urls_adjacent_to_multibyte_utf8_without_panic() {
+        let target = RemoteTarget {
+            addr: parse_addr("127.0.0.1:17420").unwrap(),
+            token: Some("srv-tok-secret-012345".into()),
+            token_env: None,
+            timeout_ms: 5_000,
+        };
+        let proxy_url = "http://pxu:pxp-secret-678@127.0.0.1:18888";
+
+        for raw in [
+            format!("错误：{proxy_url}"),
+            format!("（{proxy_url}）"),
+            "错误：token=srv-tok-secret-012345，代理=（http://pxu:other-secret-999@127.0.0.1:18888）"
+                .to_string(),
+        ] {
+            let redacted = redact_str(&raw, &target, Some(proxy_url));
+            // 肯定断言（R-214a）
+            assert!(
+                redacted.contains("***") || redacted.contains(mask::MASK),
+                "expected redaction marker in: {redacted}"
+            );
+            // 否定断言（R-214a）
+            assert!(!redacted.contains("pxp-secret-678"), "leaked in: {redacted}");
+            assert!(!redacted.contains("other-secret-999"), "leaked in: {redacted}");
+            assert!(!redacted.contains("srv-tok-secret-012345"), "leaked in: {redacted}");
+        }
+
+        // 端到端 mock 校验服务端错误体含中文紧邻带凭据 URL 时不 panic 且仍执行 DELETE 清理
+        let tmp = tempfile::tempdir().unwrap();
+        write_file(&tmp.path().join("codebaby.json"), r#"{"version":1}"#);
+        write_file(
+            &tmp.path().join("collections/a.json"),
+            r#"{"request":{"method":"GET","url":"http://127.0.0.1"}}"#,
+        );
+        let (addr, recorded) =
+            spawn_mock_http(move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/health") => MockReply::json(200, &ok_health_json()),
+                ("POST", "/v1/jobs") => {
+                    MockReply::json(200, &serde_json::json!({"jobId": "job-utf8-1"}))
+                }
+                ("PUT", "/v1/jobs/job-utf8-1/bundle") => MockReply::json(
+                    400,
+                    &serde_json::json!({
+                        "error": "错误：（http://pxu:inline-pass-999@127.0.0.1:18888）不可达"
+                    }),
+                ),
+                ("DELETE", "/v1/jobs/job-utf8-1") => {
+                    MockReply::json(200, &serde_json::json!({"ok": true}))
+                }
+                _ => MockReply::json(404, &serde_json::json!({"error": "unexpected"})),
+            });
+        let spec = RemoteExecSpec::new(
+            RemoteTarget {
+                addr: parse_addr(&addr).unwrap(),
+                token: Some("srv-tok-secret-012345".into()),
+                token_env: None,
+                timeout_ms: 5_000,
+            },
+            tmp.path().to_path_buf(),
+            JobKind::Run,
+        );
+        let (mut out_b, mut err_b) = (Vec::new(), Vec::new());
+        let mut io = RemoteIO {
+            stdout: &mut out_b,
+            stderr: &mut err_b,
+        };
+        let err = execute(&spec, &mut io, None).unwrap_err().to_string();
+        assert!(err.contains("***"), "err={err}");
+        assert!(!err.contains("inline-pass-999"), "err={err}");
+        assert!(recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/v1/jobs/job-utf8-1"));
     }
 }
