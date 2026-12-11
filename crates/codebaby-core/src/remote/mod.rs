@@ -280,8 +280,8 @@ fn parse_optional_port(tail: &str) -> Result<u16> {
 }
 
 fn parse_port(raw: &str) -> Result<u16> {
-    if raw.is_empty() {
-        bail!("端口号不能为空");
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("端口号非法（需为 1-65535）: {raw}");
     }
     let port: u16 = raw
         .parse()
@@ -393,6 +393,7 @@ mod tests {
             "runner.example:17420?a=1",
             "runner.example:17420#frag",
             "runner.example:0",
+            "runner.example:+17420",
             "runner.example:99999",
             "runner.example:",
             ":17420",

@@ -10,7 +10,11 @@ use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"CBB1";
+const HEADER_BYTES: u64 = 8;
+const ENTRY_OVERHEAD_BYTES: u64 = 2 + 1 + 8;
 const MAX_PATH_BYTES: usize = 4096;
+/// 单个归档允许的最大条目数（防 0 字节多条目炸弹）
+pub const MAX_BUNDLE_ENTRIES: usize = 100_000;
 const FLAG_EXECUTABLE: u8 = 0x01;
 
 /// 单个归档条目
@@ -85,10 +89,16 @@ pub fn encode_from_paths(
     items: &[(PathBuf, String)],
     max_bytes: u64,
 ) -> Result<Vec<u8>> {
+    if items.len() > MAX_BUNDLE_ENTRIES {
+        bail!("打包条目数超出上限 ({MAX_BUNDLE_ENTRIES})");
+    }
+    if HEADER_BYTES > max_bytes {
+        bail!("打包依赖总大小超过上限 ({max_bytes} 字节)");
+    }
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     write_header(&mut enc, items.len())?;
     let mut seen = HashSet::with_capacity(items.len());
-    let mut total: u64 = 0;
+    let mut total: u64 = HEADER_BYTES;
 
     for (src, rel) in items {
         let full = if src.is_absolute() {
@@ -101,8 +111,10 @@ pub fn encode_from_paths(
         if !meta.is_file() {
             bail!("依赖路径不是普通文件: {}", full.display());
         }
+        let framing = ENTRY_OVERHEAD_BYTES + rel.len() as u64;
         let next_total = total
-            .checked_add(meta.len())
+            .checked_add(framing)
+            .and_then(|v| v.checked_add(meta.len()))
             .ok_or_else(|| anyhow::anyhow!("归档总大小溢出"))?;
         if next_total > max_bytes {
             bail!("打包依赖总大小超过上限 ({max_bytes} 字节)");
@@ -110,7 +122,8 @@ pub fn encode_from_paths(
         let bytes = std::fs::read(&full)
             .with_context(|| format!("读取依赖文件失败: {}", full.display()))?;
         total = total
-            .checked_add(bytes.len() as u64)
+            .checked_add(framing)
+            .and_then(|v| v.checked_add(bytes.len() as u64))
             .ok_or_else(|| anyhow::anyhow!("归档总大小溢出"))?;
         if total > max_bytes {
             bail!("打包依赖总大小超过上限 ({max_bytes} 字节)");
@@ -133,11 +146,50 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
-/// 流式校验并解压 `CBB1` + gzip 至 `dest`，严格检查路径安全与 `max_bytes` 上限。
+/// 限制总解压字节数（含归档头、路径、标志位、文件正文及尾部）的 Reader
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    max_bytes: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+            max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("归档解压总大小超过上限 ({} 字节)", self.max_bytes),
+                )),
+            };
+        }
+        let cap = buf.len().min(self.remaining as usize);
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// 流式校验并解压 `CBB1` + gzip 至 `dest`，严格检查条目数、路径安全与总解压字节 `max_bytes` 上限。
 pub fn decode_gzip_to_dir(data: &[u8], dest: &Path, max_bytes: u64) -> Result<BundleStats> {
     std::fs::create_dir_all(dest)
         .with_context(|| format!("创建解压目标目录失败: {}", dest.display()))?;
-    let mut dec = GzDecoder::new(data);
+    let mut dec = BoundedReader::new(GzDecoder::new(data), max_bytes);
 
     let mut magic = [0u8; 4];
     dec.read_exact(&mut magic)
@@ -150,6 +202,9 @@ pub fn decode_gzip_to_dir(data: &[u8], dest: &Path, max_bytes: u64) -> Result<Bu
     dec.read_exact(&mut count_buf)
         .context("读取 CBB1 条目数量失败")?;
     let count = u32::from_le_bytes(count_buf) as usize;
+    if count > MAX_BUNDLE_ENTRIES {
+        bail!("归档条目数超出上限 ({count} > {MAX_BUNDLE_ENTRIES})");
+    }
 
     let mut seen = HashSet::new();
     let mut stats = BundleStats::default();
@@ -186,13 +241,13 @@ pub fn decode_gzip_to_dir(data: &[u8], dest: &Path, max_bytes: u64) -> Result<Bu
         dec.read_exact(&mut data_len_buf)
             .with_context(|| format!("读取第 {idx} 个条目长度失败"))?;
         let data_len = u64::from_le_bytes(data_len_buf);
+        if data_len > dec.remaining {
+            bail!("归档解压体积超过上限 ({max_bytes} 字节)");
+        }
         let next_total = stats
             .total_bytes
             .checked_add(data_len)
             .ok_or_else(|| anyhow::anyhow!("归档解压总大小溢出"))?;
-        if next_total > max_bytes {
-            bail!("归档解压体积超过上限 ({max_bytes} 字节)");
-        }
 
         let target = dest.join(&rel_buf);
         if let Some(parent) = target.parent() {
@@ -405,5 +460,29 @@ mod tests {
         let dest_trunc = parent.path().join("trunc");
         std::fs::create_dir_all(&dest_trunc).unwrap();
         assert!(decode_gzip_to_dir(truncated, &dest_trunc, 1024 * 1024).is_err());
+
+        // 0 字节多条目炸弹（总解压头/路径字节超出 max_bytes）必须报错拒绝
+        let zero_entries: Vec<BundleEntry> = (0..64)
+            .map(|i| BundleEntry {
+                rel_path: format!("empty/f_{i:03}.txt"),
+                executable: false,
+                bytes: Vec::new(),
+            })
+            .collect();
+        let zero_bomb = encode_gzip(&zero_entries).unwrap();
+        let dest_zero = parent.path().join("zero_bomb");
+        std::fs::create_dir_all(&dest_zero).unwrap();
+        assert!(decode_gzip_to_dir(&zero_bomb, &dest_zero, 256).is_err());
+
+        // 条目数量超出上限（即使数据流已结束）必须报错拒绝
+        let mut huge_count_raw = Vec::new();
+        huge_count_raw.extend_from_slice(b"CBB1");
+        huge_count_raw.extend_from_slice(&(u32::MAX).to_le_bytes());
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&huge_count_raw).unwrap();
+        let huge_count_gz = enc.finish().unwrap();
+        let dest_count = parent.path().join("huge_count");
+        std::fs::create_dir_all(&dest_count).unwrap();
+        assert!(decode_gzip_to_dir(&huge_count_gz, &dest_count, 1024 * 1024).is_err());
     }
 }

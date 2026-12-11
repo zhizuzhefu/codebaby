@@ -67,8 +67,15 @@ impl Collector {
         }
         validate_rel_path(&rel_str)?;
         let full = self.root_canon.join(rel);
-        if full.is_file() {
-            self.files.entry(rel_str).or_insert(full);
+        if std::fs::symlink_metadata(&full).is_ok() {
+            let canon = std::fs::canonicalize(&full)
+                .with_context(|| format!("解析依赖路径失败: `{rel_str}`"))?;
+            if !canon.starts_with(&self.root_canon) {
+                bail!("依赖路径 `{rel_str}` 通过符号链接超出项目根目录");
+            }
+            if canon.is_file() {
+                self.files.entry(rel_str).or_insert(canon);
+            }
         }
         Ok(())
     }
@@ -273,7 +280,7 @@ fn lookup_workflow<'a>(project: &'a Project, name: &str) -> Result<&'a crate::co
 }
 
 fn collect_grpc_deps(collector: &mut Collector, project: &Project) -> Result<()> {
-    for raw in &project.grpc.protos {
+    for raw in project.grpc.protos.iter().chain(&project.grpc.import_paths) {
         let Some(rel) = resolve_dep_path(&collector.root_canon, Path::new(""), raw)? else {
             continue;
         };
@@ -284,15 +291,28 @@ fn collect_grpc_deps(collector: &mut Collector, project: &Project) -> Result<()>
             collector.add_dir_recursive(&rel, Some("proto"))?;
         }
     }
-    for raw in &project.grpc.import_paths {
-        let Some(rel) = resolve_dep_path(&collector.root_canon, Path::new(""), raw)? else {
-            continue;
-        };
-        let full = collector.root_canon.join(&rel);
-        if full.is_file() {
-            collector.add_rel(&rel)?;
-        } else if full.is_dir() {
-            collector.add_dir_recursive(&rel, Some("proto"))?;
+    Ok(())
+}
+
+fn collect_workflow_targets(
+    root_canon: &Path,
+    project: &Project,
+    wf_name: &str,
+    no_needs: bool,
+    ignore_expand_err: bool,
+    targets: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let steps = match workflow::expand(project, wf_name, &BTreeSet::new(), no_needs) {
+        Ok(steps) => steps,
+        Err(_) if ignore_expand_err => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for planned in steps {
+        if let Some(rel) = resolve_dep_path(root_canon, Path::new(""), &planned.step.run)? {
+            let full = root_canon.join(&rel);
+            if full.exists() {
+                targets.push(full);
+            }
         }
     }
     Ok(())
@@ -373,47 +393,32 @@ fn resolve_targets(
                 .workflow
                 .as_deref()
                 .ok_or_else(|| anyhow!("缺少流程名称"))?;
-            let steps = workflow::expand(project, wf_name, &BTreeSet::new(), spec.no_needs)?;
-            for planned in steps {
-                if let Some(rel) = resolve_dep_path(root_canon, Path::new(""), &planned.step.run)? {
-                    let full = root_canon.join(&rel);
-                    if full.exists() {
-                        targets.push(full);
-                    }
-                }
-            }
+            collect_workflow_targets(
+                root_canon,
+                project,
+                wf_name,
+                spec.no_needs,
+                false,
+                &mut targets,
+            )?;
         }
         JobKind::Verify => {
             if let Some(wf_name) = spec.workflow.as_deref() {
-                let steps = workflow::expand(project, wf_name, &BTreeSet::new(), false)?;
-                for planned in steps {
-                    if let Some(rel) =
-                        resolve_dep_path(root_canon, Path::new(""), &planned.step.run)?
-                    {
-                        let full = root_canon.join(&rel);
-                        if full.exists() {
-                            targets.push(full);
-                        }
-                    }
-                }
+                collect_workflow_targets(root_canon, project, wf_name, false, false, &mut targets)?;
             } else {
                 let col_dir = root_canon.join("collections");
                 if col_dir.is_dir() {
                     targets.push(col_dir);
                 }
                 for wf_name in project.workflows.keys() {
-                    if let Ok(steps) = workflow::expand(project, wf_name, &BTreeSet::new(), false) {
-                        for planned in steps {
-                            if let Some(rel) =
-                                resolve_dep_path(root_canon, Path::new(""), &planned.step.run)?
-                            {
-                                let full = root_canon.join(&rel);
-                                if full.exists() {
-                                    targets.push(full);
-                                }
-                            }
-                        }
-                    }
+                    collect_workflow_targets(
+                        root_canon,
+                        project,
+                        wf_name,
+                        false,
+                        true,
+                        &mut targets,
+                    )?;
                 }
             }
             for rc in &spec.required_cases {
@@ -846,6 +851,35 @@ mod tests {
                 "collections/sub/a.json".to_string(),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_config_escaping_project_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("proj");
+        let outside = parent.path().join("secret.json");
+        write_file(&outside, r#"{"vars":{"k":"secret"}}"#);
+        write_file(&root.join("codebaby.json"), r#"{"version":1}"#);
+        write_file(
+            &root.join("collections/a.json"),
+            r#"{"request":{"method":"GET","url":"http://127.0.0.1"}}"#,
+        );
+        std::fs::create_dir_all(root.join("envs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("envs/dev.json")).unwrap();
+
+        let err = collect_deps(&DepSpec {
+            root: root.clone(),
+            kind: JobKind::Run,
+            env: None,
+            paths: vec![],
+            failed: false,
+            workflow: None,
+            no_needs: false,
+            required_cases: vec![],
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("超出项目根目录"));
     }
 
     #[test]
