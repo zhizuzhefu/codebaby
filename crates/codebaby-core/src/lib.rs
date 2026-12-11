@@ -22,6 +22,7 @@ pub mod interrupt;
 pub mod mask;
 pub mod protocols;
 pub mod proxy_setting;
+pub mod remote;
 pub mod report;
 pub mod runner;
 pub mod scaffold;

@@ -29,7 +29,7 @@ curl = { version = "0.4", default-features = false, features = ["static-curl", "
 # gRPC / WebSocket 引擎：tokio 单线程运行时按次创建（与同步 runner 对接，不常驻线程）
 # gRPC：tonic 传输 + prost-reflect 动态消息（不需要生成代码）；描述来源 = .proto 文件（protox 纯 Rust 编译）或服务端反射
 # TLS：rustls（aws-lc，与内嵌 libcurl 共用同一套）+ 系统平台证书校验（与 libcurl 一致，钥匙串里的企业 / 自签 CA 同样生效）
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util", "sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 tonic-reflection = { version = "0.14", default-features = false }
@@ -38,7 +38,12 @@ prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
 http = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "client-legacy"] }
+http-body-util = "0.1"
+bytes = "1"
+flate2 = "1"
+subtle = "2"
 tower = { version = "0.5", features = ["util"] }
 tokio-stream = "0.1"
 futures-util = "0.3"
