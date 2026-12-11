@@ -33,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use walkdir::WalkDir;
 
 const MAX_SPEC_BODY_BYTES: usize = 1024 * 1024;
@@ -118,10 +118,11 @@ pub fn probe_capabilities() -> Capabilities {
 
 enum JobState {
     Created,
+    Uploading,
     Bundled,
     Running {
         cancel: CancelToken,
-        done: Arc<Notify>,
+        done: watch::Receiver<bool>,
     },
     Finished,
 }
@@ -195,7 +196,7 @@ impl ServerState {
                         JobState::Finished => {
                             now.duration_since(job.updated_at) >= self.finished_ttl
                         }
-                        JobState::Running { .. } => false,
+                        JobState::Uploading | JobState::Running { .. } => false,
                     };
                     expired.then(|| id.clone())
                 })
@@ -230,9 +231,7 @@ impl ServerState {
                 }
             }
         }
-        for done in running_waits {
-            let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done.notified()).await;
-        }
+        futures_util::future::join_all(running_waits.into_iter().map(wait_job_done)).await;
         {
             let mut jobs = self.jobs.lock().await;
             for (_, job) in jobs.drain() {
@@ -633,8 +632,8 @@ async fn handle_upload_bundle(
     }
 
     let (job_dir, workspace_dir) = {
-        let jobs = state.jobs.lock().await;
-        let Some(job) = jobs.get(id) else {
+        let mut jobs = state.jobs.lock().await;
+        let Some(job) = jobs.get_mut(id) else {
             return json_error(StatusCode::NOT_FOUND, "not_found", "任务不存在");
         };
         if !matches!(job.state, JobState::Created) {
@@ -644,13 +643,21 @@ async fn handle_upload_bundle(
                 "当前任务状态不允许上传依赖包",
             );
         }
+        job.state = JobState::Uploading;
+        job.updated_at = Instant::now();
         (job.job_dir.clone(), job.workspace_dir.clone())
     };
 
     let limit = usize::try_from(state.max_bundle_bytes).unwrap_or(usize::MAX);
     let bytes = match read_limited_body(req.into_body(), limit).await {
         Ok(b) => b,
-        Err(resp) => return *resp,
+        Err(resp) => {
+            let mut jobs = state.jobs.lock().await;
+            jobs.remove(id);
+            drop(jobs);
+            state.remove_job_dir(&job_dir);
+            return *resp;
+        }
     };
 
     state.track_dir(&job_dir);
@@ -669,7 +676,7 @@ async fn handle_upload_bundle(
                 state.remove_job_dir(&job_dir);
                 return json_error(StatusCode::NOT_FOUND, "not_found", "任务已取消或过期");
             };
-            if !matches!(job.state, JobState::Created) {
+            if !matches!(job.state, JobState::Uploading) {
                 return json_error(StatusCode::CONFLICT, "invalid_state", "任务状态已变更");
             }
             job.state = JobState::Bundled;
@@ -702,10 +709,12 @@ async fn handle_run_job(
     id: &str,
     req: http::Request<Incoming>,
 ) -> Response<BoxBody> {
-    let _ = read_limited_body(req.into_body(), MAX_EMPTY_BODY_BYTES).await;
+    if let Err(resp) = read_limited_body(req.into_body(), MAX_EMPTY_BODY_BYTES).await {
+        return *resp;
+    }
 
     let job_cancel = CancelToken::new();
-    let done_notify = Arc::new(Notify::new());
+    let (done_tx, done_rx) = watch::channel(false);
     let (spec, job_dir, workspace_dir) = {
         let mut jobs = state.jobs.lock().await;
         let Some(job) = jobs.get_mut(id) else {
@@ -720,7 +729,7 @@ async fn handle_run_job(
         }
         job.state = JobState::Running {
             cancel: job_cancel.clone(),
-            done: done_notify.clone(),
+            done: done_rx,
         };
         job.updated_at = Instant::now();
         (
@@ -737,7 +746,7 @@ async fn handle_run_job(
             jobs.remove(id);
             drop(jobs);
             state.remove_job_dir(&job_dir);
-            done_notify.notify_waiters();
+            let _ = done_tx.send(true);
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_spec",
@@ -770,7 +779,7 @@ async fn handle_run_job(
             jobs.remove(id);
             drop(jobs);
             state.remove_job_dir(&job_dir);
-            done_notify.notify_waiters();
+            let _ = done_tx.send(true);
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "spawn_failed",
@@ -795,7 +804,7 @@ async fn handle_run_job(
             child,
             tx,
             job_cancel,
-            done_notify,
+            done_tx,
         );
     });
 
@@ -846,6 +855,10 @@ async fn handle_get_artifacts(state: &ServerState, id: &str) -> Response<BoxBody
     }
 }
 
+async fn wait_job_done(mut done: watch::Receiver<bool>) {
+    let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done.wait_for(|&v| v)).await;
+}
+
 async fn cancel_or_cleanup_job(
     state: &ServerState,
     id: &str,
@@ -865,7 +878,7 @@ async fn cancel_or_cleanup_job(
                 cancel.cancel();
                 Some(done.clone())
             }
-            JobState::Created | JobState::Bundled | JobState::Finished => {
+            JobState::Created | JobState::Uploading | JobState::Bundled | JobState::Finished => {
                 if let Some(removed) = jobs.remove(id) {
                     drop(jobs);
                     state.remove_job_dir(&removed.job_dir);
@@ -875,7 +888,7 @@ async fn cancel_or_cleanup_job(
         }
     };
     if let Some(done) = wait_done {
-        let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, done.notified()).await;
+        wait_job_done(done).await;
         if remove_after_wait {
             let removed = {
                 let mut jobs = state.jobs.lock().await;
@@ -981,7 +994,7 @@ fn run_worker_and_stream(
     mut child: std::process::Child,
     tx: mpsc::Sender<Bytes>,
     job_cancel: CancelToken,
-    done_notify: Arc<Notify>,
+    done_tx: watch::Sender<bool>,
 ) {
     let drain = Arc::new((Mutex::new(PipeDrain::default()), Condvar::new()));
     if let Some(o) = child.stdout.take() {
@@ -1015,9 +1028,12 @@ fn run_worker_and_stream(
             let hb = StreamFrame::Heartbeat { ts_ms: now_ms() };
             if let Ok(mut line) = serde_json::to_vec(&hb) {
                 line.push(b'\n');
-                if tx.blocking_send(Bytes::from(line)).is_err() {
-                    cancelled = true;
-                    break;
+                match tx.try_send(Bytes::from(line)) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        cancelled = true;
+                        break;
+                    }
                 }
             }
             last_hb = Instant::now();
@@ -1027,7 +1043,10 @@ fn run_worker_and_stream(
 
     if cancelled {
         terminate_worker_group(&mut child);
-        let _ = wait_pipes_drained(&drain, Instant::now() + Duration::from_millis(200));
+        if !wait_pipes_drained(&drain, Instant::now() + Duration::from_millis(200)) {
+            kill_tree(&mut child);
+            let _ = wait_pipes_drained(&drain, Instant::now() + Duration::from_millis(200));
+        }
         let status = child.wait().ok();
         let code = status
             .as_ref()
@@ -1052,7 +1071,7 @@ fn run_worker_and_stream(
             jobs.remove(job_id);
         });
         state.remove_job_dir(job_dir);
-        done_notify.notify_waiters();
+        let _ = done_tx.send(true);
         return;
     }
 
@@ -1102,10 +1121,10 @@ fn run_worker_and_stream(
             job.updated_at = Instant::now();
         }
     });
-    done_notify.notify_waiters();
+    let _ = done_tx.send(true);
 }
 
-/// R-9076：先向独立进程组发 `SIGTERM` 宽限，未退出再发 `SIGKILL`（`kill_tree`），由调用方 `wait()` 回收。
+/// R-9076：先向独立进程组发 `SIGTERM` 宽限；无论直接子进程是否已提前退出，都在 `child.wait()` 之前对整组执行 `kill_tree` 兜底清理残存孙进程，避免 PID/PGID 复用风险。
 fn terminate_worker_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -1113,7 +1132,7 @@ fn terminate_worker_group(child: &mut std::process::Child) {
         let deadline = Instant::now() + CANCEL_GRACE;
         while Instant::now() < deadline {
             if matches!(has_exited(child), Ok(true)) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2267,6 +2286,112 @@ exit 1
         );
         std::thread::sleep(Duration::from_millis(200));
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_kills_sigterm_ignoring_grandchild_even_when_direct_worker_exits_early() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let work_dir = tempfile::tempdir().unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("orphan-marker.txt");
+        let worker = marker_dir.path().join("tricky-worker.sh");
+        // 直接子进程收到 SIGTERM 立刻 exit 0，而孙进程忽略 SIGTERM 且关闭标准流
+        std::fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\ntrap 'exit 0' TERM\n(trap '' TERM; sleep 0.4; touch '{}') >/dev/null 2>&1 &\necho started\nsleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let srv = spawn_test_server(ServeConfig {
+            token: Some(TEST_TOKEN.into()),
+            work_dir: Some(work_dir.path().to_path_buf()),
+            worker_exe: Some(worker),
+            ..Default::default()
+        });
+
+        let spec = serde_json::to_vec(&RemoteJobSpec::new(JobKind::Run)).unwrap();
+        let (st, _, b) = http_request(
+            &srv.addr,
+            "POST",
+            "/v1/jobs",
+            Some(TEST_TOKEN),
+            Some("application/json"),
+            &spec,
+        );
+        assert_eq!(st, 201);
+        let created: CreateJobResponse = serde_json::from_slice(&b).unwrap();
+        let bundle = encode_gzip(&[BundleEntry {
+            rel_path: "codebaby.json".into(),
+            executable: false,
+            bytes: b"{}".to_vec(),
+        }])
+        .unwrap();
+        let (st_put, _, _) = http_request(
+            &srv.addr,
+            "PUT",
+            &format!("/v1/jobs/{}/bundle", created.job_id),
+            Some(TEST_TOKEN),
+            Some(MIME_BUNDLE),
+            &bundle,
+        );
+        assert_eq!(st_put, 200);
+
+        let mut run_stream = TcpStream::connect(&srv.addr).unwrap();
+        run_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "POST /v1/jobs/{}/run HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAuthorization: Bearer {TEST_TOKEN}\r\n{HEADER_PROTOCOL}: {PROTOCOL_VERSION}\r\nContent-Length: 0\r\n\r\n",
+            created.job_id, srv.addr
+        );
+        run_stream.write_all(req.as_bytes()).unwrap();
+        run_stream.flush().unwrap();
+
+        let mut reader = BufReader::new(run_stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let w = Instant::now();
+        let mut saw = false;
+        while w.elapsed() < Duration::from_secs(3) {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if line.contains("\"stdout\"") {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw);
+
+        let (st_cancel, _, _) = http_request(
+            &srv.addr,
+            "POST",
+            &format!("/v1/jobs/{}/cancel", created.job_id),
+            Some(TEST_TOKEN),
+            None,
+            b"",
+        );
+        assert_eq!(st_cancel, 200);
+        assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 0);
+
+        // 等待超过孙进程 sleep 0.4s 的窗口，确认孙进程已被 kill_tree 清理而未成为孤儿
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            !marker.exists(),
+            "SIGTERM-ignoring grandchild survived after direct child exited!"
+        );
     }
 
     #[test]
