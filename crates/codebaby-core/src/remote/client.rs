@@ -4,8 +4,8 @@ use super::{
     bundle,
     deps::{self, CollectedDeps, DepSpec},
     parse_addr, validate_rel_path, CreateJobResponse, ErrorBody, HealthResponse, JobKind,
-    ParsedAddr, RemoteJobSpec, StreamFrame, DEFAULT_MAX_BUNDLE_MB, ENV_REMOTE_TOKEN,
-    HEADER_PROTOCOL, MIME_BUNDLE, PROTOCOL_VERSION, REMOTE_OUTPUT_REL,
+    ParsedAddr, RemoteJobSpec, StreamFrame, DEFAULT_MAX_BUNDLE_MB, ENV_TOKEN, HEADER_PROTOCOL,
+    MIME_BUNDLE, PROTOCOL_VERSION, REMOTE_OUTPUT_REL,
 };
 use crate::config::Project;
 use crate::engine::proxy;
@@ -167,10 +167,10 @@ pub fn resolve_target(
         let val = read_required_token_env(var, "codebaby.json remote.tokenEnv")?;
         (Some(val), Some(var.to_string()))
     } else {
-        let val = std::env::var(ENV_REMOTE_TOKEN)
+        let val = std::env::var(ENV_TOKEN)
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let env_name = val.as_ref().map(|_| ENV_REMOTE_TOKEN.to_string());
+        let env_name = val.as_ref().map(|_| ENV_TOKEN.to_string());
         (val, env_name)
     };
 
@@ -938,7 +938,7 @@ async fn open_stream_with_body(
     if let Some(tok) = &target.token {
         let val = format!("Bearer {tok}");
         let hv = HeaderValue::from_str(&val).map_err(|_| {
-            let src = target.token_env.as_deref().unwrap_or(ENV_REMOTE_TOKEN);
+            let src = target.token_env.as_deref().unwrap_or(ENV_TOKEN);
             anyhow!("远端 Token 包含非法请求头字符（请检查环境变量 `{src}`）")
         })?;
         builder = builder.header(http::header::AUTHORIZATION, hv);
@@ -1029,7 +1029,7 @@ fn ensure_success(
         StatusCode::UNAUTHORIZED => {
             let hint = match target.token_env.as_deref() {
                 Some(var) => format!("请检查环境变量 `{var}` 的 Bearer Token"),
-                None => format!("请设置 `{ENV_REMOTE_TOKEN}` 或传入 `--remote-token-env`"),
+                None => format!("请设置 `{ENV_TOKEN}` 或传入 `--remote-token-env`"),
             };
             if detail.is_empty() {
                 bail!("{action} 认证失败（HTTP 401）：{hint}");
@@ -1480,7 +1480,8 @@ mod tests {
     #[test]
     fn resolve_target_priority_matrix_and_missing_token_env() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var(ENV_REMOTE_TOKEN);
+        let old_token = std::env::var_os(ENV_TOKEN);
+        std::env::remove_var(ENV_TOKEN);
         std::env::set_var("CB_T4_PROJ_TOK", "proj-tok-secret");
         std::env::set_var("CB_T4_CLI_TOK", "cli-tok-secret");
         std::env::remove_var("CB_T4_MISSING_TOK");
@@ -1521,7 +1522,7 @@ mod tests {
         assert!(!dbg.contains("proj-tok-secret"));
 
         // 4. `--remote` 覆盖 `project.remote`，且不继承 `project.remote.tokenEnv`
-        std::env::set_var(ENV_REMOTE_TOKEN, "default-tok-secret");
+        std::env::set_var(ENV_TOKEN, "default-tok-secret");
         let from_cli = resolve_target(Some(&proj), Some("runner.example:19000"), false, None)
             .unwrap()
             .unwrap();
@@ -1553,8 +1554,8 @@ mod tests {
             .to_string();
         assert!(err2.contains("CB_T4_MISSING_TOK"), "err2={err2}");
 
-        // 7. 未显式指定具名变量且无 CODEBABY_REMOTE_TOKEN 时允许 token=None（适配 --no-auth 节点）
-        std::env::remove_var(ENV_REMOTE_TOKEN);
+        // 7. 未显式指定具名变量且无 CODEBABY_TOKEN 时允许 token=None（适配 --no-auth 节点）
+        std::env::remove_var(ENV_TOKEN);
         let no_tok = resolve_target(None, Some("127.0.0.1:17420"), false, None)
             .unwrap()
             .unwrap();
@@ -1562,6 +1563,10 @@ mod tests {
 
         std::env::remove_var("CB_T4_PROJ_TOK");
         std::env::remove_var("CB_T4_CLI_TOK");
+        match old_token {
+            Some(v) => std::env::set_var(ENV_TOKEN, v),
+            None => std::env::remove_var(ENV_TOKEN),
+        }
     }
 
     #[test]
@@ -1615,7 +1620,7 @@ mod tests {
         let target_401 = RemoteTarget {
             addr: parse_addr(&addr_401).unwrap(),
             token: Some(token.into()),
-            token_env: Some("CODEBABY_REMOTE_TOKEN".into()),
+            token_env: Some(ENV_TOKEN.into()),
             timeout_ms: 5_000,
         };
         let err_401 = check_health(&target_401).unwrap_err().to_string();

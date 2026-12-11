@@ -1031,7 +1031,7 @@ mod tests {
         let doc = json!({
             "workflows": {"smoke": {"steps": [{"run": "collections"}]}},
             "grpc": {"protos": ["protos"]},
-            "remote": {"timeoutMs": 5000, "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN"},
+            "remote": {"timeoutMs": 5000, "address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN"},
             "proxy": {"enabled": true, "url": "socks5://127.0.0.1:1080"},
             "version": 1
         });

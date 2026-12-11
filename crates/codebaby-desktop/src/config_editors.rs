@@ -971,7 +971,7 @@ mod tests {
   "version": 1,
   "defaultEnv": "dev",
   "vars": { "baseUrl": "http://127.0.0.1:8080" },
-  "remote": { "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN" },
+  "remote": { "address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN" },
   "workflows": { "smoke": { "steps": [{ "run": "collections" }] } }
 }
 "#,
@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(merged["defaultEnv"], "test");
         assert_eq!(
             merged["remote"],
-            json!({ "address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN" })
+            json!({ "address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN" })
         );
         assert_eq!(merged["vars"]["baseUrl"], "http://127.0.0.1:8080");
         assert_eq!(

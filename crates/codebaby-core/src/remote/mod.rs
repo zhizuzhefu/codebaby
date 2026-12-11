@@ -19,12 +19,10 @@ pub const DEFAULT_MAX_JOBS: usize = 4;
 /// 默认最大依赖归档体积（MB）
 pub const DEFAULT_MAX_BUNDLE_MB: u64 = 256;
 
-/// 服务端 Token 环境变量名
-pub const ENV_SERVE_TOKEN: &str = "CODEBABY_SERVE_TOKEN";
+/// 服务端与客户端默认 Token 环境变量名
+pub const ENV_TOKEN: &str = "CODEBABY_TOKEN";
 /// 服务端监听地址环境变量名
 pub const ENV_SERVE_LISTEN: &str = "CODEBABY_SERVE_LISTEN";
-/// 客户端默认 Token 环境变量名
-pub const ENV_REMOTE_TOKEN: &str = "CODEBABY_REMOTE_TOKEN";
 
 /// 控制面协议版本请求头
 pub const HEADER_PROTOCOL: &str = "X-Codebaby-Protocol";

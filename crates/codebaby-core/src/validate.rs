@@ -2450,7 +2450,7 @@ mod tests {
 
         for valid in [
             r#"{"address":"test-host"}"#,
-            r#"{"address":"127.0.0.1:17420","tokenEnv":"CODEBABY_REMOTE_TOKEN","timeoutMs":5000}"#,
+            r#"{"address":"127.0.0.1:17420","tokenEnv":"CODEBABY_TOKEN","timeoutMs":5000}"#,
             r#"{"address":"[::1]:17420"}"#,
             r#"{"address":"http://runner.example:17420"}"#,
         ] {

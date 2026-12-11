@@ -4,8 +4,8 @@ use super::bundle::{decode_gzip_to_dir, encode_from_paths};
 use super::{
     constant_time_eq, validate_rel_path, Capabilities, CreateJobResponse, ErrorBody,
     HealthResponse, JobKind, RemoteJobSpec, StreamFrame, DEFAULT_MAX_BUNDLE_MB, DEFAULT_MAX_JOBS,
-    DEFAULT_PORT, ENV_REMOTE_TOKEN, ENV_SERVE_LISTEN, ENV_SERVE_TOKEN, HEADER_PROTOCOL,
-    MIME_BUNDLE, PROTOCOL_VERSION, REMOTE_OUTPUT_REL,
+    DEFAULT_PORT, ENV_SERVE_LISTEN, ENV_TOKEN, HEADER_PROTOCOL, MIME_BUNDLE, PROTOCOL_VERSION,
+    REMOTE_OUTPUT_REL,
 };
 use crate::engine::exec::{
     exit_code as process_exit_code, has_exited, kill_tree, signal_tree, EXEC_DRAIN_GRACE_MS,
@@ -109,7 +109,7 @@ pub fn probe_capabilities() -> Capabilities {
         ws: true,
         exec: true,
         vnc: true,
-        web: crate::engine::cdp::find_browser(None).is_ok(),
+        web: crate::engine::web::find_browser(None).is_ok(),
         android: crate::engine::android::find_adb(None).is_ok(),
         desktop: cfg!(target_os = "macos")
             && crate::engine::desktop::AgentDesktop::from_config(&Default::default()).is_ok(),
@@ -288,7 +288,7 @@ where
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
                 anyhow!(
-                    "未配置认证 Token：请传入 --token / --token-env 或设置 {ENV_SERVE_TOKEN}，或显式传入 --no-auth 允许免密监听"
+                    "未配置认证 Token：请传入 --token / --token-env 或设置 {ENV_TOKEN}，或显式传入 --no-auth 允许免密监听"
                 )
             })?;
         if tok.chars().any(|c| c.is_control()) {
@@ -761,9 +761,8 @@ async fn handle_run_job(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_remove(ENV_SERVE_TOKEN)
+        .env_remove(ENV_TOKEN)
         .env_remove(ENV_SERVE_LISTEN)
-        .env_remove(ENV_REMOTE_TOKEN)
         .env_remove(crate::engine::proxy::ENV_OVERRIDE);
 
     #[cfg(unix)]
@@ -2439,5 +2438,36 @@ exit 1
             assert_eq!(state.active_job_count().await, 0);
             assert!(!job_dir.exists());
         });
+    }
+
+    #[test]
+    fn probe_capabilities_web_matches_engine_web_discovery() {
+        let _guard = crate::engine::cdp::BROWSER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_cb = std::env::var_os("CODEBABY_BROWSER");
+        let old_cp = std::env::var_os("CHROME_PATH");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_chrome_dev = tmp.path().join("Google Chrome Dev");
+        std::fs::write(&fake_chrome_dev, b"").unwrap();
+
+        std::env::remove_var("CODEBABY_BROWSER");
+        std::env::set_var("CHROME_PATH", &fake_chrome_dev);
+        assert!(crate::engine::web::find_browser(None).is_ok());
+        assert!(probe_capabilities().web);
+
+        std::env::set_var("CODEBABY_BROWSER", tmp.path().join("no-such-browser"));
+        assert!(crate::engine::web::find_browser(None).is_err());
+        assert!(!probe_capabilities().web);
+
+        match old_cb {
+            Some(v) => std::env::set_var("CODEBABY_BROWSER", v),
+            None => std::env::remove_var("CODEBABY_BROWSER"),
+        }
+        match old_cp {
+            Some(v) => std::env::set_var("CHROME_PATH", v),
+            None => std::env::remove_var("CHROME_PATH"),
+        }
     }
 }

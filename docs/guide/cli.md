@@ -91,17 +91,17 @@ codebaby verify --workflow smoke -e test --report json \
 
 ```bash
 # 远端主机启动服务（默认 127.0.0.1:17420；必须设 Token，除非显式传 --no-auth）
-CODEBABY_SERVE_TOKEN=... codebaby serve --listen 127.0.0.1:17420
+CODEBABY_TOKEN=... codebaby serve --listen 127.0.0.1:17420
 codebaby doctor --remote runner.example:17420 --json   # 探测远端健康、平台与协议能力
 
-# 本机触发远端执行（默认端口 17420；Token 读 --remote-token-env / codebaby.json remote.tokenEnv / CODEBABY_REMOTE_TOKEN）
+# 本机触发远端执行（默认端口 17420；Token 读 --remote-token-env / codebaby.json remote.tokenEnv / CODEBABY_TOKEN）
 codebaby run --remote runner.example:17420 -e test --report html -o out/
 codebaby workflow smoke --remote test-host -e test
 codebaby verify --workflow smoke -e test --remote runner.example:17420
 codebaby run --local                                   # 忽略 codebaby.json 的默认 remote 配置，强制本机执行
 ```
 
-- 优先级：`--local` > `--remote <ADDR>` > `codebaby.json` 的 `remote.address`（`{"remote": {"address": "runner.example:17420", "tokenEnv": "CODEBABY_REMOTE_TOKEN", "timeoutMs": 30000}}`）> 本机执行。`verify --plan` 仅在显式传 `--remote` 时走远端。
+- 优先级：`--local` > `--remote <ADDR>` > `codebaby.json` 的 `remote.address`（`{"remote": {"address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN", "timeoutMs": 30000}}`）> 本机执行。`verify --plan` 仅在显式传 `--remote` 时走远端。
 - 控制通道直连远端节点，不走业务 `--proxy`；`--proxy` / `--no-proxy` 会转发给远端 worker。产物（`.codebaby/runs/` 含截图、`report.html`、`-o` 响应文件）执行后自动拉回本机并清理远端隔离工作区。
 
 ## 其他

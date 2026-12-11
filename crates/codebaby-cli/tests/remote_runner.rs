@@ -82,8 +82,7 @@ fn run_cli_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
     cmd.args(args)
         .current_dir(cwd)
         .env_remove("NO_COLOR")
-        .env_remove("CODEBABY_REMOTE_TOKEN")
-        .env_remove("CODEBABY_SERVE_TOKEN")
+        .env_remove("CODEBABY_TOKEN")
         .env_remove("CODEBABY_SERVE_LISTEN")
         .env_remove("CODEBABY_PROXY")
         .env_remove("HTTP_PROXY")
@@ -154,9 +153,8 @@ impl ServeProc {
         };
 
         cmd.env_remove("NO_COLOR")
-            .env_remove("CODEBABY_SERVE_TOKEN")
+            .env_remove("CODEBABY_TOKEN")
             .env_remove("CODEBABY_SERVE_LISTEN")
-            .env_remove("CODEBABY_REMOTE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -395,7 +393,7 @@ fn serve_auth_health_and_doctor_remote() {
     assert!(dir_entries_names(&wd).is_empty());
 
     // 2. 启动带 Token 的真实 serve 子进程
-    let mut srv = ServeProc::spawn(&wd, &[], &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)]);
+    let mut srv = ServeProc::spawn(&wd, &[], &[("CODEBABY_TOKEN", SRV_TOKEN)]);
     assert!(!srv.ready_line.contains(SRV_TOKEN), "{}", srv.ready_line);
     let ready: Value = serde_json::from_str(srv.ready_line.trim()).unwrap();
     assert_eq!(ready["authRequired"], true);
@@ -462,7 +460,7 @@ fn serve_auth_health_and_doctor_remote() {
     let doc_ok = run_cli_env(
         &["doctor", "--remote", &srv.addr, "--json"],
         tmp.path(),
-        &[("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)],
+        &[("CODEBABY_TOKEN", SRV_TOKEN)],
     );
     assert_eq!(
         doc_ok.status.code(),
@@ -499,7 +497,7 @@ fn serve_auth_health_and_doctor_remote() {
     let doc_dead = run_cli_env(
         &["doctor", "--remote", &dead, "--json"],
         tmp.path(),
-        &[("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)],
+        &[("CODEBABY_TOKEN", SRV_TOKEN)],
     );
     assert_eq!(doc_dead.status.code(), Some(2));
 
@@ -724,8 +722,8 @@ fn mixed_pipeline_http_exec_vnc_workflow_and_deps() {
         r#"{"name":"VNC截图","vnc":{"host":"box","steps":[{"press":"Enter"},{"type":"ok"},{"expect":{"title":"mock"}},{"screenshot":"vnc-done"}]}}"#,
     );
 
-    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)]);
-    let envs = [("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)];
+    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_TOKEN", SRV_TOKEN)]);
+    let envs = [("CODEBABY_TOKEN", SRV_TOKEN)];
 
     // 1. 执行 workflow smoke（含 needs: ["auth"] 与 collections/ 外的 fixtures/）
     let wf_out = run_cli_env(
@@ -1043,8 +1041,8 @@ fn artifacts_history_export_and_failed_rerun() {
         .current_dir(&proj)
         .status();
 
-    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)]);
-    let envs = [("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)];
+    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_TOKEN", SRV_TOKEN)]);
+    let envs = [("CODEBABY_TOKEN", SRV_TOKEN)];
 
     // 1. 远端执行 --report html -o <abs_dir>
     let out = run_cli_env(
@@ -1333,8 +1331,8 @@ fn exit_codes_report_formats_and_target_precedence() {
     );
 
     // 2. 启动真实 serve，验证 --remote 覆盖坏端口、退出码 0/1/2、报告格式矩阵
-    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)]);
-    let envs = [("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)];
+    let srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_TOKEN", SRV_TOKEN)]);
+    let envs = [("CODEBABY_TOKEN", SRV_TOKEN)];
 
     // pass -> 0 + --report json + 过滤参数 + exec cwd 在远端
     let srv_wd_canon = std::fs::canonicalize(&srv_wd).unwrap();
@@ -1584,16 +1582,16 @@ fn concurrency_limit_sigterm_cancel_and_sighup_sig_ign() {
         "trap '' HUP;",
         &srv_wd,
         &["--max-jobs", "1"],
-        &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)],
+        &[("CODEBABY_TOKEN", SRV_TOKEN)],
     );
-    let envs = [("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)];
+    let envs = [("CODEBABY_TOKEN", SRV_TOKEN)];
 
     // 1. --max-jobs 1：第 1 个任务运行中时，第 2 个任务收到 HTTP 503 且退出码为 2
     let _ = std::fs::remove_file(&started_flag);
     let mut job1 = Command::new(BIN)
         .args(["run", "collections/busy", "--remote", &srv.addr])
         .current_dir(&proj)
-        .env("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)
+        .env("CODEBABY_TOKEN", SRV_TOKEN)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1626,7 +1624,7 @@ fn concurrency_limit_sigterm_cancel_and_sighup_sig_ign() {
     let mut slow_client = Command::new(BIN)
         .args(["run", "collections/slow", "--remote", &srv.addr])
         .current_dir(&proj)
-        .env("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)
+        .env("CODEBABY_TOKEN", SRV_TOKEN)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1759,8 +1757,8 @@ fn full_chain_redaction_positive_and_negative() {
         }"#,
     );
 
-    let mut srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_SERVE_TOKEN", SRV_TOKEN)]);
-    let envs = [("CODEBABY_REMOTE_TOKEN", SRV_TOKEN)];
+    let mut srv = ServeProc::spawn(&srv_wd, &[], &[("CODEBABY_TOKEN", SRV_TOKEN)]);
+    let envs = [("CODEBABY_TOKEN", SRV_TOKEN)];
 
     // Run 1: --report json -o <out_dir> + --proxy http://pxu:<secret>@127.0.0.1:<port>
     let out_json = run_cli_env(

@@ -199,7 +199,7 @@ mod tests {
             r#"{
                 "remote": {
                     "address": "runner.example:17420",
-                    "tokenEnv": "CODEBABY_REMOTE_TOKEN",
+                    "tokenEnv": "CODEBABY_TOKEN",
                     "timeoutMs": 5000
                 }
             }"#,
@@ -209,7 +209,7 @@ mod tests {
             ok.remote,
             Some(RemoteConfig {
                 address: "runner.example:17420".into(),
-                token_env: Some("CODEBABY_REMOTE_TOKEN".into()),
+                token_env: Some("CODEBABY_TOKEN".into()),
                 timeout_ms: Some(5000),
             })
         );

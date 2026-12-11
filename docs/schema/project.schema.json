@@ -122,7 +122,7 @@
         "tokenEnv": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-          "description": "Bearer Token 所在的环境变量名（如 CODEBABY_REMOTE_TOKEN）；codebaby 不保存明文 Token"
+          "description": "Bearer Token 所在的环境变量名（如 CODEBABY_TOKEN）；codebaby 不保存明文 Token"
         },
         "timeoutMs": {
           "type": "integer",

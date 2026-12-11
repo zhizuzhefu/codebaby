@@ -242,60 +242,95 @@ impl Cdp {
 // 浏览器进程
 // ---------------------------------------------------------------------------------------------
 
-/// 本机可用的浏览器：环境变量 CODEBABY_BROWSER → 项目 web.browser → 常见安装位置
+#[cfg(test)]
+pub(crate) static BROWSER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const MACOS_BROWSER_APPS: &[&str] = &[
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+    "Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+    "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "Brave Browser.app/Contents/MacOS/Brave Browser",
+];
+
+const PATH_BROWSER_BINS: &[&str] = &[
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "chrome",
+];
+
+/// 本机可用的浏览器：环境变量 CODEBABY_BROWSER → 项目 web.browser → CHROME_PATH → 常见安装位置
 pub fn find_browser(configured: Option<&str>) -> Result<PathBuf> {
-    if let Some(p) = std::env::var("CODEBABY_BROWSER")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or(configured.map(String::from))
-    {
-        let pb = PathBuf::from(&p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-        if let Some(found) = which(&p) {
-            return Ok(found);
-        }
-        bail!("找不到浏览器 {p}（CODEBABY_BROWSER / codebaby.json 的 web.browser）");
-    }
-    for c in browser_candidates() {
-        if c.is_file() {
-            return Ok(c);
-        }
-    }
-    for name in [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "microsoft-edge",
-        "microsoft-edge-stable",
-        "chrome",
+    find_browser_with_candidates(configured, &browser_candidates())
+}
+
+fn find_browser_with_candidates(
+    configured: Option<&str>,
+    candidates: &[PathBuf],
+) -> Result<PathBuf> {
+    for (val, source) in [
+        (std::env::var("CODEBABY_BROWSER").ok(), "CODEBABY_BROWSER"),
+        (
+            configured.map(str::to_owned),
+            "codebaby.json 的 web.browser",
+        ),
+        (std::env::var("CHROME_PATH").ok(), "CHROME_PATH"),
     ] {
+        if let Some(p) = val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return resolve_explicit_browser(&p, source);
+        }
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    for name in PATH_BROWSER_BINS {
         if let Some(p) = which(name) {
             return Ok(p);
         }
     }
-    bail!("没有找到 Chrome / Edge / Chromium：安装其一，或用 CODEBABY_BROWSER / codebaby.json 的 web.browser 指定路径")
+    bail!("没有找到 Chrome / Edge / Chromium：安装其一，或用 CODEBABY_BROWSER / CHROME_PATH / codebaby.json 的 web.browser 指定路径")
+}
+
+fn resolve_explicit_browser(raw: &str, source: &str) -> Result<PathBuf> {
+    let pb = PathBuf::from(raw);
+    if pb.is_file() {
+        return Ok(pb);
+    }
+    if let Some(found) = which(raw) {
+        return Ok(found);
+    }
+    bail!("找不到浏览器 {raw}（{source}）");
+}
+
+fn macos_browser_candidates_in(roots: &[&Path]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(MACOS_BROWSER_APPS.len() * roots.len());
+    for app in MACOS_BROWSER_APPS {
+        for root in roots {
+            out.push(root.join(app));
+        }
+    }
+    out
 }
 
 fn browser_candidates() -> Vec<PathBuf> {
     let mut out = vec![];
     if cfg!(target_os = "macos") {
-        let apps = [
-            "Google Chrome.app/Contents/MacOS/Google Chrome",
-            "Chromium.app/Contents/MacOS/Chromium",
-            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "Brave Browser.app/Contents/MacOS/Brave Browser",
-            "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        ];
-        let home = std::env::var("HOME").map(PathBuf::from).ok();
-        for a in apps {
-            out.push(Path::new("/Applications").join(a));
-            if let Some(h) = &home {
-                out.push(h.join("Applications").join(a));
-            }
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            roots.push(home.join("Applications"));
         }
+        let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        out.extend(macos_browser_candidates_in(&root_refs));
     } else if cfg!(windows) {
         for base in [
             std::env::var("ProgramFiles").ok(),
@@ -816,5 +851,97 @@ mod tests {
         assert!(has_port("[::1]:9222"));
         assert!(!has_port("host"));
         assert!(!has_port("[::1]"));
+    }
+
+    #[test]
+    fn browser_discovery_covers_chrome_channels_and_env_overrides() {
+        let _guard = BROWSER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cb = std::env::var_os("CODEBABY_BROWSER");
+        let old_cp = std::env::var_os("CHROME_PATH");
+        let old_path = std::env::var_os("PATH");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("Applications");
+        let dev_bin = apps.join("Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev");
+        std::fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
+        std::fs::write(&dev_bin, b"").unwrap();
+
+        let candidates = macos_browser_candidates_in(&[&apps]);
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev")));
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta")));
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")));
+        assert!(PATH_BROWSER_BINS.contains(&"google-chrome-beta"));
+        assert!(PATH_BROWSER_BINS.contains(&"google-chrome-unstable"));
+
+        std::env::remove_var("CODEBABY_BROWSER");
+        std::env::remove_var("CHROME_PATH");
+
+        // 1. macOS 候选发现 Google Chrome Dev.app
+        assert_eq!(
+            find_browser_with_candidates(None, &candidates).unwrap(),
+            dev_bin
+        );
+
+        // 2. Linux / PATH 候选发现 google-chrome-unstable
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let unstable_name = if cfg!(windows) {
+            "google-chrome-unstable.exe"
+        } else {
+            "google-chrome-unstable"
+        };
+        let unstable_bin = bin_dir.join(unstable_name);
+        std::fs::write(&unstable_bin, b"").unwrap();
+        std::env::set_var("PATH", &bin_dir);
+        assert_eq!(
+            find_browser_with_candidates(None, &[]).unwrap(),
+            unstable_bin
+        );
+
+        // 3. CHROME_PATH < web.browser < CODEBABY_BROWSER 优先级
+        let cp_bin = tmp.path().join("chrome-path-bin");
+        let cfg_bin = tmp.path().join("cfg-bin");
+        let cb_bin = tmp.path().join("cb-bin");
+        std::fs::write(&cp_bin, b"").unwrap();
+        std::fs::write(&cfg_bin, b"").unwrap();
+        std::fs::write(&cb_bin, b"").unwrap();
+
+        std::env::set_var("CHROME_PATH", &cp_bin);
+        assert_eq!(find_browser(None).unwrap(), cp_bin);
+        assert_eq!(
+            find_browser(Some(cfg_bin.to_str().unwrap())).unwrap(),
+            cfg_bin
+        );
+
+        std::env::set_var("CODEBABY_BROWSER", &cb_bin);
+        assert_eq!(
+            find_browser(Some(cfg_bin.to_str().unwrap())).unwrap(),
+            cb_bin
+        );
+
+        // 4. 无效 CHROME_PATH 报错明确提示 CHROME_PATH
+        std::env::remove_var("CODEBABY_BROWSER");
+        std::env::set_var("CHROME_PATH", tmp.path().join("missing-chrome"));
+        let err = find_browser(None).unwrap_err().to_string();
+        assert!(err.contains("CHROME_PATH"), "err={err}");
+
+        match old_cb {
+            Some(v) => std::env::set_var("CODEBABY_BROWSER", v),
+            None => std::env::remove_var("CODEBABY_BROWSER"),
+        }
+        match old_cp {
+            Some(v) => std::env::set_var("CHROME_PATH", v),
+            None => std::env::remove_var("CHROME_PATH"),
+        }
+        match old_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
     }
 }

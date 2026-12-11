@@ -943,7 +943,7 @@ pub(crate) fn resolve_serve_token(
             })?;
         return Ok(Some(val));
     }
-    Ok(std::env::var(codebaby_core::remote::ENV_SERVE_TOKEN)
+    Ok(std::env::var(codebaby_core::remote::ENV_TOKEN)
         .ok()
         .filter(|v| !v.is_empty()))
 }
@@ -1001,10 +1001,10 @@ mod tests {
     fn serve_listen_and_token_precedence() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old_listen = std::env::var_os(codebaby_core::remote::ENV_SERVE_LISTEN);
-        let old_token = std::env::var_os(codebaby_core::remote::ENV_SERVE_TOKEN);
+        let old_token = std::env::var_os(codebaby_core::remote::ENV_TOKEN);
 
         std::env::remove_var(codebaby_core::remote::ENV_SERVE_LISTEN);
-        std::env::remove_var(codebaby_core::remote::ENV_SERVE_TOKEN);
+        std::env::remove_var(codebaby_core::remote::ENV_TOKEN);
 
         assert_eq!(resolve_serve_listen(None).unwrap(), "127.0.0.1:17420");
         std::env::set_var(codebaby_core::remote::ENV_SERVE_LISTEN, "127.0.0.1:19999");
@@ -1015,7 +1015,7 @@ mod tests {
         );
 
         assert_eq!(resolve_serve_token(None, None, false).unwrap(), None);
-        std::env::set_var(codebaby_core::remote::ENV_SERVE_TOKEN, "env-tok");
+        std::env::set_var(codebaby_core::remote::ENV_TOKEN, "env-tok");
         assert_eq!(
             resolve_serve_token(None, None, false).unwrap().as_deref(),
             Some("env-tok")
@@ -1049,8 +1049,8 @@ mod tests {
             None => std::env::remove_var(codebaby_core::remote::ENV_SERVE_LISTEN),
         }
         match old_token {
-            Some(v) => std::env::set_var(codebaby_core::remote::ENV_SERVE_TOKEN, v),
-            None => std::env::remove_var(codebaby_core::remote::ENV_SERVE_TOKEN),
+            Some(v) => std::env::set_var(codebaby_core::remote::ENV_TOKEN, v),
+            None => std::env::remove_var(codebaby_core::remote::ENV_TOKEN),
         }
     }
 }

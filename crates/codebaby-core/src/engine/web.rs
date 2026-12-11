@@ -4,6 +4,7 @@
 //!   文字 / 占位文字 / testId / CSS 走页面内脚本
 //! - 点击用真实的鼠标事件（先滚动到可见、等位置稳定、确认没有被遮挡），输入用真实的输入事件
 //! - 一路记下控制台、网络请求与主文档的 HTTP 状态，失败时连同页面结构一起留作现场
+pub use super::cdp::find_browser;
 use super::cdp::{Browser, Event};
 use super::ui::{Actionable, Artifact, Element, PageInfo, Rect, ScrollTick, Shot, UiDriver};
 use crate::config::Locator;

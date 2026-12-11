@@ -61,7 +61,7 @@ pub(crate) enum Cmd {
         /// 检查远端 Runner 健康与能力（host[:port]，默认端口 17420）
         #[arg(long, value_name = "ADDR")]
         remote: Option<String>,
-        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_TOKEN）
         #[arg(long, value_name = "VAR")]
         remote_token_env: Option<String>,
     },
@@ -70,7 +70,7 @@ pub(crate) enum Cmd {
         /// 监听地址（缺省读 CODEBABY_SERVE_LISTEN 或 127.0.0.1:17420；127.0.0.1:0 随机端口）
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
-        /// 认证 Bearer Token（也可通过 --token-env 或 CODEBABY_SERVE_TOKEN 提供）
+        /// 认证 Bearer Token（也可通过 --token-env 或 CODEBABY_TOKEN 提供）
         #[arg(long, value_name = "TOKEN", conflicts_with_all = ["token_env", "no_auth"])]
         token: Option<String>,
         /// 从指定环境变量读取认证 Token
@@ -257,7 +257,7 @@ pub(crate) enum Cmd {
         /// 强制在本机执行（忽略 codebaby.json remote）
         #[arg(long, requires = "name")]
         local: bool,
-        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_TOKEN）
         #[arg(long, value_name = "VAR", requires = "name")]
         remote_token_env: Option<String>,
     },
@@ -307,7 +307,7 @@ pub(crate) enum Cmd {
         /// 强制在本机执行（忽略 codebaby.json remote）
         #[arg(long)]
         local: bool,
-        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_TOKEN）
         #[arg(long, value_name = "VAR")]
         remote_token_env: Option<String>,
     },
@@ -370,7 +370,7 @@ pub(crate) enum Cmd {
         /// 强制在本机执行（忽略 codebaby.json remote）
         #[arg(long)]
         local: bool,
-        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_REMOTE_TOKEN）
+        /// 读取远端 Runner Token 的环境变量名（缺省 CODEBABY_TOKEN）
         #[arg(long, value_name = "VAR")]
         remote_token_env: Option<String>,
     },
