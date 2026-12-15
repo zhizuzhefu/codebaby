@@ -543,6 +543,89 @@ fn parse_frame_name(name: &str) -> Option<FrameName> {
     })
 }
 
+/// 离线干跑：真机 e2e 里所有「用 ffmpeg 读原始帧」的代码先在离线视频上跑通——帧数恰好等于源视频帧数
+/// （不补帧、不卡死）、耗时在预算内。源视频与真机成片同参数：1280×886、10 fps、H.264、13 s（lavfi testsrc，
+/// 不碰屏幕）。没有 ffmpeg / ffprobe 时跳过
+#[test]
+fn frame_readers_run_offline_within_budget() {
+    use std::time::{Duration, Instant};
+    let Ok(ffmpeg) = codebaby_core::video::ffmpeg::locate() else {
+        println!("跳过：找不到 ffmpeg");
+        return;
+    };
+    let ffprobe = ffmpeg.with_file_name("ffprobe");
+    if !ffprobe.is_file() {
+        println!("跳过：ffmpeg 旁边没有 ffprobe");
+        return;
+    }
+    let tools = RealTools { ffmpeg, ffprobe };
+    let dir = TempDir::new().unwrap();
+    let video = dir.path().join("offline.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=1280x886:rate=10",
+        ])
+        .args(["-t", "13", "-pix_fmt", "yuv420p", "-y"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let (w, h) = probe_size(&tools, &video);
+    assert_eq!((w, h), (1280, 886));
+    let budget = Duration::from_secs(30);
+    let mut timings = vec![];
+    let mut timed = |what: &'static str, f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        let e = t.elapsed();
+        assert!(e < budget, "{what} 用了 {e:?}，超过预算 {budget:?}");
+        timings.push((what, e));
+    };
+    // 全片逐帧流式扫描（泄漏扫描用）：恰好 130 帧
+    let mut frames = 0;
+    timed("scan_frames 原尺寸", &mut || {
+        frames = scan_frames(&tools, &video, (w, h), |_, px| {
+            std::hint::black_box(count(px, is_orange));
+        })
+    });
+    assert_eq!(frames, 130);
+    // 缩小帧整段解码（计时色块用）：恰好 130 帧
+    let (sw, sh) = (320usize, (h * 320 / w) / 2 * 2);
+    let mut small = vec![];
+    timed("decode_rgb 320 宽", &mut || {
+        small = decode_rgb(&tools, &video, &format!("scale={sw}:{sh}"))
+    });
+    assert_eq!(small.len(), 130 * sw * sh * 3);
+    // 按帧号取单帧：只输出 1 帧
+    let mut one = vec![];
+    timed("decode_rgb select 单帧", &mut || {
+        one = decode_rgb(&tools, &video, "select=eq(n\\,65)")
+    });
+    assert_eq!(one.len(), w * h * 3, "select 输出的帧数不是 1");
+    timed("frame_at", &mut || {
+        std::hint::black_box(frame_at(&tools, &video, 129, (w, h)));
+    });
+    // 关键帧 jpg 解码：恰好 1 帧
+    let jpg = dir.path().join("00006500-scene.jpg");
+    let st = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&video)
+        .args(["-vf", "select=eq(n\\,65)", "-frames:v", "1", "-y"])
+        .arg(&jpg)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut jpx = vec![];
+    timed("decode_rgb jpg", &mut || jpx = decode_rgb(&tools, &jpg, ""));
+    assert_eq!(jpx.len(), w * h * 3);
+    println!("OFFLINE frames={frames} timings={timings:?}");
+}
+
 #[test]
 fn keyframe_names_follow_the_contract() {
     assert_eq!(
