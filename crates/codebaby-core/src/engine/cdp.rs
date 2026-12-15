@@ -269,23 +269,47 @@ const PATH_BROWSER_BINS: &[&str] = &[
 
 /// 本机可用的浏览器：环境变量 CODEBABY_BROWSER → 项目 web.browser → CHROME_PATH → 常见安装位置
 pub fn find_browser(configured: Option<&str>) -> Result<PathBuf> {
-    find_browser_with_candidates(configured, &browser_candidates())
+    find_browser_in(
+        configured,
+        &BrowserEnv::from_process(),
+        &browser_candidates(),
+        std::env::var_os("PATH").as_deref(),
+    )
 }
 
-fn find_browser_with_candidates(
+/// 查找浏览器用到的环境变量（显式传入：测试不改进程级环境）
+#[derive(Debug, Clone, Default)]
+struct BrowserEnv {
+    codebaby_browser: Option<String>,
+    chrome_path: Option<String>,
+}
+
+impl BrowserEnv {
+    fn from_process() -> Self {
+        Self {
+            codebaby_browser: std::env::var("CODEBABY_BROWSER").ok(),
+            chrome_path: std::env::var("CHROME_PATH").ok(),
+        }
+    }
+}
+
+/// [`find_browser`] 的可注入版本：环境变量、安装位置候选与 PATH 都由调用方给出
+fn find_browser_in(
     configured: Option<&str>,
+    env: &BrowserEnv,
     candidates: &[PathBuf],
+    path: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     for (val, source) in [
-        (std::env::var("CODEBABY_BROWSER").ok(), "CODEBABY_BROWSER"),
+        (env.codebaby_browser.clone(), "CODEBABY_BROWSER"),
         (
             configured.map(str::to_owned),
             "codebaby.json 的 web.browser",
         ),
-        (std::env::var("CHROME_PATH").ok(), "CHROME_PATH"),
+        (env.chrome_path.clone(), "CHROME_PATH"),
     ] {
         if let Some(p) = val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            return resolve_explicit_browser(&p, source);
+            return resolve_explicit_browser(&p, source, path);
         }
     }
     for c in candidates {
@@ -294,19 +318,23 @@ fn find_browser_with_candidates(
         }
     }
     for name in PATH_BROWSER_BINS {
-        if let Some(p) = which(name) {
+        if let Some(p) = path.and_then(|p| which_in(name, p)) {
             return Ok(p);
         }
     }
     bail!("没有找到 Chrome / Edge / Chromium：安装其一，或用 CODEBABY_BROWSER / CHROME_PATH / codebaby.json 的 web.browser 指定路径")
 }
 
-fn resolve_explicit_browser(raw: &str, source: &str) -> Result<PathBuf> {
+fn resolve_explicit_browser(
+    raw: &str,
+    source: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
     let pb = PathBuf::from(raw);
     if pb.is_file() {
         return Ok(pb);
     }
-    if let Some(found) = which(raw) {
+    if let Some(found) = path.and_then(|p| which_in(raw, p)) {
         return Ok(found);
     }
     bail!("找不到浏览器 {raw}（{source}）");
@@ -350,8 +378,12 @@ fn browser_candidates() -> Vec<PathBuf> {
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    which_in(name, &std::env::var_os("PATH")?)
+}
+
+/// 在给定的 PATH 值里查找可执行文件
+fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
         for ext in if cfg!(windows) {
             &["", ".exe"][..]
         } else {
@@ -901,13 +933,9 @@ mod tests {
         assert!(!has_port("[::1]"));
     }
 
+    /// 不改进程级环境（PATH / CHROME_PATH / CODEBABY_BROWSER）：并行的测试起子进程时会继承被改的 PATH
     #[test]
     fn browser_discovery_covers_chrome_channels_and_env_overrides() {
-        let _guard = BROWSER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old_cb = std::env::var_os("CODEBABY_BROWSER");
-        let old_cp = std::env::var_os("CHROME_PATH");
-        let old_path = std::env::var_os("PATH");
-
         let tmp = tempfile::tempdir().unwrap();
         let apps = tmp.path().join("Applications");
         let dev_bin = apps.join("Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev");
@@ -927,12 +955,14 @@ mod tests {
         assert!(PATH_BROWSER_BINS.contains(&"google-chrome-beta"));
         assert!(PATH_BROWSER_BINS.contains(&"google-chrome-unstable"));
 
-        std::env::remove_var("CODEBABY_BROWSER");
-        std::env::remove_var("CHROME_PATH");
+        let no_env = BrowserEnv::default();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty_path = empty.as_os_str();
 
         // 1. macOS 候选发现 Google Chrome Dev.app
         assert_eq!(
-            find_browser_with_candidates(None, &candidates).unwrap(),
+            find_browser_in(None, &no_env, &candidates, Some(empty_path)).unwrap(),
             dev_bin
         );
 
@@ -946,11 +976,11 @@ mod tests {
         };
         let unstable_bin = bin_dir.join(unstable_name);
         std::fs::write(&unstable_bin, b"").unwrap();
-        std::env::set_var("PATH", &bin_dir);
         assert_eq!(
-            find_browser_with_candidates(None, &[]).unwrap(),
+            find_browser_in(None, &no_env, &[], Some(bin_dir.as_os_str())).unwrap(),
             unstable_bin
         );
+        assert!(find_browser_in(None, &no_env, &[], Some(empty_path)).is_err());
 
         // 3. CHROME_PATH < web.browser < CODEBABY_BROWSER 优先级
         let cp_bin = tmp.path().join("chrome-path-bin");
@@ -959,37 +989,46 @@ mod tests {
         std::fs::write(&cp_bin, b"").unwrap();
         std::fs::write(&cfg_bin, b"").unwrap();
         std::fs::write(&cb_bin, b"").unwrap();
+        let s = |p: &Path| Some(p.to_string_lossy().into_owned());
 
-        std::env::set_var("CHROME_PATH", &cp_bin);
-        assert_eq!(find_browser(None).unwrap(), cp_bin);
+        let env = BrowserEnv {
+            codebaby_browser: None,
+            chrome_path: s(&cp_bin),
+        };
         assert_eq!(
-            find_browser(Some(cfg_bin.to_str().unwrap())).unwrap(),
+            find_browser_in(None, &env, &candidates, Some(empty_path)).unwrap(),
+            cp_bin
+        );
+        assert_eq!(
+            find_browser_in(cfg_bin.to_str(), &env, &candidates, Some(empty_path)).unwrap(),
             cfg_bin
         );
-
-        std::env::set_var("CODEBABY_BROWSER", &cb_bin);
+        let env = BrowserEnv {
+            codebaby_browser: s(&cb_bin),
+            chrome_path: s(&cp_bin),
+        };
         assert_eq!(
-            find_browser(Some(cfg_bin.to_str().unwrap())).unwrap(),
+            find_browser_in(cfg_bin.to_str(), &env, &candidates, Some(empty_path)).unwrap(),
             cb_bin
+        );
+        // 显式写名字时在 PATH 里找
+        let env = BrowserEnv {
+            codebaby_browser: Some(unstable_name.into()),
+            chrome_path: None,
+        };
+        assert_eq!(
+            find_browser_in(None, &env, &[], Some(bin_dir.as_os_str())).unwrap(),
+            unstable_bin
         );
 
         // 4. 无效 CHROME_PATH 报错明确提示 CHROME_PATH
-        std::env::remove_var("CODEBABY_BROWSER");
-        std::env::set_var("CHROME_PATH", tmp.path().join("missing-chrome"));
-        let err = find_browser(None).unwrap_err().to_string();
+        let env = BrowserEnv {
+            codebaby_browser: None,
+            chrome_path: s(&tmp.path().join("missing-chrome")),
+        };
+        let err = find_browser_in(None, &env, &candidates, Some(empty_path))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("CHROME_PATH"), "err={err}");
-
-        match old_cb {
-            Some(v) => std::env::set_var("CODEBABY_BROWSER", v),
-            None => std::env::remove_var("CODEBABY_BROWSER"),
-        }
-        match old_cp {
-            Some(v) => std::env::set_var("CHROME_PATH", v),
-            None => std::env::remove_var("CHROME_PATH"),
-        }
-        match old_path {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
-        }
     }
 }
