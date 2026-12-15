@@ -90,9 +90,15 @@ pub struct TraceInput<'a> {
     pub gaps: &'a [GapWall],
     pub occlusions: &'a [OcclusionWall],
     pub masks: &'a [MaskWall],
+    /// `ProjectCtx.secret_values`：先于截断、转义整体替换为 `****`（D15）
+    pub secret_values: &'a [String],
+    /// `mask::report_secrets` 收集的凭据
+    pub secrets: &'a [String],
 }
 
-/// 墙钟 → (视频毫秒, 段下标)。非录屏端、缺口内、不在任何段内都是 `(None, None)`
+/// 墙钟 → (视频毫秒, 段下标)。非录屏端、缺口内、不在任何段内都是 `(None, None)`。
+/// 注意：没有时钟登记的界面用例（`estimated = true`）按估算墙钟换算，落入段内时仍会给出看似精确的值，
+/// 精度只到「用例结束时刻 − 耗时 + 步骤偏移」的估算；md 的说明列会标「估算」
 fn locate(wall_ms: u64, side: Side, input: &TraceInput) -> (Option<u64>, Option<usize>) {
     if !input.recorded_sides.contains(&side) {
         return (None, None);
@@ -165,8 +171,13 @@ fn screenshot_rel(artifacts_rel: &str, dir: &str, file: &str) -> String {
 }
 
 /// 构建 trace：`run` 首行，随后用例与步骤按 `(wall_ms, 构造顺序)` 稳定排序，`seq` 从 0 递增
+///
+/// 打码顺序（D15）：所有字符串先整体替换 secret 再做截断，截断点落在 secret 中间时不会留下原文片段
 pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
     let report = input.report;
+    let sv = sorted_nonempty(input.secret_values);
+    let sc = sorted_nonempty(input.secrets);
+    let rd = |s: &str| redact_with(s, &sv, &sc);
     let mut body: Vec<TraceEvent> = vec![];
     for (ci, c) in report.results.iter().enumerate() {
         let side = Side::from(c.protocol);
@@ -174,19 +185,19 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
         let (video_ms, segment) = locate(case_wall, side, input);
         let evidence = c.response.as_ref().and_then(|r| r.evidence.as_ref());
         let request = c.request.as_ref().map(|r| {
-            let (b, t) = excerpt(&r.body, r.truncated);
+            let (b, t) = excerpt(&rd(&r.body), r.truncated);
             TraceRequest {
-                method: r.method.clone(),
-                url: r.url.clone(),
+                method: rd(&r.method),
+                url: rd(&r.url),
                 body: b,
                 truncated: t,
             }
         });
         let response = c.response.as_ref().map(|r| {
-            let (b, t) = excerpt(&r.body, r.truncated);
+            let (b, t) = excerpt(&rd(&r.body), r.truncated);
             TraceResponse {
                 status: u32::from(r.status),
-                status_text: (!c.status_text.is_empty()).then(|| c.status_text.clone()),
+                status_text: (!c.status_text.is_empty()).then(|| rd(&c.status_text)),
                 body: b,
                 truncated: t,
             }
@@ -196,15 +207,15 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
             side,
             recorded: video_ms.is_some(),
             case: ci,
-            file: c.file.clone(),
-            name: c.name.clone(),
+            file: rd(&c.file),
+            name: rd(&c.name),
             status: case_status(c),
             wall_ms: case_wall,
             duration_ms: c.duration_ms,
             estimated: false,
             video_ms,
             segment,
-            detail: case_detail(c),
+            detail: case_detail(c).map(|d| rd(&d)),
             request,
             response,
         });
@@ -224,8 +235,8 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
                 recorded: video_ms.is_some(),
                 case: ci,
                 step: s.index,
-                action: s.action.clone(),
-                title: s.title.clone(),
+                action: rd(&s.action),
+                title: rd(&s.title),
                 status: match s.status {
                     UiStepStatus::Passed => TraceStatus::Passed,
                     UiStepStatus::Failed => TraceStatus::Failed,
@@ -236,11 +247,11 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
                 estimated,
                 video_ms,
                 segment,
-                detail: s.detail.clone(),
+                detail: s.detail.as_deref().map(&rd),
                 screenshot: s
                     .screenshot
                     .as_ref()
-                    .map(|f| screenshot_rel(input.artifacts_rel, &ev.dir, f)),
+                    .map(|f| rd(&screenshot_rel(input.artifacts_rel, &ev.dir, f))),
                 keyframes: vec![],
                 occluded: recorded_side
                     && input
@@ -262,11 +273,11 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
     let mut out = vec![TraceEvent::Run {
         seq: 0,
         format: FORMAT.into(),
-        run_id: meta.map(|m| m.id.clone()).unwrap_or_default(),
+        run_id: meta.map(|m| rd(&m.id)).unwrap_or_default(),
         codebaby_version: env!("CARGO_PKG_VERSION").into(),
-        env: meta.map(|m| m.env.clone()).unwrap_or_default(),
-        command: meta.map(|m| m.command.clone()).unwrap_or_default(),
-        source: meta.map(|m| m.source.clone()).unwrap_or_default(),
+        env: meta.map(|m| rd(&m.env)).unwrap_or_default(),
+        command: meta.map(|m| rd(&m.command)).unwrap_or_default(),
+        source: meta.map(|m| rd(&m.source)).unwrap_or_default(),
         started_wall_ms: meta.map_or(0, |m| m.started_at_ms),
         finished_wall_ms: meta.map_or(0, |m| m.finished_at_ms),
         cancelled: meta.is_some_and(|m| m.cancelled),
@@ -312,6 +323,11 @@ fn fenced(content: &str) -> String {
     }
     let fence = "`".repeat((longest + 1).max(3));
     format!("{fence}\n{content}\n{fence}\n")
+}
+
+/// 标题行里的名称不得带换行（会破坏 `###` 标题）
+fn one_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
 }
 
 fn status_mark(s: TraceStatus) -> &'static str {
@@ -461,7 +477,7 @@ fn run_info(m: &Manifest) -> String {
     out
 }
 
-fn render_case(events: &[TraceEvent], case_pos: usize) -> String {
+fn render_case(events: &[TraceEvent], manifest: &Manifest, case_pos: usize) -> String {
     let TraceEvent::Case {
         case,
         side,
@@ -500,16 +516,34 @@ fn render_case(events: &[TraceEvent], case_pos: usize) -> String {
         starts.push(*v);
         ends.push(*v + duration_ms);
     }
+    // 区间止点夹到所在段的段末，不越过视频时长
+    let seg_end = events
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::Case {
+                case: c, segment, ..
+            }
+            | TraceEvent::Step {
+                case: c, segment, ..
+            } if c == case => *segment,
+            _ => None,
+        })
+        .next()
+        .and_then(|i| manifest.segments.iter().find(|s| s.index == i))
+        .map(|s| s.end_ms);
     let video = match (starts.iter().min(), ends.iter().max()) {
-        (Some(a), Some(b)) if *recorded || !starts.is_empty() => format!("视频 {}", span(*a, *b)),
+        (Some(a), Some(b)) if *recorded || !starts.is_empty() => {
+            let b = seg_end.map_or(*b, |e| (*b).min(e));
+            format!("视频 {}", span((*a).min(b), b))
+        }
         _ => "未录屏".into(),
     };
     let mut out = format!(
         "### {}. [{}] {}（{}）— {}，{}，{}\n\n",
         case + 1,
         side_str(*side),
-        name,
-        file,
+        one_line(name),
+        one_line(file),
         status_mark(*status),
         fmt_dur(*duration_ms),
         video
@@ -576,12 +610,16 @@ fn render_case(events: &[TraceEvent], case_pos: usize) -> String {
                 keyframes,
                 occluded,
                 masked,
+                estimated,
                 ..
             } = s
             {
                 let mut notes: Vec<String> = vec![];
                 if let Some(d) = detail {
                     notes.push(d.clone());
+                }
+                if *estimated {
+                    notes.push("估算".into());
                 }
                 if *occluded {
                     notes.push("遮挡".into());
@@ -616,8 +654,90 @@ fn render_case(events: &[TraceEvent], case_pos: usize) -> String {
     out
 }
 
-/// 渲染 `process.md`：只由 trace 事件与 manifest 决定，同一输入两次渲染字节相同
-pub fn render_markdown(events: &[TraceEvent], manifest: &Manifest) -> String {
+/// 对事件值树的每个字符串整体打码（先于任何截断、转义、渲染）
+pub fn redact_events(
+    events: &[TraceEvent],
+    secret_values: &[String],
+    secrets: &[String],
+) -> Vec<TraceEvent> {
+    events
+        .iter()
+        .map(|e| {
+            let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
+            redact_value(&mut v, secret_values, secrets);
+            // 打码只改字符串内容，类型不变，反序列化不会失败；万一失败宁可丢弃该事件也不回退到未打码的原值
+            serde_json::from_value(v).ok()
+        })
+        .map(|e| e.unwrap_or_else(redaction_failed_placeholder))
+        .collect()
+}
+
+fn redaction_failed_placeholder() -> TraceEvent {
+    TraceEvent::Run {
+        seq: 0,
+        format: FORMAT.into(),
+        run_id: String::new(),
+        codebaby_version: String::new(),
+        env: String::new(),
+        command: String::new(),
+        source: String::new(),
+        started_wall_ms: 0,
+        finished_wall_ms: 0,
+        cancelled: false,
+    }
+}
+
+/// manifest 里会进 md 的字符串逐个打码
+pub fn redact_manifest(m: &Manifest, secret_values: &[String], secrets: &[String]) -> Manifest {
+    let (sv, sc) = (sorted_nonempty(secret_values), sorted_nonempty(secrets));
+    let rd = |s: &mut String| *s = redact_with(s, &sv, &sc);
+    let mut m = m.clone();
+    rd(&mut m.codebaby_version);
+    rd(&mut m.run.id);
+    rd(&mut m.run.env);
+    rd(&mut m.run.command);
+    rd(&mut m.run.source);
+    if let Some(g) = &mut m.run.git {
+        g.commit.iter_mut().for_each(rd);
+        g.branch.iter_mut().for_each(rd);
+    }
+    m.video.file.iter_mut().for_each(rd);
+    for s in &mut m.segments {
+        rd(&mut s.recorder);
+        s.file.iter_mut().for_each(rd);
+        rd(&mut s.encoder);
+        if let Some(SegmentCapture::ScreenWindow { screen, .. }) = &mut s.capture {
+            rd(&mut screen.name);
+        }
+    }
+    for g in &mut m.gaps {
+        rd(&mut g.reason);
+    }
+    for o in &mut m.occlusions {
+        o.by.iter_mut().for_each(rd);
+    }
+    m.notes.iter_mut().for_each(rd);
+    m
+}
+
+/// 渲染 `process.md`：只由 trace 事件与 manifest 决定，同一输入两次渲染字节相同。
+/// 打码顺序（D15）：先对事件与 manifest 的原始字符串整体打码，再转义、渲染，最后对全文再打码兜底
+pub fn render_markdown(
+    events: &[TraceEvent],
+    manifest: &Manifest,
+    secret_values: &[String],
+    secrets: &[String],
+) -> String {
+    let events = redact_events(events, secret_values, secrets);
+    let manifest = redact_manifest(manifest, secret_values, secrets);
+    redact_text(
+        &render_markdown_raw(&events, &manifest),
+        secret_values,
+        secrets,
+    )
+}
+
+fn render_markdown_raw(events: &[TraceEvent], manifest: &Manifest) -> String {
     let mut out = String::new();
     out.push_str("# codebaby 运行过程记录\n\n");
     out.push_str(
@@ -632,7 +752,7 @@ pub fn render_markdown(events: &[TraceEvent], manifest: &Manifest) -> String {
     for (i, e) in events.iter().enumerate() {
         if matches!(e, TraceEvent::Case { .. }) {
             any = true;
-            out.push_str(&render_case(events, i));
+            out.push_str(&render_case(events, manifest, i));
         }
     }
     if !any {
@@ -713,8 +833,14 @@ fn vtt_text(s: &str) -> String {
         .replace(['\r', '\n'], " ")
 }
 
-/// 渲染 `steps.vtt`：每个录到的步骤一条 cue，止 = 起 + max(耗时, 500 ms)
-pub fn render_vtt(events: &[TraceEvent]) -> String {
+/// 渲染 `steps.vtt`：每个录到的步骤一条 cue，止 = 起 + max(耗时, 500 ms)。
+/// 先打码再转义，最后对全文再打码兜底（D15）
+pub fn render_vtt(events: &[TraceEvent], secret_values: &[String], secrets: &[String]) -> String {
+    let events = redact_events(events, secret_values, secrets);
+    redact_text(&render_vtt_raw(&events), secret_values, secrets)
+}
+
+fn render_vtt_raw(events: &[TraceEvent]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for e in events {
         if let TraceEvent::Step {
@@ -1303,6 +1429,8 @@ mod tests {
             clocks: &clocks,
             segments: &[seg()],
             recorded_sides: &[Side::Web],
+            secret_values: &[],
+            secrets: &[],
             gaps,
             occlusions: occ,
             masks,
@@ -1577,6 +1705,8 @@ mod tests {
             clocks: &BTreeMap::new(),
             segments: &[],
             recorded_sides: &[],
+            secret_values: &[],
+            secrets: &[],
             gaps: &[],
             occlusions: &[],
             masks: &[],
@@ -1633,6 +1763,8 @@ mod tests {
             clocks: &BTreeMap::new(),
             segments: &[],
             recorded_sides: &[],
+            secret_values: &[],
+            secrets: &[],
             gaps: &[],
             occlusions: &[],
             masks: &[],
@@ -1828,8 +1960,8 @@ mod tests {
         let r = mixed_report();
         let ev = trace_with(&r, &[], &[], &[]);
         let m = manifest_for(&r, &ev);
-        let a = render_markdown(&ev, &m);
-        let b = render_markdown(&ev, &m);
+        let a = render_markdown(&ev, &m, &[], &[]);
+        let b = render_markdown(&ev, &m, &[], &[]);
         assert_eq!(a, b);
         all_steps_in(&a, &ev);
         for h in [
@@ -1902,6 +2034,8 @@ mod tests {
             clocks: &clocks,
             segments: &[seg()],
             recorded_sides: &[Side::Web],
+            secret_values: &[],
+            secrets: &[],
             gaps: &[],
             occlusions: &[OcclusionWall {
                 start_wall_ms: 16_050,
@@ -1917,7 +2051,7 @@ mod tests {
                 rect_px: PxRect::default(),
             }],
         });
-        let md = render_markdown(&ev, &manifest_for(&r, &ev));
+        let md = render_markdown(&ev, &manifest_for(&r, &ev), &[], &[]);
         let row = md.lines().find(|l| l.contains("点击")).unwrap();
         assert!(row.contains("遮挡") && row.contains("已打码"), "{row}");
         // 正文里的 ``` 不能提前关闭围栏：围栏长于正文中最长的反引号串
@@ -1937,8 +2071,8 @@ mod tests {
             6_000,
         )]);
         let ev = trace_with(&r, &[], &[], &[]);
-        let vtt = render_vtt(&ev);
-        assert_eq!(vtt, render_vtt(&ev));
+        let vtt = render_vtt(&ev, &[], &[]);
+        assert_eq!(vtt, render_vtt(&ev, &[], &[]));
         assert!(vtt.starts_with("WEBVTT\n"));
         // 第 1 步 wall 16_000 → video 1_500；时长不足 500 ms 取 500
         assert!(vtt.contains("00:00:01.500 --> 00:00:02.000\n"), "{vtt}");
@@ -1952,7 +2086,7 @@ mod tests {
         // 未录制的端不出 cue
         let mixed = mixed_report();
         let ev = trace_with(&mixed, &[], &[], &[]);
-        let vtt = render_vtt(&ev);
+        let vtt = render_vtt(&ev, &[], &[]);
         assert!(!vtt.contains("启动应用") && !vtt.contains("登录接口"));
     }
 
@@ -2026,12 +2160,8 @@ mod tests {
             lines.push(serde_json::to_string(&v).unwrap());
         }
         let json = lines.join("\n");
-        let md = redact_text(
-            &render_markdown(&ev, &manifest_for(&r, &ev)),
-            &secret_values,
-            &secrets,
-        );
-        let vtt = redact_text(&render_vtt(&ev), &secret_values, &secrets);
+        let md = render_markdown(&ev, &manifest_for(&r, &ev), &secret_values, &secrets);
+        let vtt = render_vtt(&ev, &secret_values, &secrets);
         for (name, out) in [("trace", &json), ("md", &md)] {
             assert!(!out.contains(SECRET_VAL), "{name} 含 secret 原文");
             assert!(!out.contains(CRED), "{name} 含凭据原文");
@@ -2042,6 +2172,218 @@ mod tests {
         assert!(vtt.contains("****"), "{vtt}");
         // md 里请求体的位置确实出现了 **** 而不是整段丢失
         assert!(md.contains(r#"{"password":"****"}"#), "{md}");
+    }
+
+    // ───── 打码顺序（D15）：先打码，再截断 / 转义 / 渲染 ─────
+
+    /// 含 `|`、`&`、`<`、换行的 secret：转义后的任何变体都不得留在产物里
+    const TRICKY: &str = "pa|ss&w<rd\nline2";
+
+    fn trace_with_secrets(r: &RunReport, sv: &[String], sc: &[String]) -> Vec<TraceEvent> {
+        let clocks = clocks();
+        build_trace(&TraceInput {
+            report: r,
+            artifacts_rel: ART,
+            clocks: &clocks,
+            segments: &[seg()],
+            recorded_sides: &[Side::Web],
+            secret_values: sv,
+            secrets: sc,
+            gaps: &[],
+            occlusions: &[],
+            masks: &[],
+        })
+    }
+
+    fn tricky_report() -> RunReport {
+        let mut api = base_case(
+            "collections/api/01.json",
+            &format!("接口 {TRICKY}"),
+            Protocol::Http,
+            11_000,
+            200,
+        );
+        api.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            headers: vec![],
+            body: format!("body={TRICKY}"),
+            truncated: false,
+            cwd: String::new(),
+        });
+        api.response = Some(response(200, &format!("echo {TRICKY}"), None));
+        api.error = Some(format!("失败 {TRICKY}"));
+        let mut s = step(1, "fill", &format!("填写 {TRICKY}"), 0, 100);
+        s.detail = Some(format!("值 {TRICKY}"));
+        let web = ui_case("w", Protocol::Web, WEB_A, vec![s], 20_000, 6_000);
+        report(vec![api, web])
+    }
+
+    fn escaped_variants() -> Vec<String> {
+        vec![
+            TRICKY.to_string(),
+            cell(TRICKY),
+            vtt_text(TRICKY),
+            // 转义后的各片段（单看一段也是 secret 的一部分）
+            "pa\\|ss".into(),
+            "ss&amp;w".into(),
+            "w&lt;rd".into(),
+            "rd<br>line2".into(),
+        ]
+    }
+
+    #[test]
+    fn secrets_with_markup_chars_never_survive_escaping() {
+        let r = tricky_report();
+        let sv = vec![TRICKY.to_string()];
+
+        // 夹具确认：不给 secret 时，原文确实经名称、请求体、响应体、错误、标题、说明进入 trace 与 md / vtt，
+        // 且转义后的变体确实出现（证明下面的否定断言有意义）
+        let raw = trace_with_secrets(&r, &[], &[]);
+        let raw_md = render_markdown(&raw, &manifest_for(&r, &raw), &[], &[]);
+        let raw_vtt = render_vtt(&raw, &[], &[]);
+        assert!(raw_md.contains(&cell(TRICKY)), "{raw_md}");
+        assert!(raw_vtt.contains(&vtt_text(TRICKY)), "{raw_vtt}");
+
+        // 1. build_trace 自己先打码
+        let ev = trace_with_secrets(&r, &sv, &[]);
+        let json: String = ev
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 2. 渲染函数也先打码再转义：喂给它们没打过码的事件（raw）同样安全
+        let md_from_raw = render_markdown(&raw, &manifest_for(&r, &raw), &sv, &[]);
+        let vtt_from_raw = render_vtt(&raw, &sv, &[]);
+        let md = render_markdown(&ev, &manifest_for(&r, &ev), &sv, &[]);
+        let vtt = render_vtt(&ev, &sv, &[]);
+        for (name, out) in [
+            ("trace", &json),
+            ("md", &md),
+            ("vtt", &vtt),
+            ("md(未打码事件)", &md_from_raw),
+            ("vtt(未打码事件)", &vtt_from_raw),
+        ] {
+            for v in escaped_variants() {
+                assert!(!out.contains(&v), "{name} 含 {v:?}\n{out}");
+            }
+            assert!(out.contains("****"), "{name} 应出现 ****\n{out}");
+        }
+    }
+
+    #[test]
+    fn manifest_notes_and_gap_reason_are_redacted_before_rendering() {
+        let r = tricky_report();
+        let ev = trace_with_secrets(&r, &[], &[]);
+        let mut m = manifest_for(&r, &ev);
+        m.notes = vec![format!("备注 {TRICKY}")];
+        m.gaps[0].reason = format!("stderr {TRICKY}");
+        m.run.command = format!("codebaby run {TRICKY}");
+        let sv = vec![TRICKY.to_string()];
+        let md = render_markdown(&ev, &m, &sv, &[]);
+        for v in escaped_variants() {
+            assert!(!md.contains(&v), "md 含 {v:?}\n{md}");
+        }
+        assert!(
+            md.contains("备注 ****") && md.contains("stderr ****"),
+            "{md}"
+        );
+        // 肯定对照：没给 secret 时命令里的转义变体确实在
+        assert!(
+            render_markdown(&ev, &m, &[], &[]).contains(&cell(&format!("codebaby run {TRICKY}")))
+        );
+    }
+
+    #[test]
+    fn truncation_never_leaves_a_secret_prefix() {
+        let secret = "s3cr3t-0123456789abcdef";
+        // 截断点（第 1000 个字符）正好落在 secret 中间
+        let pad = "x".repeat(EXCERPT_CHARS - 6);
+        let mut c = base_case("a.json", "截断", Protocol::Http, 5_000, 10);
+        c.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            headers: vec![],
+            body: format!("{pad}{secret}"),
+            truncated: false,
+            cwd: String::new(),
+        });
+        c.response = Some(response(200, &format!("{pad}{secret}"), None));
+        let r = report(vec![c]);
+        let sv = vec![secret.to_string()];
+
+        // 肯定对照：不打码时截断确实把 secret 的前缀留在了 body 里
+        let raw = trace_with_secrets(&r, &[], &[]);
+        let body_of = |ev: &[TraceEvent]| match &ev[1] {
+            TraceEvent::Case { request, .. } => request.as_ref().unwrap().body.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(
+            body_of(&raw).ends_with("s3cr3t"),
+            "夹具的截断点应落在 secret 中间"
+        );
+
+        let ev = trace_with_secrets(&r, &sv, &[]);
+        let json: String = ev
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        let md = render_markdown(&ev, &manifest_for(&r, &ev), &sv, &[]);
+        for (name, out) in [("trace", &json), ("md", &md)] {
+            // secret 的任何前缀（≥ 3 个字符）都不得出现
+            for n in 3..=secret.len() {
+                assert!(
+                    !out.contains(&secret[..n]),
+                    "{name} 含前缀 {:?}",
+                    &secret[..n]
+                );
+            }
+            assert!(out.contains("****"), "{name} 应出现 ****");
+        }
+        assert!(body_of(&ev).ends_with("****"));
+    }
+
+    #[test]
+    fn credentials_are_redacted_by_build_trace_without_prior_masking() {
+        // 凭据只靠 secrets 参数替换：报告在 from_cases 之后手工写回原文，绕开 mask_report
+        let mut r = report(vec![base_case("a.json", "凭据", Protocol::Http, 5_000, 10)]);
+        r.results[0].response = Some(response(200, &format!("tok {CRED}"), None));
+        r.results[0].error = Some(format!("出错 {CRED}"));
+        let raw = trace_with_secrets(&r, &[], &[]);
+        let raw_json = serde_json::to_string(&raw).unwrap();
+        assert!(raw_json.contains(CRED), "夹具必须让凭据原文进入 trace");
+        let ev = trace_with_secrets(&r, &[], &[CRED.to_string()]);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains(CRED) && json.contains("****"), "{json}");
+    }
+
+    #[test]
+    fn md_marks_estimated_steps_and_clamps_case_video_span_to_segment_end() {
+        let r = mixed_report();
+        let ev = trace_with(&r, &[], &[], &[]);
+        let mut m = manifest_for(&r, &ev);
+        let md = render_markdown(&ev, &m, &[], &[]);
+        // 无时钟的 Web 用例（case 4）的步骤是估算的
+        let row = md.lines().find(|l| l.contains("打开退出页")).unwrap();
+        assert!(row.contains("估算"), "{row}");
+        // 肯定对照：有时钟的步骤不标估算
+        let ok = md.lines().find(|l| l.contains("填写 用户名")).unwrap();
+        assert!(!ok.contains("估算"), "{ok}");
+        // 段末缩短到 6_550：case 4（视频 6_500 起，步骤 100 ms）的止点夹到段末
+        m.segments[0].end_ms = 6_550;
+        let md = render_markdown(&ev, &m, &[], &[]);
+        let head = md.lines().find(|l| l.starts_with("### 5.")).unwrap();
+        assert!(head.contains("视频 00:06.500–00:06.550"), "{head}");
+    }
+
+    #[test]
+    fn case_heading_is_one_line_even_if_name_has_newlines() {
+        let c = base_case("a\nb.json", "名\n称", Protocol::Http, 5_000, 10);
+        let r = report(vec![c]);
+        let ev = trace_with_secrets(&r, &[], &[]);
+        let md = render_markdown(&ev, &manifest_for(&r, &ev), &[], &[]);
+        let head = md.lines().find(|l| l.starts_with("### 1.")).unwrap();
+        assert!(head.contains("名 称（a b.json）"), "{head}");
     }
 
     #[test]
@@ -2180,6 +2522,8 @@ mod tests {
             clocks: &clocks,
             segments: &[seg()],
             recorded_sides: &[Side::Web],
+            secret_values: &[],
+            secrets: &[],
             gaps: &[],
             occlusions: &[],
             masks: &[],
