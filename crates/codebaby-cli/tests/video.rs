@@ -1111,7 +1111,7 @@ fn real_web_recording_package() {
             }
         }
     });
-    // 肯定对照：codebaby 自己的步骤截图里填写后的明文可见，橙色判据确实能抓到它
+    // 肯定对照：codebaby 自己的步骤截图里填写后的橙色文字（录屏模式下是圆点）可见，证明橙色判据能抓到输入框文字像素
     let ev_dir = root.join(
         report["results"][0]["response"]["evidence"]["dir"]
             .as_str()

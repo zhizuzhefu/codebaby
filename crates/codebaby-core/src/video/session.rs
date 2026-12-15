@@ -804,7 +804,19 @@ impl VideoHandle {
         }
         let fit = match page.fit_window(project_viewport, (0, 0)) {
             Ok(f) => f,
-            Err(e) => return self.window_failed(&format!("摆放浏览器窗口失败：{e:#}")),
+            Err(e) => {
+                let note = self.window_failed(&format!("摆放浏览器窗口失败：{e:#}"));
+                // 本次运行因此不再录（还没开录就失败）时恢复视口模拟，这个用例与之后的用例一样按不录屏运行；
+                // 已在录时保持不模拟（模拟会让截图闪帧，审查 m9）
+                if self.inner().state != RecState::Recording {
+                    if let Err(e) = page.use_emulated_metrics() {
+                        self.inner()
+                            .notes
+                            .push(format!("「{case_label}」没能恢复浏览器的视口模拟：{e:#}"));
+                    }
+                }
+                return note;
+            }
         };
         if let Err(e) = page.bring_to_front() {
             self.inner().notes.push(format!(
@@ -1458,7 +1470,6 @@ impl VideoSession {
         }
     }
 
-    /// 审查 I6：打码时间窗两端再各外扩该段对齐误差 + 一帧（误差未知按 1000 ms），宁可多遮不可漏遮
     /// D14 ②：Chrome 窗口外框偏离录制区域的时段与打码区间重叠时，平移（尺寸不变）就按位移追加一份打码区域；
     /// 尺寸变了或换算不出（无法界定页面位置）→ 记下原因，写包时按 mask_failed 删除视频
     fn apply_window_moves(&mut self, seg: &RecordedSegment) {
@@ -1525,6 +1536,7 @@ impl VideoSession {
         self.masks.extend(added);
     }
 
+    /// 审查 I6：打码时间窗两端再各外扩该段对齐误差 + 一帧（误差未知按 1000 ms），宁可多遮不可漏遮
     fn widen_masks(&mut self, seg: &RecordedSegment) {
         let pad = mask_pad_ms(&seg.alignment, seg.params.fps);
         for m in &mut self.masks {

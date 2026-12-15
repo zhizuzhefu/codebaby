@@ -203,10 +203,20 @@ pub fn run(start: &Path, env: Option<&str>) -> DoctorReport {
 
 /// 录屏（`video.mode` 不是 off）时做与运行前相同的前置检查；off 时不检查、不加任何项（AC15）
 fn check_video(project: &Project, root: &Path, checks: &mut Vec<Check>) {
+    check_video_with(project, root, crate::video::preflight::gather, checks);
+}
+
+/// `gather` 可替换：测试里不探测本机真实的 ffmpeg 与屏幕
+fn check_video_with(
+    project: &Project,
+    root: &Path,
+    gather: impl Fn(Option<&Project>, Option<&Path>) -> crate::video::preflight::PreflightFacts,
+    checks: &mut Vec<Check>,
+) {
     if project.video.mode == crate::video::VideoMode::Off {
         return;
     }
-    let facts = crate::video::preflight::gather(Some(project), Some(root));
+    let facts = gather(Some(project), Some(root));
     checks.extend(video_checks(&facts));
 }
 
@@ -725,19 +735,33 @@ mod tests {
             "{:?}",
             off.checks
         );
-        // 对照：配置不合法（fps 越界）时按开启处理并给出 error（不依赖本机 ffmpeg）
-        std::fs::write(
-            dir.path().join("codebaby.json"),
-            r#"{"version":1,"video":{"mode":"always","fps":61}}"#,
-        )
-        .unwrap();
-        let on = run(dir.path(), None);
-        assert!(
-            on.checks
-                .iter()
-                .any(|c| c.level == CheckLevel::Error && c.message.contains("video.fps")),
-            "{:?}",
-            on.checks
-        );
+        // 对照：开启时会收集事实并给出检查项。事实用桩，不探测本机真实的 ffmpeg 与屏幕（测试封闭）
+        let stub =
+            |p: Option<&Project>, _: Option<&Path>| crate::video::preflight::PreflightFacts {
+                is_macos: true,
+                remote_browser: false,
+                headed_config: None,
+                in_project: true,
+                fps: p.map(|p| p.video.fps).unwrap_or_default(),
+                max_width: p.map(|p| p.video.max_width).unwrap_or_default(),
+                ffmpeg: Err("找不到 ffmpeg（测试桩）".into()),
+                caps: None,
+                permission: Some(true),
+            };
+        let mut checks = vec![];
+        let off_project: Project = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        check_video_with(&off_project, dir.path(), stub, &mut checks);
+        assert!(checks.is_empty(), "{checks:?}");
+        let on_project: Project =
+            serde_json::from_str(r#"{"version":1,"video":{"mode":"always","fps":61}}"#).unwrap();
+        check_video_with(&on_project, dir.path(), stub, &mut checks);
+        for want in ["video.fps", "测试桩"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.level == CheckLevel::Error && c.message.contains(want)),
+                "{want}: {checks:?}"
+            );
+        }
     }
 }

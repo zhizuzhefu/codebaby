@@ -18,6 +18,43 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 轮询子进程状态的间隔
 const POLL: Duration = Duration::from_millis(10);
 
+/// 正在录屏、尚未回收的 ffmpeg 的 pid（0 = 没有）。供第二次中断信号在 `_exit` 前通知它收尾（审查 m5）：
+/// 第二次信号只发给 codebaby 时（如 `kill -INT` 连发两次），同组的 ffmpeg 收不到，会成为继续录屏的孤儿。
+/// 回收子进程之前先摘掉登记，信号处理器不会把信号发给已被回收、可能被复用的 pid
+static RECORDING_PID: AtomicI32 = AtomicI32::new(0);
+
+/// 信号处理器专用（异步信号安全：只有原子读与 kill(2)）：给正在录屏的 ffmpeg 发 SIGINT，让它写完文件尾后退出
+pub fn interrupt_recording() {
+    let pid = RECORDING_PID.load(Ordering::SeqCst);
+    #[cfg(unix)]
+    if pid > 0 {
+        // SAFETY: kill(2) 是异步信号安全的；pid 是尚未回收的子进程
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGINT);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// 摘掉登记（只摘自己的 pid）；返回之前是否登记着
+fn forget_recording_pid(pid: u32) -> bool {
+    RECORDING_PID
+        .compare_exchange(pid as i32, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// `try_wait`，但回收前先摘掉登记，没退出再登记回去
+fn try_wait_tracked(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let pid = child.id();
+    let was = forget_recording_pid(pid);
+    let r = child.try_wait();
+    if was && matches!(r, Ok(None)) {
+        RECORDING_PID.store(pid as i32, Ordering::SeqCst);
+    }
+    r
+}
+
 // ---------------------------------------------------------------- 查找与探测
 
 /// 查找 ffmpeg：`CODEBABY_FFMPEG` → PATH 中的 `ffmpeg` → `/opt/homebrew/bin` → `/usr/local/bin`。
@@ -612,6 +649,9 @@ impl FfmpegProcess {
         let deadline = Instant::now() + ready_timeout;
         let why = loop {
             if p.shared.ready.lock().map(|r| r.is_some()).unwrap_or(false) {
+                if let Some(c) = p.child.as_ref() {
+                    RECORDING_PID.store(c.id() as i32, Ordering::SeqCst);
+                }
                 return Ok(p);
             }
             if let Some(st) = p.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -652,7 +692,7 @@ impl FfmpegProcess {
     /// 进程是否仍在运行
     pub fn alive(&mut self) -> bool {
         match self.child.as_mut() {
-            Some(c) => matches!(c.try_wait(), Ok(None)),
+            Some(c) => matches!(try_wait_tracked(c), Ok(None)),
             None => false,
         }
     }
@@ -717,6 +757,7 @@ impl FfmpegProcess {
             .as_mut()
             .ok_or_else(|| anyhow!("ffmpeg 进程不存在"))?;
         let _ = child.kill();
+        forget_recording_pid(child.id());
         Ok(child.wait()?)
     }
 
@@ -743,6 +784,7 @@ impl FfmpegProcess {
 
     fn kill_and_reap(&mut self) {
         if let Some(mut c) = self.child.take() {
+            forget_recording_pid(c.id());
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -767,7 +809,7 @@ impl Drop for FfmpegProcess {
 fn wait_for(child: &mut Child, timeout: Duration) -> Result<Option<std::process::ExitStatus>> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(st) = child.try_wait()? {
+        if let Some(st) = try_wait_tracked(child)? {
             return Ok(Some(st));
         }
         if Instant::now() >= deadline {
@@ -1323,6 +1365,8 @@ frame=2 fps=0.0 size=N/A
             assert!((400..=2000).contains(&ms), "{ms}");
             // 再次 stop 幂等
             assert_eq!(p.stop(SHORT, SHORT).unwrap(), info);
+            // 回收后不再登记它的 pid（第二次中断信号不会发给可能被复用的 pid）
+            assert_ne!(RECORDING_PID.load(Ordering::SeqCst), f.pid());
             assert!(f.argv().contains(&"x".to_string()));
         }
 

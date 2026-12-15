@@ -3,7 +3,7 @@
 //! exec 用例的命令跑在自己的进程组里，收不到终端发给前台进程组的 SIGINT；
 //! 所以由 codebaby 接住信号、触发 [`CancelToken`]，再由引擎结束整个进程组。
 //! - 第一次信号：取消（正在跑的命令被结束，之后的用例不再执行），`on_first(退出码)` 在后台线程里被调用一次；
-//! - 第二次信号：立即退出。
+//! - 第二次信号：删掉来不及打码的原始录像、通知正在录屏的 ffmpeg 收尾，然后立即退出。
 //!
 //! 退出码按 shell 惯例为 128 + 信号号（SIGINT 130、SIGTERM 143、SIGHUP 129）。
 //! 启动时已被忽略的信号（`nohup` 忽略 SIGHUP、脚本里 `cmd &` 忽略 SIGINT）保持忽略，不接管。
@@ -30,6 +30,8 @@ mod imp {
         {
             // 来不及打码的原始录像不能留下（只做原子读与 unlink，异步信号安全）
             crate::video::session::unlink_unmasked_if_pending();
+            // 正在录屏的 ffmpeg 可能收不到这次信号（信号只发给了 codebaby）：通知它收尾，不留孤儿（kill(2) 异步信号安全）
+            crate::video::ffmpeg::interrupt_recording();
             // SAFETY: _exit 是异步信号安全的
             unsafe { libc::_exit(128 + sig) };
         }

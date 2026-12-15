@@ -186,10 +186,14 @@ pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility
     Visibility::Missing
 }
 
-/// Chrome 自己最上面、与录制区域相交的普通窗口（0 层、不透明）的外框；没有为 None（D14 ② 窗口外框跟踪）
+/// Chrome 自己与录制区域相交的普通窗口（0 层、不透明）里，尺寸与录制区域最接近的那个的外框
+/// （同样接近时取最上面的）；没有为 None（D14 ② 窗口外框跟踪）。
+/// 按尺寸挑而不是只取最上面的：Chrome 的气泡 / 弹出窗口（如保存密码提示）也可能在 0 层，
+/// 只取最上面的会把它当成「窗口尺寸变了」而误删视频（审查 m8）
 pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Option<PtRect> {
+    let off = |b: &PtRect| (b.w - region.w).abs() + (b.h - region.h).abs();
     wins.iter()
-        .find(|w| {
+        .filter(|w| {
             w.pid == chrome_pid
                 && w.layer == 0
                 && w.alpha > 0.01
@@ -197,6 +201,10 @@ pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Optio
                 && intersects(&w.bounds, &region)
         })
         .map(|w| w.bounds)
+        .fold(None, |best: Option<PtRect>, b| match best {
+            Some(x) if off(&x) <= off(&b) => Some(x),
+            _ => Some(b),
+        })
 }
 
 /// 外框与录制区域在 1 点以内视为没动
@@ -1001,6 +1009,8 @@ mod tests {
             cwin(42, 3, 1.0, (0.0, 33.0, 300.0, 300.0)),
             cwin(42, 0, 0.0, (0.0, 33.0, 1280.0, 887.0)),
             cwin(42, 0, 1.0, (2000.0, 0.0, 100.0, 100.0)),
+            // 审查 m8：Chrome 自己的 0 层气泡（保存密码提示之类）在最上面、与录制区域相交，不当作窗口外框
+            cwin(42, 0, 1.0, (900.0, 80.0, 380.0, 220.0)),
             cwin(42, 0, 1.0, (10.0, 43.0, 1280.0, 887.0)),
             cwin(42, 0, 1.0, (0.0, 33.0, 1280.0, 887.0)),
         ];
@@ -1014,6 +1024,16 @@ mod tests {
             })
         );
         assert_eq!(chrome_window(&wins[..4], 42, region), None);
+        // 只剩气泡时就是它（尺寸不同 → 调用方按「尺寸变了」处理，宁可删视频）
+        assert_eq!(
+            chrome_window(&wins[..5], 42, region),
+            Some(PtRect {
+                x: 900.0,
+                y: 80.0,
+                w: 380.0,
+                h: 220.0
+            })
+        );
     }
 
     /// 窗口外框偏离录制区域的样本合并成区间（同一外框连续合并，止点 = 最后样本 + 周期）；

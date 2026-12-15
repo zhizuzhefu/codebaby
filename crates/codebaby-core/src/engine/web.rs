@@ -369,6 +369,17 @@ impl<'b> WebPage<'b> {
         Ok(())
     }
 
+    /// 撤销 [`Self::use_native_metrics`]：恢复项目视口模拟（录屏没能开始、本次运行不再录时用）。
+    /// 已登记 secret 元素时不撤销（录屏模式已经开始生效）
+    pub fn use_emulated_metrics(&mut self) -> Result<()> {
+        if !self.native_metrics || !self.secrets.is_empty() {
+            return Ok(());
+        }
+        self.native_metrics = false;
+        self.dpr = None;
+        self.apply_viewport()
+    }
+
     /// 主文档当前的 loaderId（跨文档跳转后会变）：判断登记的 secret 元素所在文档是否已被替换
     fn loader_id(&mut self, session: &str) -> Result<String> {
         let t = self
@@ -3331,6 +3342,33 @@ mod tests {
         let err = page.protect_secret(&el, true).unwrap_err();
         assert!(format!("{err:#}").contains("圆点"), "{err:#}");
         assert_eq!(page.secrets.len(), 2);
+    }
+
+    /// 审查 m9：录屏没能开始时撤销录屏模式，恢复项目视口模拟（与不录屏时一致）
+    #[test]
+    fn emulated_metrics_restore_project_viewport() {
+        let Some(mut b) = headless_browser() else {
+            return;
+        };
+        let mut page = WebPage::open(&mut b, (1234, 567), Duration::from_secs(30)).unwrap();
+        // 视口变化要等一两帧才反映到 innerWidth：最多等 2 秒
+        let size_is = |p: &mut WebPage, want: bool| {
+            for _ in 0..40 {
+                let v = p
+                    .eval("new Promise(r => requestAnimationFrame(() => r([innerWidth, innerHeight])))")
+                    .unwrap();
+                if (v == json!([1234, 567])) == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(size_is(&mut page, true));
+        page.use_native_metrics().unwrap();
+        assert!(size_is(&mut page, false), "录屏模式不模拟视口");
+        page.use_emulated_metrics().unwrap();
+        assert!(size_is(&mut page, true), "恢复项目视口模拟");
     }
 
     /// 截图请求参数：两种模式相同、逐字不变，录屏模式不带任何缩放参数
