@@ -1,5 +1,156 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "codebaby 过程包分析结果（占位，Task 7 填充）",
-  "type": "object"
+  "$id": "https://raw.githubusercontent.com/zhizuzhefu/codebaby/main/docs/schema/process-analysis.schema.json",
+  "title": "codebaby 过程包分析结果（codebaby.process-analysis/1）",
+  "description": "外部 AI 按过程包里的 ANALYZE.md 读包后输出的分析结果。结论只是建议与证据时间戳，不改变 codebaby 的判定。对象不封闭：读方 MUST 忽略不认识的字段；category / severity / verdict 的取值在本主版本内固定，新增取值须升主版本。",
+  "definitions": {
+    "item": {
+      "type": "object",
+      "description": "一条结论：分类、严重度、指向的用例 / 步骤、视频时间戳与证据",
+      "required": [
+        "category",
+        "severity",
+        "case",
+        "step",
+        "video_ms",
+        "evidence",
+        "suggestion"
+      ],
+      "properties": {
+        "category": {
+          "enum": [
+            "step_check",
+            "anomaly",
+            "hotspot",
+            "case_improvement"
+          ],
+          "description": "结论类别：step_check（逐步复核画面能否支撑该步的结论）/ anomaly（异常：闪烁、加载慢、遮挡、误点、文案错误等）/ hotspot（耗时热点）/ case_improvement（用例本身的优化：冗余步骤、脆弱定位、缺失断言等）"
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high"
+          ],
+          "description": "严重度：info（仅记录）/ low / medium / high（很可能掩盖了真实缺陷或让结论不可信）"
+        },
+        "case": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "所指用例：trace.jsonl 里 case 行 / step 行的 case 字段（RunReport.results 下标）"
+        },
+        "step": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "所指步骤：trace.jsonl 里 step 行的 step 字段；结论针对整个用例时为 null；category 为 step_check 时必须是整数"
+        },
+        "video_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "证据在视频里的起点（毫秒，与 trace 的 video_ms 同一时间轴）；必填，只有所指事件在 trace 里没有 video_ms（未录屏）时才为 null"
+        },
+        "video_end_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "证据在视频里的终点（毫秒，不小于 video_ms）；证据是一段时间时给出，可省略"
+        },
+        "verdict": {
+          "enum": [
+            "supported",
+            "unsupported",
+            "uncertain"
+          ],
+          "description": "逐步复核的判断：supported（画面支撑该步结论）/ unsupported（画面与结论矛盾）/ uncertain（画面不足以判断，如遮挡、未录到、打码区域）；category 为 step_check 时必填"
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "证据：在哪个时间点 / 哪张关键帧看到了什么；必填且不能为空白"
+        },
+        "suggestion": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "建议的改法；没有建议为 null"
+        }
+      },
+      "if": {
+        "required": [
+          "category"
+        ],
+        "properties": {
+          "category": {
+            "const": "step_check"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "step": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": [
+    "format",
+    "package",
+    "items",
+    "summary"
+  ],
+  "properties": {
+    "format": {
+      "const": "codebaby.process-analysis/1",
+      "description": "分析结果格式版本"
+    },
+    "package": {
+      "type": "object",
+      "description": "被分析的过程包",
+      "required": [
+        "run_id",
+        "format"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "过程包的运行 ID（trace.jsonl 首行的 run_id，即 manifest.run.id）"
+        },
+        "format": {
+          "type": "string",
+          "pattern": "^codebaby\\.process/[1-9][0-9]*$",
+          "description": "过程包格式版本（manifest.format），如 codebaby.process/1"
+        }
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/item"
+      },
+      "description": "结论列表，每条带视频时间戳；没有发现时为空数组"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "总体结论（几句话）：画面是否支撑本次运行的结论、最值得处理的问题"
+    }
+  }
 }

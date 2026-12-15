@@ -1,0 +1,314 @@
+# 过程包规范（codebaby.process/1）
+
+> `codebaby guide process` · 怎么开启录屏、前置条件、常见问题见 `codebaby guide video`
+
+录屏开启时（`codebaby.json` 的 `video.mode` 或 `--video`），`run` / `workflow` / `verify` 在本次运行的证据目录下产出一个**过程包**：
+真实录屏、统一时间轴、可读日志、字幕、关键帧与清单。本文是过程包的规范，面向读包的程序、自动化测试与 AI。
+
+- 关键词 **MUST** / **MUST NOT** / **SHOULD** / **SHOULD NOT** / **MAY** 按 RFC 2119 理解。「写方」指生成过程包的 codebaby，「读方」指读包的任何程序、测试或 AI。
+- 机器可校验的部分以 JSON Schema（draft-07）为准，随仓库发布：
+  - `docs/schema/process-trace.schema.json`：`trace.jsonl` 的每一行
+  - `docs/schema/process-manifest.schema.json`：`manifest.json`
+  - `docs/schema/process-analysis.schema.json`：外部 AI 的分析结果（`codebaby.process-analysis/1`，见第 9 节）
+- 写方的数据结构与 schema 由测试保持一致（schema 的字段集合 = 写方可能输出的字段集合，已知枚举取值 = 写方的取值）。本文与 schema 不一致时以 schema 为准，并修正本文。
+- codebaby 不调用任何大模型：过程包只是数据，分析由外部完成。
+
+## 1. 包目录与文件
+
+位置：本次运行证据目录下的 `process/`——写历史的运行为 `.codebaby/runs/<运行ID>/process/`，`--no-history` 时为 `.codebaby/scratch/<运行ID>/process/`。
+录屏关闭（有效模式为 `off`，缺省）时写方 **MUST NOT** 创建 `process/`。过程包随证据目录一起被历史清理删除。
+
+| 文件 | 何时存在 | 内容 |
+|---|---|---|
+| `trace.jsonl` | 总是 | 统一时间轴，机器可读的**唯一事实源**（第 4 节） |
+| `manifest.json` | 总是 | 格式版本、运行信息、录制参数、段、缺口、遮挡、打码区域、关键帧概况（第 5 节） |
+| `process.md` | 总是 | 由 trace 与 manifest 渲染的可读日志（派生物，第 8 节） |
+| `steps.vtt` | 总是 | WebVTT 字幕，每个录到的步骤一条（派生物，第 8 节） |
+| `ANALYZE.md` | 总是 | 给外部 AI 的分析说明，随格式版本固定的模板（第 9 节） |
+| `keyframes/` | 总是（可以为空） | 从**打码后**的成片抽取的 JPEG 帧（第 8 节） |
+| `process.mp4` | `manifest.video.file` 非 null 时 | 真实屏幕录像（H.264、`yuv420p`、MP4，`moov` 完整），secret 区域已打码 |
+
+- 包内一切路径（`manifest.video.file`、`segments[].file`、step 行的 `screenshot` / `keyframes`、`manifest.keyframes.scene[].file`）**MUST** 相对 `process/`，用 `/` 分隔。`screenshot` 可以用 `../` 指向同一证据目录下的用例截图；读方 **MUST NOT** 跟随解析到证据目录之外的路径。
+- 文件名在本主版本内固定，`manifest.files` 再给一遍；读方 **SHOULD** 以 manifest 为准。
+- `.recording.mp4` 是录制中的中间文件：正常收尾（含 Ctrl-C）后写方 **MUST NOT** 留下它；读方 **MUST** 忽略它，也 **MUST** 忽略 `process/` 里其他不认识的文件。
+- 文本文件为 UTF-8（无 BOM）。`trace.jsonl` 每行一个 JSON 对象，行间以 LF 分隔，末尾可以有一个换行；`manifest.json` 是一个 JSON 对象。
+- 过程包含屏幕画面，属于敏感产物：读方 **SHOULD NOT** 把视频与关键帧传出团队可控范围。
+
+## 2. 版本与演进
+
+格式串形如 `codebaby.process/<主版本>`，本文为 `codebaby.process/1`。它出现在 `manifest.format` 与 trace 首行的 `format`，二者 **MUST** 相同。
+
+**读方**
+
+- **MUST** 先读 `format`；主版本不认识时 **MUST** 拒绝读取并说明版本，不得猜测字段含义。
+- **MUST** 忽略任何对象里不认识的字段（schema 不封闭对象，就是为了让 v1 的 schema 也能校验同一主版本后来写出的包）。
+- 对**开放枚举**遇到不认识的取值时 **MUST** 忽略该取值所在的属性（当作「本版本不提供这项信息」），**MUST NOT** 报错或拒绝整个包。开放枚举只有这四个：
+  - `side`（trace 的 case / step 行、`segments[].side`）：未知端的事件照常按时间轴读，只是不知道是哪一端
+  - `segments[].recorder`：只用于展示
+  - `segments[].alignment.method`：`anchor_wall_ms` 的换算公式不随方法改变，未知方法照常换算
+  - `segments[].capture.kind`：未知 `kind` 的几何整体忽略（等同 `capture` 为 null）
+- **封闭枚举**的取值在本主版本内固定，读方 **MAY** 对未知取值报错：trace 的 `type`（`run` / `case` / `step`）、`status`、`video.mode`、`video.removed_reason`、`occlusions[].kind`，以及分析结果的 `category`、`severity`、`verdict`。
+- 遇到本主版本后来新增、而当前包里缺失的字段时，**MUST** 按「写这个包的版本不提供该信息」处理，不得报错。
+
+**写方**
+
+- **MUST** 输出本版本定义的每一个字段：可空字段写 `null`，**MUST NOT** 省略键。数组没有元素时写 `[]`。
+- 同一主版本内 **MAY**：新增字段（新字段 **MUST NOT** 加入 schema 的 `required`，旧包里它就是缺失的）；给开放枚举新增取值；给 `capture` 新增 `kind`；调整 `notes`、`detail`、`reason` 等自由文本的措辞。
+- 同一主版本内 **MUST NOT**：删除或改名字段；改变字段类型或可空性（不可空改为可空也算）；改变字段语义、单位或时间零点；给封闭枚举新增取值；新增 trace 行类型；改变已有 `kind` 取值的字段语义。
+- 需要以上任一变更时 **MUST** 升主版本为 `codebaby.process/2`，同步更新三份 schema 的 `format` 常量、本文与 `ANALYZE.md` 模板。
+
+`codebaby.process-analysis/<主版本>` 独立演进，规则相同。
+
+## 3. 时间语义
+
+- **墙钟**：`wall_ms`、`*_wall_ms` 都是运行 codebaby 的这台机器的系统时钟，Unix 毫秒（UTC 纪元）。同一次运行的所有事件共用这一条时间轴。读方 **SHOULD NOT** 跨机器比较墙钟。
+- **视频时间**：`video_ms` 是该事件在段文件（`segments[segment].file`）时间轴上的毫秒位置，0 = 文件第一帧。换算：
+
+  `video_ms = wall_ms − segments[segment].anchor_wall_ms`，仅当结果落在该段的 `[start_ms, end_ms]`（闭区间）内才有值。
+
+  `anchor_wall_ms` 是按该段的换算关系外推到文件时间 0 的墙钟；以后多段拼进同一文件时公式不变。
+- **`null` 的含义**：`video_ms` 为 null 表示该时刻不在任何段内——录制开始前、停止后、录制没有启动、或落在录制缺口里。`video_ms` 与 `segment` **MUST** 同为 null 或同为非 null。
+- **`estimated`**：`false` 表示 `wall_ms` 来自录制期间登记的时钟（Web 步骤：该用例进入步骤循环时登记的墙钟 + 运行历史里该步的 `atMs`）；`true` 表示所属用例没有登记录制时钟（非 Web 端、或 Web 用例没进入步骤循环），`wall_ms` 由用例结束时刻反推，可能偏差数百毫秒到数秒。读方 **SHOULD NOT** 用 `estimated: true` 的时间做帧级定位。
+- **case 行的时间**：`wall_ms` = 用例结束时刻 − `duration_ms`，含浏览器冷启动等准备时间。录制在第一个 Web 用例的窗口摆好后才开始，所以第一个 Web 用例的 case 行通常 `video_ms` 为 null、`recorded` 为 false；判断画面以 step 行为准。
+- **对齐误差**：`segments[].alignment.error_ms` 是该段 `video_ms` 的误差上界（毫秒，已含一帧时长），null 表示无法估计。读方按时间找画面时 **SHOULD** 把窗口前后各放宽 `error_ms`。方法 `stop_minus_duration`：零点 = 发出停止指令的墙钟 − 成片时长（由 MP4 `mvhd` 解析）；误差 = 它与「首帧就绪墙钟 − 首个进度块的输出时间」两个零点估计之差 + 一帧。
+- **与运行历史一致**：运行历史 JSON（`.codebaby/runs/<运行ID>.json`）里 Web 步骤的 `videoMs` **MUST** 等于 trace 对应 step 行的 `video_ms`。
+- **单位与格式**：trace 与 manifest 里的时间一律整数毫秒。`process.md` 写 `mm:ss.SSS`（分钟至少两位、不封顶，如 `61:01.005`），null 写 `—`；`steps.vtt` 写 `hh:mm:ss.mmm`。
+
+## 4. trace.jsonl
+
+- 第 N 行（从 1 数）的 `seq` **MUST** 等于 N − 1。首行且只有首行是 `run`。
+- 其余行按 `wall_ms` 非递减排列；`wall_ms` 相同时保持生成顺序，case 行先于它的 step 行。读方 **MUST** 用 `case` / `step` 字段关联，**MUST NOT** 依赖行的相对位置。
+- 本次运行报告里的每个用例恰好一条 case 行；界面用例（Web / 移动端 / 桌面端 / 远程桌面）的每一步恰好一条 step 行，条数等于该用例运行历史里的步骤数。
+
+**run 行**（运行头）
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `type` | `"run"` | 行类型 |
+| `seq` | 0 | 行序号 |
+| `format` | 字符串 | 过程包格式，本版本为 `codebaby.process/1` |
+| `run_id` | 字符串 | 运行 ID，等于 `manifest.run.id` |
+| `codebaby_version` | 字符串 | 生成该包的 codebaby 版本 |
+| `env` | 字符串 | 环境名 |
+| `command` | 字符串 | 等价命令行（已打码） |
+| `source` | 字符串 | 发起来源（如 `cli`），只用于展示 |
+| `started_wall_ms` / `finished_wall_ms` | 整数 | 运行开始 / 结束墙钟 |
+| `cancelled` | 布尔 | 运行是否被取消或中断 |
+
+**case 行与 step 行的共同字段**
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `type` | `"case"` / `"step"` | 行类型 |
+| `seq` | 整数 ≥ 1 | 行序号 |
+| `side` | 字符串（开放枚举） | 端，由用例协议映射：`web`、`android`、`desktop`、`vnc`、`http`、`grpc`、`ws`、`exec` |
+| `recorded` | 布尔 | 画面里能看到该事件：该端有录制器 **且** `video_ms` 非 null **且** 不在录制缺口内。第一期只有 `web` 有录制器 |
+| `case` | 整数 ≥ 0 | 用例在本次运行结果里的下标；step 行指向所属用例 |
+| `status` | `passed` / `failed` / `skipped` | 结论（codebaby 的判定） |
+| `wall_ms` | 整数 | 开始墙钟（第 3 节） |
+| `duration_ms` | 整数 | 持续毫秒数 |
+| `estimated` | 布尔 | 时间是否为估算（第 3 节） |
+| `video_ms` | 整数或 null | 视频时间（第 3 节） |
+| `segment` | 整数或 null | 所在段，`manifest.segments` 的下标 |
+| `detail` | 字符串或 null | case 行：错误或首个失败断言；step 行：失败原因或补充说明（已打码） |
+
+`recorded: false` 而 `video_ms` 非 null 的事件（如 API 用例）表示它发生时视频在录，但画面里看不到这一端的操作（画面通常是空闲的 Chrome 窗口）。
+
+**case 行另有**
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `file` | 字符串 | 用例文件（相对项目根） |
+| `name` | 字符串 | 用例名 |
+| `request` | 对象或 null | 请求摘要 `{method, url, body, truncated}`；该用例没有请求时整体为 null |
+| `response` | 对象或 null | 响应摘要 `{status, status_text, body, truncated}`；没有响应时整体为 null |
+
+- `request.method`：请求方法（HTTP 方法、gRPC 方法等）；`request.url`：请求地址（已打码）。
+- `response.status`：状态码；`response.status_text`：状态文本，没有为 null。
+- `body`：已打码的请求 / 响应体，截取前 1000 个字符；没有或为空时为 null（不写空字符串）；`truncated` 表示是否被截断。
+- 摘要是否存在只取决于该用例是否有请求 / 响应记录，写方 **MUST NOT** 按协议或状态码推断。
+
+**step 行另有**
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `step` | 整数 ≥ 0 | 步号（运行历史里该步的 `index`） |
+| `action` | 字符串 | 动作键：`goto`、`click`、`fill` … |
+| `title` | 字符串 | 步骤标题（已打码） |
+| `screenshot` | 字符串或 null | 该步截图（相对 `process/`，如 `../web-登录/03-click.jpg`）；没有为 null |
+| `keyframes` | 字符串数组 | 挂在该步上的关键帧（相对 `process/`），按时间排序；没有为 `[]` |
+| `occluded` | 布尔 | 该步时间段与任一遮挡区间重叠 |
+| `masked` | 布尔 | 该步时间段与任一打码区间重叠 |
+
+示例（一次运行：一个 Web 用例两步，一个 API 用例）：
+
+```jsonl
+{"type":"run","seq":0,"format":"codebaby.process/1","run_id":"1797300000000-cli-4242","codebaby_version":"0.6.1","env":"dev","command":"codebaby run --video=always collections","source":"cli","started_wall_ms":1797300000000,"finished_wall_ms":1797300003500,"cancelled":false}
+{"type":"case","seq":1,"side":"web","recorded":false,"case":0,"file":"collections/web/登录.json","name":"登录","status":"passed","wall_ms":1797300000400,"duration_ms":2200,"estimated":false,"video_ms":null,"segment":null,"detail":null,"request":null,"response":null}
+{"type":"step","seq":2,"side":"web","recorded":true,"case":0,"step":0,"action":"fill","title":"填写 密码 ****","status":"passed","wall_ms":1797300001500,"duration_ms":200,"estimated":false,"video_ms":300,"segment":0,"detail":null,"screenshot":"../web-登录/00-fill.jpg","keyframes":["keyframes/00000300-c0-s0-start.jpg","keyframes/00000500-c0-s0-end.jpg"],"occluded":false,"masked":true}
+{"type":"step","seq":3,"side":"web","recorded":true,"case":0,"step":1,"action":"click","title":"点击 保存","status":"passed","wall_ms":1797300001800,"duration_ms":300,"estimated":false,"video_ms":600,"segment":0,"detail":null,"screenshot":"../web-登录/01-click.jpg","keyframes":["keyframes/00000600-c0-s1-start.jpg","keyframes/00000800-scene.jpg","keyframes/00000900-c0-s1-end.jpg"],"occluded":false,"masked":true}
+{"type":"case","seq":4,"side":"http","recorded":false,"case":1,"file":"collections/api/下单.json","name":"下单","status":"passed","wall_ms":1797300003000,"duration_ms":80,"estimated":true,"video_ms":1800,"segment":0,"detail":null,"request":{"method":"POST","url":"https://example.com/api/orders","body":"{\"token\":\"****\",\"sku\":\"A1\"}","truncated":false},"response":{"status":201,"status_text":"Created","body":"{\"id\":42}","truncated":false}}
+```
+
+## 5. manifest.json
+
+**顶层**：`format`（同 trace）、`codebaby_version`、`run`、`result`、`video`、`segments`、`gaps`、`occlusions`、`masks`、`keyframes`、`notes`、`files`，全部必有。
+
+**`run`**：`id`、`env`、`command`、`source`、`started_wall_ms`、`finished_wall_ms`、`cancelled` 与 trace 首行的同名（`id` 对应 `run_id`）字段 **MUST** 相等。`git` 为 `{commit, branch, dirty}`，不在 git 仓库内时整体为 null；其中每项取不到时为 null（如分离头指针时 `branch` 为 null）。
+
+**`result`**：`total` / `passed` / `failed` / `skipped` 为本次运行的用例计数；`run_passed` = 没有失败、没有被阻断、没有取消。
+
+**`video`**
+
+| 字段 | 语义 |
+|---|---|
+| `mode` | 本次的有效录屏模式：`always` / `failed`（写包时不会是 `off`） |
+| `file` | 成片文件（`process.mp4`）；没有成片时为 null |
+| `removed_reason` | 没有成片的原因；有成片时为 null。取值见下表 |
+| `duration_ms` | 成片时长（毫秒）；没有成片时为 null |
+
+`file` 与 `removed_reason` **MUST** 恰有一个为 null。
+
+| `removed_reason` | 含义 |
+|---|---|
+| `all_passed` | `mode` 为 `failed` 且运行通过：删除视频、不抽关键帧，其余文件保留 |
+| `mask_failed` | 打码失败：宁可没有视频也不留未打码的成片 |
+| `incomplete` | 录像文件没有正常收尾（无法解析时长），已删除 |
+| `not_started` | 录制没有启动成功（见 `gaps`） |
+| `no_web_cases` | 本次运行没有 Web 用例，没有启动录制 |
+| `interrupted` | 运行被中断，来不及打码，已删除视频 |
+
+**`segments[]`**：一段连续视频。第一期至多一段：`side = "web"`、`recorder = "ffmpeg-avfoundation"`。
+
+| 字段 | 语义 |
+|---|---|
+| `index` | 段下标，等于它在数组里的位置 |
+| `side` | 该段录的是哪一端（开放枚举） |
+| `recorder` | 录制器标识（开放枚举），只用于展示 |
+| `file` | 该段所在的视频文件；视频被删除时为 null（`video_ms` 仍按该段换算，只是没有文件可看） |
+| `start_ms` / `end_ms` | 该段在文件时间轴上的起止（毫秒，闭区间） |
+| `anchor_wall_ms` | 文件时间 0 对应的墙钟（第 3 节） |
+| `fps` / `width` / `height` | 帧率、成片宽高（像素） |
+| `encoder` | 编码器（如 `h264_videotoolbox`、`libx264`） |
+| `capture` | 与录制方式相关的几何，按 `kind` 区分；该段没有对应几何时为 null |
+| `alignment` | `{method, error_ms}`：对齐方法（开放枚举，已知 `stop_minus_duration`）与误差上界（第 3 节） |
+
+`capture` 的已知 `kind`：
+
+- `screen_window`（本机屏幕上的一个窗口，裁剪录制）：
+  - `screen`：`{device_index, name, scale}`——ffmpeg avfoundation 的屏幕设备序号与设备名（如 `Capture screen 0`），`scale` = 物理像素 / 屏幕点
+  - `window_pt`：`{x, y, w, h}`，录制窗口外框（屏幕点，主显示器左上为原点）
+  - `content_origin_pt`：`{x, y}`，页面内容区左上角（屏幕点）
+  - `crop_px`：`{x, y, w, h}`，在屏幕物理像素上的裁剪矩形；成片由它缩放到 `width × height`
+
+**`gaps[]`**：录制缺口（启动失败、中途意外退出）。`segment`（所在段，没有段时为 null）、`start_wall_ms` / `end_wall_ms`（墙钟起止）、`video_start_ms` / `video_end_ms`（能换算到视频时间时给出，否则为 null）、`reason`（原因，含 ffmpeg 报错末尾若干行，已打码且去掉了证据目录的绝对路径前缀）。缺口不改变任何用例的结论；缺口内的步骤 `video_ms` 为 null、`recorded` 为 false。录制中途退出后本次运行不再重启录制。
+
+**`occlusions[]`**：录制区域不可见的区间，只在 Web 用例进行中采样（约每 250 ms 一次，连续同类合并）。`segment`、`start_ms` / `end_ms`（视频时间）、`kind`、`by`：
+
+| `kind` | 含义 | `by` |
+|---|---|---|
+| `occluded` | 其他应用的窗口与录制区域相交且在 Chrome 之上 | 遮挡者的**应用名**（去重；不记窗口标题） |
+| `not_frontmost` | Chrome 不是最前面的应用 | `[]` |
+| `missing` | 找不到 Chrome 窗口 | `[]` |
+
+**`masks[]`**：视频里的打码区域（第 6 节）。`segment`、`case`（用例下标）、`step`（触发打码的步号）、`start_ms` / `end_ms`（视频时间）、`rect_px`（`{x, y, w, h}`，成片像素坐标）。
+
+**`keyframes`**：`count`（`keyframes/` 下的帧总数）、`limit`（上限，300）、`scene_threshold`（场景变化阈值）、`truncated`（是否因上限截断）、`skipped_reason`（没有抽帧的原因，自由文本；抽了为 null）、`scene[]`（没有挂到任何步骤上的场景帧 `{video_ms, file}`）。
+
+**`notes[]`**：给人看的提示（残余风险、用例视口与录制窗口不同、窗口被屏幕限制等），自由文本，读方 **MUST NOT** 解析其措辞。
+
+**`files`**：包内文件名 `trace`、`markdown`、`subtitles`、`analyze`、`keyframes_dir`。
+
+示例（与第 4 节的 trace 是同一次运行；外层花括号省略）：
+
+```json fragment
+"format": "codebaby.process/1",
+"codebaby_version": "0.6.1",
+"run": {
+  "id": "1797300000000-cli-4242", "env": "dev", "command": "codebaby run --video=always collections",
+  "source": "cli", "started_wall_ms": 1797300000000, "finished_wall_ms": 1797300003500, "cancelled": false,
+  "git": { "commit": "3f2a9c1", "branch": "main", "dirty": false }
+},
+"result": { "total": 2, "passed": 2, "failed": 0, "skipped": 0, "run_passed": true },
+"video": { "mode": "always", "file": "process.mp4", "removed_reason": null, "duration_ms": 2100 },
+"segments": [
+  {
+    "index": 0, "side": "web", "recorder": "ffmpeg-avfoundation", "file": "process.mp4",
+    "start_ms": 0, "end_ms": 2100, "anchor_wall_ms": 1797300001200,
+    "fps": 10, "width": 1280, "height": 886, "encoder": "h264_videotoolbox",
+    "capture": {
+      "kind": "screen_window",
+      "screen": { "device_index": 1, "name": "Capture screen 0", "scale": 2.0 },
+      "window_pt": { "x": 0, "y": 33, "w": 1280, "h": 887 },
+      "content_origin_pt": { "x": 0, "y": 120 },
+      "crop_px": { "x": 0, "y": 66, "w": 2560, "h": 1774 }
+    },
+    "alignment": { "method": "stop_minus_duration", "error_ms": 140 }
+  }
+],
+"gaps": [],
+"occlusions": [ { "segment": 0, "start_ms": 1000, "end_ms": 1250, "kind": "occluded", "by": ["备忘录"] } ],
+"masks": [ { "segment": 0, "case": 0, "step": 0, "start_ms": 0, "end_ms": 1700, "rect_px": { "x": 412, "y": 380, "w": 332, "h": 52 } } ],
+"keyframes": {
+  "count": 6, "limit": 300, "scene_threshold": 0.02, "truncated": false, "skipped_reason": null,
+  "scene": [ { "video_ms": 1100, "file": "keyframes/00001100-scene.jpg" } ]
+},
+"notes": ["页面滚动、跳转使输入框移位，或页面在别处回显 secret 值时，视频里仍可能看见"],
+"files": { "trace": "trace.jsonl", "markdown": "process.md", "subtitles": "steps.vtt", "analyze": "ANALYZE.md", "keyframes_dir": "keyframes" }
+```
+
+## 6. 打码
+
+**文本出口**（`trace.jsonl`、`process.md`、`steps.vtt`、`manifest.json`，含 `notes` 与 `gaps[].reason`）：
+
+- 数据源 **MUST** 是导出层打码后的运行报告（比运行历史更严）。
+- 落盘前 **MUST** 先把每个字符串（JSON 值树里的每个字符串、渲染后的 md / vtt 全文）里的 secret 变量值整体替换为 `****`，**再**替换运行中收集到的凭据（如 `Authorization` 头里的令牌）。
+- 读方 **MUST** 把 `****` 当作脱敏标记，不是真实取值。
+
+**视频出口**（`process.mp4` 与 `keyframes/`）：
+
+- 触发：Web 用例里 `fill` / `select` 步骤的目标是密码框，或填入的值含任一 secret 变量值。
+- 区域：该步定位到的元素矩形，从页面视口坐标换算到屏幕点、再到物理像素、再到成片像素，四周外扩 6 px 后裁到画面内；登记在 `masks[].rect_px`。
+- 时间窗：从该步开始前 300 ms 到该用例结束后 300 ms；登记在 `masks[].start_ms` / `end_ms`。
+- 写方 **MUST** 用实心黑框覆盖该区域重新编码出成片，关键帧 **MUST** 从打码后的成片抽取。对应 step 行 `masked: true`。
+- 打码失败，或运行被中断来不及打码时，写方 **MUST** 删除视频（不留未打码的成片），`video.removed_reason` 为 `mask_failed` / `interrupted`。
+
+**残余风险**（写方 **SHOULD** 在 `notes` 里提示）：时间窗内页面滚动或跳转使输入框移位、页面在别处回显该值、或敏感信息不是经 secret 变量输入时，视频里仍可能看见。step 行 `screenshot` 指向的是用例自己的步骤截图，不经过视频打码。
+
+## 7. 段与多端接入
+
+- 一段（segment）是一条有统一换算关系（同一个 `anchor_wall_ms`）的连续录像。第一期一次运行至多一段 Web 录像：从第一个 Web 用例的窗口摆好后开始，到整次运行结束停止；两个 Web 用例之间（跑 API 等用例时）也在录，画面是固定位置的空白 Chrome 窗口。
+- 以后接入 Android / 桌面 / 远程桌面录制时：新增段，`side` 为该端，`recorder` 为新的录制器标识，`capture` 用新的 `kind` 描述该端的几何，`alignment.method` 可以是新方法；该端事件的 `segment` 指向它的段、`recorded` 按同一规则计算。多段 **MAY** 各自一个文件，也 **MAY** 拼进同一文件（同一文件内各段的 `[start_ms, end_ms]` 不重叠）。这些都不改变任何已有字段的语义，属于同一主版本内的扩展。
+- 读方按事件的 `segment` 找到段，再按段的 `file` 打开文件、按 `video_ms` 定位；**MUST NOT** 假设只有一段或文件名总是 `process.mp4`。
+
+## 8. 派生文件
+
+`process.md`、`steps.vtt`、`keyframes/` 都是派生物，**MUST NOT** 作为事实源：自动化测试与程序 **SHOULD** 读 trace 与 manifest；派生物与 trace 有出入时以 trace 为准。
+
+- **`process.md`**：只由 trace 事件与 manifest 渲染，同一输入 **MUST** 渲染出相同字节。固定结构：标题 `# codebaby 运行过程记录`、读法说明、`## 运行信息`、`## 用例与步骤`（每个用例一个 `###` 小节；界面用例一张步骤表，每个 step 恰好一行；未录屏的端标「未录屏」）、`## 遮挡时段`、`## 录制缺口`、`## 打码区域与残余风险`、`## 备注`。
+- **`steps.vtt`**：`WEBVTT` 头；每个 `recorded: true` 的 step 一条字幕，起点 = `video_ms`，终点 = 起点 + max(`duration_ms`, 500)，文本为 `#<步号> <标题>` 加结果（✔ 通过 / ✘ 失败 / ⏭ 跳过）。
+- **`keyframes/`**：两类帧——每个录到的步骤开始、结束各一帧（帧号 = ⌊`video_ms` × `fps` / 1000⌋，同帧去重），与画面明显变化的场景帧（用于抓住短暂出现的提示）。总数至多 300，其中场景帧至多 100，先保步骤帧，超出时 `keyframes.truncated` 为 true。场景帧落在某步 `[video_ms, video_ms + duration_ms]` 内的挂到该步 `keyframes`，其余列在 `manifest.keyframes.scene`。被取消的运行、没有成片时不抽帧。文件名形如 `00012300-c0-s3-start.jpg` / `00012300-scene.jpg`（开头 8 位是该帧的 `video_ms`，重名加 `-2`），长边不超过 `codebaby.json` 的 `video.maxWidth`；读方 **SHOULD** 从 trace 与 manifest 取关键帧路径，**SHOULD NOT** 解析文件名。
+
+## 9. 分析说明与分析结果（codebaby.process-analysis/1）
+
+- `ANALYZE.md` 是给外部 AI 的说明，内容随过程包主版本固定，写方 **MUST** 逐字节写入内置模板。它规定：能看视频的模型读 `process.mp4`，只能看图的读 `keyframes/` + `trace.jsonl` / `process.md`；必须输出逐步复核、异常、耗时热点、用例本身的优化四类结论，且每条带视频时间戳。
+- 分析结果是一个 JSON 对象，遵循 `docs/schema/process-analysis.schema.json`：
+  - `format`：`codebaby.process-analysis/1`
+  - `package`：`{run_id, format}`，被分析的包（`run_id` = trace 首行的 `run_id`，`format` = `manifest.format`）
+  - `items[]`：每条结论——`category`（`step_check` / `anomaly` / `hotspot` / `case_improvement`）、`severity`（`info` / `low` / `medium` / `high`）、`case`（整数）、`step`（整数或 null；`step_check` 必须是整数）、`video_ms`（整数或 null，**必填**；只有所指事件没有视频时间时才为 null）、`video_end_ms`（可选）、`verdict`（`supported` / `unsupported` / `uncertain`，`step_check` 必填）、`evidence`（必填、非空）、`suggestion`（字符串或 null）
+  - `summary`：总体结论
+- 分析结论只是建议与证据时间戳，**MUST NOT** 改变 codebaby 的判定；`case` / `step` **MUST** 对应 trace 中真实存在的行。
+
+## 10. 一致性检查清单
+
+自动化测试校验一个过程包时 **SHOULD** 至少检查：
+
+1. `manifest.json` 通过 `process-manifest.schema.json`，`trace.jsonl` 每一行通过 `process-trace.schema.json`；`manifest.format` 与 trace 首行 `format` 都是 `codebaby.process/1`。
+2. 第 N 行 `seq` = N − 1；只有首行是 `run`；`run_id` 等于 `manifest.run.id`；其余行 `wall_ms` 非递减。
+3. 每个 `video_ms` 非 null 的事件：`segment` 非 null 且指向存在的段，`video_ms` = `wall_ms` − 该段 `anchor_wall_ms`，且落在该段 `[start_ms, end_ms]` 内；`video_ms` 为 null 的事件 `segment` 也为 null、`recorded` 为 false。
+4. 同一用例内 `video_ms` 非 null 的 step 行，`video_ms` 单调不减。
+5. `video.file` 非 null 时文件存在且 `removed_reason` 为 null；为 null 时 `removed_reason` 非 null。`process/` 里没有 `.recording.mp4`。
+6. 每个 step 行的 `keyframes` 与 `manifest.keyframes.scene[].file` 指向的文件都存在；`keyframes.count` 等于 `keyframes/` 下的文件数且不超过 `keyframes.limit`。
+7. `masks[]` 里每条的 (`case`, `step`) 对应一条 step 行，且该行 `masked` 为 true。
+8. 用了 secret 变量的运行：各文本文件里不出现 secret 原文，且出现 `****`（成对检查）。
+9. `ANALYZE.md` 与该版本的内置模板逐字节相同；同一 trace 与 manifest 重新渲染出的 `process.md` / `steps.vtt` 与包内文件逐字节相同。
