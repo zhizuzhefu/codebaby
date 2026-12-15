@@ -378,6 +378,32 @@ fn decode_rgb(tools: &RealTools, path: &Path, vf: &str) -> Vec<u8> {
     out.stdout
 }
 
+/// 逐帧流式解码（原尺寸 RGB24，不整段读进内存），对每帧调用 `f(帧号, 像素)`；返回帧数
+fn scan_frames(
+    tools: &RealTools,
+    video: &Path,
+    size: (usize, usize),
+    mut f: impl FnMut(u64, &[u8]),
+) -> u64 {
+    use std::io::Read;
+    let mut child = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("ffmpeg 解码");
+    let mut out = child.stdout.take().unwrap();
+    let mut buf = vec![0u8; size.0 * size.1 * 3];
+    let mut n = 0;
+    while out.read_exact(&mut buf).is_ok() {
+        f(n, &buf);
+        n += 1;
+    }
+    assert!(child.wait().unwrap().success());
+    n
+}
+
 /// 成片第 n 帧（帧号 = ⌊video_ms × fps / 1000⌋，与关键帧抽取同一口径），原尺寸 RGB24
 fn frame_at(tools: &RealTools, video: &Path, n: u64, size: (usize, usize)) -> Vec<u8> {
     let px = decode_rgb(tools, video, &format!("select=eq(n\\,{n})"));
@@ -405,6 +431,10 @@ fn is_yellow((r, g, b): Rgb) -> bool {
 }
 fn is_green((r, g, b): Rgb) -> bool {
     r < 80 && g > 180 && b < 80
+}
+/// 输入框里的橙色文字（含与黄色背景混合的抗锯齿边缘）
+fn is_orange((r, g, b): Rgb) -> bool {
+    r > 200 && (90..=170).contains(&g) && b < 70
 }
 
 /// 计时色块的三种颜色（页面脚本 COLORS 的同序）
@@ -798,7 +828,8 @@ const PWD: &str = "PWD-PLAIN-777777";
 const CLOCK_PERIOD_MS: u64 = 2000;
 
 /// 测试页（视口 1280×800 内的固定布局，CSS px）：
-/// - 品红大色块 1180×300（AC6）；纯黄背景的 PIN 文本框与密码框（AC10）；
+/// - 品红大色块 1180×300（AC6）；纯黄背景的 PIN 文本框与密码框（AC10）；输入框文字是粗体橙色（#FF8000），
+///   页面别处没有橙色，成片里出现橙色像素即明文露出；
 /// - 按钮「保存」点击后显示 1.5 s 的全宽绿色横幅「已保存」（AC7）；
 /// - 计时色块：按墙钟 `⌊Date.now() / 周期⌋ mod 3` 取红 / 蓝 / 青，切换时刻由页面脚本记下；
 ///   PIN 框获得焦点时冻结（之后颜色不变），记下冻结时刻。记录写在 `switch-log` 里：
@@ -810,7 +841,7 @@ fn recording_page() -> String {
 html,body{{margin:0;background:#fff;font-family:sans-serif}}
 #banner{{display:none;position:fixed;left:0;top:0;width:100%;height:110px;background:#00ff00;color:#000;font-size:40px;line-height:110px;text-align:center}}
 #clock{{position:absolute;left:420px;top:150px;width:240px;height:200px}}
-.field{{position:absolute;left:30px;width:320px;height:56px;font-size:24px;background:#ffff00;border:0;padding:0 8px}}
+.field{{position:absolute;left:30px;width:320px;height:56px;font-size:28px;font-weight:bold;color:#ff8000;background:#ffff00;border:0;padding:0 8px}}
 label{{position:absolute;left:30px;font-size:18px}}
 #save{{position:absolute;left:30px;top:370px;width:160px;height:44px;font-size:20px}}
 #block{{position:absolute;left:30px;top:440px;width:1180px;height:300px;background:#ff00ff}}
@@ -1206,12 +1237,68 @@ fn real_web_recording_package() {
             );
         }
     }
-    // 整个打码时间窗里每一帧都看不到黄色输入框（缩小帧里 2 个输入框约 2100 像素）
-    for n in mask_start.div_ceil(frame_ms)..=(mask_end / frame_ms) {
-        if let Some(fr) = small_frames.get(n as usize) {
-            assert!(count(fr, is_yellow) <= 20, "第 {n} 帧露出黄色输入框");
+    // 全片逐帧（原尺寸）：任何一帧都没有输入框里的橙色明文；每条打码登记的时间窗内，
+    // 该帧打码矩形近乎纯黑；所有打码都生效的时段里黄色输入框不可见
+    let mut worst_mask = (0.0f64, 0.0f64);
+    let (mut max_orange, mut max_yellow, mut masked_frames) = (0usize, 0usize, 0u64);
+    let mut leaks: Vec<String> = vec![];
+    let frames = scan_frames(&tools, &video, size, |n, px| {
+        let t = n * frame_ms;
+        let orange = count(px, is_orange);
+        max_orange = max_orange.max(orange);
+        if orange > 10 {
+            leaks.push(format!("第 {n} 帧橙色明文像素 {orange}"));
         }
-    }
+        for m in masks {
+            let (s, e) = (
+                m["start_ms"].as_u64().unwrap(),
+                m["end_ms"].as_u64().unwrap(),
+            );
+            if t >= s && t <= e {
+                let (mean, sd) = region_stats(px, w as usize, &m["rect_px"]);
+                worst_mask = (worst_mask.0.max(mean), worst_mask.1.max(sd));
+                masked_frames += 1;
+                if mean >= 20.0 || sd >= 10.0 {
+                    leaks.push(format!("第 {n} 帧打码区域 均值 {mean:.1} 标准差 {sd:.1}"));
+                }
+            }
+        }
+        if t >= mask_start && t <= mask_end {
+            let yellow = count(px, is_yellow);
+            max_yellow = max_yellow.max(yellow);
+            if yellow > 50 {
+                leaks.push(format!("第 {n} 帧露出黄色输入框 {yellow}"));
+            }
+        }
+    });
+    // 肯定对照：codebaby 自己的步骤截图里填写后的明文可见，橙色判据确实能抓到它
+    let ev_dir = root.join(
+        report["results"][0]["response"]["evidence"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let pin_shot = records
+        .iter()
+        .find(|r| r["action"] == "fill")
+        .and_then(|r| r["screenshot"].as_str())
+        .expect("PIN 填写步骤有截图");
+    let (pw, ph) = probe_size(&tools, &ev_dir.join(pin_shot));
+    let control = count(
+        &decode_rgb(&tools, &ev_dir.join(pin_shot), "")[..pw * ph * 3],
+        is_orange,
+    );
+    println!(
+        "LEAKSCAN frames={frames} max_orange={max_orange} mask_frames={masked_frames} worst_mask(mean,sd)=({:.1},{:.1}) max_yellow_in_window={max_yellow} leaks={} control_orange_in_step_screenshot={control}",
+        worst_mask.0,
+        worst_mask.1,
+        leaks.len()
+    );
+    assert!(
+        control >= 50,
+        "对照失败：步骤截图里没有橙色明文（{control}）"
+    );
+    assert!(masked_frames > 0);
+    assert!(leaks.is_empty(), "成片露出 secret：{leaks:?}");
 
     // ── 关键帧长边 ≤ maxWidth ──
     for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
