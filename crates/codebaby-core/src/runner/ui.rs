@@ -2123,6 +2123,10 @@ impl Runner {
             if !in_loop || rec.action == "notify" || rec.status == UiStepStatus::Failed {
                 self.emit_ui_step(&rel, &ev.dir, &rec);
             }
+            // D14 ②：录屏时每步结束重测已登记的 secret 输入框位置（变了就追加打码区域，测不了就删视频）
+            if let (UiKind::Web, Some(v)) = (kind, &opts.video) {
+                v.track_secrets(&ev.dir, d.secret_rects(), crate::history::now_ms());
+            }
             ev.steps.push(rec);
             if failed {
                 // 失败时还在循环里：每个没走完的循环记一条，说明是第几轮挂的

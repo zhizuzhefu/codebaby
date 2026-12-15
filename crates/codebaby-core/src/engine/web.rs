@@ -83,6 +83,27 @@ fn screenshot_params() -> Value {
     json!({ "format": "png" })
 }
 
+/// 填写输入框的操作顺序（D14 ①）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillOp {
+    /// 给元素加 secret 标记并设 `-webkit-text-security: disc`：明文从一开始就不绘制
+    Protect,
+    /// 聚焦、输入
+    Type,
+}
+
+/// 录屏模式下，目标是密码框或填入值含 secret 时先保护再输入；其余情况（含非录屏模式）只输入
+fn fill_ops(recording: bool, el_secret: bool, value: &str, secrets: &[String]) -> Vec<FillOp> {
+    let has_secret = secrets
+        .iter()
+        .any(|s| !s.is_empty() && value.contains(s.as_str()));
+    if recording && (el_secret || has_secret) {
+        vec![FillOp::Protect, FillOp::Type]
+    } else {
+        vec![FillOp::Type]
+    }
+}
+
 fn shot_scale(native: bool, dpr: Option<f64>) -> f64 {
     match dpr {
         Some(d) if native && d > 0.0 => d,
@@ -138,6 +159,12 @@ pub struct WebPage<'b> {
     native_metrics: bool,
     /// 设备像素比（录屏模式下截图的 `Shot.scale`；第一次截图时读取）
     dpr: Option<f64>,
+    /// 录屏模式下要保护的 secret 值（D14 ①：填入含这些值的输入框先设 `-webkit-text-security`）
+    recording_secrets: Vec<String>,
+    /// 已加保护标记的 secret 输入框个数（标记号 = 登记顺序）
+    secret_marks: usize,
+    /// 有 secret 输入框在 iframe 里（主文档里重测不到，位置无法跟踪）
+    secret_in_frame: bool,
     /// 打开页面的超时（项目 timeoutMs）
     nav_timeout: Duration,
     /// 最近一次查找结果（数组对象），元素 handle 是其中的下标
@@ -207,6 +234,9 @@ impl<'b> WebPage<'b> {
             viewport,
             native_metrics: false,
             dpr: None,
+            recording_secrets: vec![],
+            secret_marks: 0,
+            secret_in_frame: false,
             nav_timeout,
             found: None,
             loading: false,
@@ -343,6 +373,78 @@ impl<'b> WebPage<'b> {
         self.native_metrics = true;
         self.call("Emulation.clearDeviceMetricsOverride", json!({}))?;
         Ok(())
+    }
+
+    /// D14 ①：给 secret 输入框加标记与 `-webkit-text-security: disc`（标记号按登记顺序递增）
+    fn protect_secret_input(&mut self, el: &Element) -> Result<()> {
+        let id = self.secret_marks;
+        let top = self.on_found(
+            &with_el(PROTECT_JS),
+            vec![json!(el.handle), json!(id)],
+            false,
+        )?;
+        self.secret_marks += 1;
+        if top != Value::Bool(true) {
+            self.secret_in_frame = true;
+        }
+        Ok(())
+    }
+
+    /// 聚焦并输入（空值 = 删掉）；日期 / 数字等不接受文本输入的输入框直接设值
+    fn type_value(&mut self, el: &Element, value: &str) -> Result<()> {
+        self.on_found(&with_el(FOCUS_SELECT_JS), vec![json!(el.handle)], false)?;
+        if value.is_empty() {
+            let (m, k, c, code, _) = key_event("Backspace")?;
+            for t in ["rawKeyDown", "keyUp"] {
+                self.call("Input.dispatchKeyEvent", json!({ "type": t, "modifiers": m, "key": k, "code": c, "windowsVirtualKeyCode": code }))?;
+            }
+        } else {
+            self.call("Input.insertText", json!({ "text": value }))?;
+        }
+        // 日期 / 数字等特殊输入框不接受文本输入：直接设值并触发 input / change
+        let now = self.on_found(&with_el(VALUE_JS), vec![json!(el.handle)], false)?;
+        if now.as_str().map(|s| s.trim_end_matches('\n')) != Some(value) {
+            self.on_found(
+                &with_el(SET_VALUE_JS),
+                vec![json!(el.handle), json!(value)],
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// D14 ②：主文档里已标记 secret 输入框的当前矩形；有标记在 iframe 里时位置无法跟踪，报错
+    fn measure_secret_inputs(&mut self) -> Result<Vec<(usize, Rect)>> {
+        if self.secret_in_frame {
+            bail!("iframe 里的敏感输入框无法在主文档里重测位置");
+        }
+        let v = self.eval(SECRET_RECTS_JS)?;
+        let rows = v
+            .as_array()
+            .ok_or_else(|| anyhow!("重测敏感输入框：页面没有返回列表"))?;
+        rows.iter()
+            .map(|r| {
+                let n = |i: usize| {
+                    r[i].as_f64()
+                        .ok_or_else(|| anyhow!("重测敏感输入框：页面返回的矩形无效"))
+                };
+                Ok((
+                    n(0)? as usize,
+                    Rect {
+                        x: n(1)?,
+                        y: n(2)?,
+                        w: n(3)?,
+                        h: n(4)?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// 录屏模式下要保护的 secret 值（D14 ①）：填入含这些值的输入框先设 `-webkit-text-security`；
+    /// 只在 [`Self::use_native_metrics`] 之后（录屏模式）生效
+    pub fn set_recording_secrets(&mut self, values: Vec<String>) {
+        self.recording_secrets = values;
     }
 
     /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`。
@@ -1861,6 +1963,25 @@ const ACTIONABLE_JS: &str = r#"function(i){ EL
   }); }));
 }"#;
 
+/// D14 ①：标记 secret 输入框（`data-codebaby-secret` = 标记号），并在它所在文档注入一条只作用于该标记的样式，
+/// 文字按圆点绘制；返回是否在顶层文档（iframe 里的无法在主文档重测位置）
+const PROTECT_JS: &str = r#"function(i, id){ EL
+  const el = E(i); el.setAttribute('data-codebaby-secret', String(id));
+  const d = el.ownerDocument;
+  if (!d.getElementById('codebaby-secret-style')) {
+    const s = d.createElement('style'); s.id = 'codebaby-secret-style';
+    s.textContent = '[data-codebaby-secret]{-webkit-text-security:disc !important}';
+    (d.head || d.documentElement).appendChild(s);
+  }
+  return window === window.top;
+}"#;
+
+/// D14 ②：主文档里所有已标记 secret 输入框的当前矩形（视口 CSS px）
+const SECRET_RECTS_JS: &str = r#"Array.from(document.querySelectorAll('[data-codebaby-secret]')).map(e => {
+  const r = e.getBoundingClientRect();
+  return [Number(e.getAttribute('data-codebaby-secret')), r.x, r.y, r.width, r.height];
+})"#;
+
 const FOCUS_SELECT_JS: &str = r#"function(i){ EL
   const el = E(i); el.focus();
   if (el.isContentEditable) { const s = getSelection(); s.selectAllChildren(el); }
@@ -2128,23 +2249,18 @@ impl UiDriver for WebPage<'_> {
             bail!("输入框是只读的");
         }
         self.begin_action();
-        self.on_found(&with_el(FOCUS_SELECT_JS), vec![json!(el.handle)], false)?;
-        if value.is_empty() {
-            let (m, k, c, code, _) = key_event("Backspace")?;
-            for t in ["rawKeyDown", "keyUp"] {
-                self.call("Input.dispatchKeyEvent", json!({ "type": t, "modifiers": m, "key": k, "code": c, "windowsVirtualKeyCode": code }))?;
+        let ops = fill_ops(
+            self.native_metrics,
+            el.secret,
+            value,
+            &self.recording_secrets,
+        );
+        // 按 fill_ops 的顺序执行：录屏模式下先保护（明文不绘制）再输入
+        for op in ops {
+            match op {
+                FillOp::Protect => self.protect_secret_input(el)?,
+                FillOp::Type => self.type_value(el, value)?,
             }
-        } else {
-            self.call("Input.insertText", json!({ "text": value }))?;
-        }
-        // 日期 / 数字等特殊输入框不接受文本输入：直接设值并触发 input / change
-        let now = self.on_found(&with_el(VALUE_JS), vec![json!(el.handle)], false)?;
-        if now.as_str().map(|s| s.trim_end_matches('\n')) != Some(value) {
-            self.on_found(
-                &with_el(SET_VALUE_JS),
-                vec![json!(el.handle), json!(value)],
-                false,
-            )?;
         }
         Ok(())
     }
@@ -2298,6 +2414,10 @@ impl UiDriver for WebPage<'_> {
             json!({ "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))", "awaitPromise": true, "timeout": 1000 }),
         );
         self.process();
+    }
+
+    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, Rect)>>> {
+        (self.native_metrics && self.secret_marks > 0).then(|| self.measure_secret_inputs())
     }
 
     fn screenshot(&mut self) -> Result<Shot> {
@@ -2899,6 +3019,26 @@ mod tests {
             Some(json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }))
         );
         assert_eq!(metrics_override((1280, 800), true), None);
+    }
+
+    /// D14 ①：录屏模式下，目标是密码框或填入值含 secret 时先保护（设 -webkit-text-security）再输入；
+    /// 非录屏模式、或值里没有 secret（含空 secret 值）时只输入
+    #[test]
+    fn fill_protects_before_typing_only_when_recording_a_secret() {
+        use FillOp::{Protect, Type};
+        let secrets = vec!["PIN-424242".to_string(), String::new()];
+        assert_eq!(
+            fill_ops(true, false, "x PIN-424242 y", &secrets),
+            vec![Protect, Type]
+        );
+        assert_eq!(
+            fill_ops(true, true, "anything", &secrets),
+            vec![Protect, Type]
+        );
+        assert_eq!(fill_ops(true, false, "plain", &secrets), vec![Type]);
+        assert_eq!(fill_ops(false, false, "PIN-424242", &secrets), vec![Type]);
+        assert_eq!(fill_ops(false, true, "PIN-424242", &secrets), vec![Type]);
+        assert_eq!(fill_ops(true, false, "", &secrets), vec![Type]);
     }
 
     /// 截图请求参数：两种模式相同、逐字不变，录屏模式不带任何缩放参数

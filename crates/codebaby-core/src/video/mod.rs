@@ -323,6 +323,15 @@ pub struct GapWall {
     pub reason: String,
 }
 
+/// 录制期间 Chrome 窗口外框偏离录制区域的一段（墙钟；D14 ② 位置跟踪用）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowMove {
+    pub start_wall_ms: u64,
+    pub end_wall_ms: u64,
+    /// 这段时间里 Chrome 窗口的外框（屏幕点）
+    pub window_pt: PtRect,
+}
+
 /// 一个用例在录制期间登记的时钟
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseClock {
@@ -344,6 +353,8 @@ pub struct RecordedSegment {
     pub alignment: SegmentAlignment,
     pub params: SegmentParams,
     pub occlusions: Vec<OcclusionWall>,
+    /// Chrome 窗口外框偏离录制区域的时段（遮挡采样线程检测）
+    pub window_moves: Vec<WindowMove>,
     pub masks: Vec<MaskWall>,
     pub gaps: Vec<GapWall>,
     pub cases: BTreeMap<String, CaseClock>,

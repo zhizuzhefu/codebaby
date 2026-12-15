@@ -282,7 +282,11 @@ impl Recorder for WebRecorder {
             bail!("录制已停止");
         }
         self.stopped = true;
-        let occlusions = self.sampler.take().map(|s| s.stop()).unwrap_or_default();
+        let (occlusions, window_moves) = self
+            .sampler
+            .take()
+            .map(|s| s.stop_full())
+            .unwrap_or_default();
         let Some(mut proc) = self.proc.take() else {
             bail!("录制没有开始");
         };
@@ -374,6 +378,7 @@ impl Recorder for WebRecorder {
                 }),
             },
             occlusions,
+            window_moves,
             masks: vec![],
             gaps,
             cases: Default::default(),
@@ -574,6 +579,10 @@ pub struct VideoSession {
     /// 当前 Web 用例的内容区原点（屏幕点）：打码换算按用例取（审查 Minor 6）
     origin: Option<(f64, f64)>,
     secret_values: Vec<String>,
+    /// D14 ②：各用例已登记的 secret 元素（按登记顺序，下标即页面里的标记号）
+    tracked: BTreeMap<String, Vec<Tracked>>,
+    /// D14 ③：打码位置无法界定的原因（有则视频按 mask_failed 删除）
+    track_failed: Option<String>,
     notes: Vec<String>,
     notices: Vec<String>,
     tools: Option<Tools>,
@@ -588,6 +597,38 @@ pub struct VideoSession {
     /// 测试注入：在写包的某个时刻插入一段动作（复现与中断收尾的竞态）
     #[cfg(test)]
     race: Option<(Race, Box<dyn Fn() + Send>)>,
+}
+
+/// 一个已登记的 secret 元素：最近一次测得的位置（视口 CSS px）与测得时刻
+#[derive(Debug, Clone, Copy)]
+struct Tracked {
+    step: usize,
+    rect_css: Rect,
+    last_seen_wall_ms: u64,
+}
+
+/// 诊断用（真机测试定位打码位移）：设了 `CODEBABY_VIDEO_GEOMETRY_LOG`（文件路径）时，
+/// 把窗口外框、内容区原点、敏感输入框矩形等几何事件按 JSON 行追加到该文件；没设时什么也不做
+fn geometry_log(event: serde_json::Value) {
+    let Some(path) = std::env::var_os("CODEBABY_VIDEO_GEOMETRY_LOG") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{event}");
+    }
+}
+
+/// 两次测得的矩形相差不足半个像素视为没动
+fn same_rect(a: &Rect, b: &Rect) -> bool {
+    (a.x - b.x).abs() < 0.5
+        && (a.y - b.y).abs() < 0.5
+        && (a.w - b.w).abs() < 0.5
+        && (a.h - b.h).abs() < 0.5
 }
 
 /// 写包过程中可插入竞态动作的时刻（测试用）
@@ -711,6 +752,8 @@ impl VideoHandle {
             exit_gaps: 0..0,
             origin: None,
             secret_values,
+            tracked: BTreeMap::new(),
+            track_failed: None,
             notes: vec![],
             notices: vec![],
             tools,
@@ -753,6 +796,7 @@ impl VideoHandle {
         }
         // 录屏期间不模拟视口与设备像素比：模拟设备像素比 1 时，CDP 截图会让窗口闪出一帧缩小的画面，
         // 输入框跑出打码框（Task 10 修复轮）。失败也不再套模拟（标志先置），只记一条说明
+        page.set_recording_secrets(self.inner().secret_values.clone());
         if let Err(e) = page.use_native_metrics() {
             self.inner()
                 .notes
@@ -815,6 +859,11 @@ impl VideoHandle {
         case_viewport: (u32, u32),
         case_label: &str,
     ) -> Option<String> {
+        geometry_log(serde_json::json!({
+            "event": "window_ready", "wall_ms": ffmpeg::now_wall_ms(), "case": case_label,
+            "window": [fit.window.left, fit.window.top, fit.window.width, fit.window.height],
+            "content_origin": [fit.content_origin.0, fit.content_origin.1], "clamped": fit.clamped,
+        }));
         let mut s = self.inner();
         s.web_cases += 1;
         s.origin = Some(fit.content_origin);
@@ -894,6 +943,17 @@ impl VideoHandle {
         if let Some(o) = s.origin {
             g.content_origin_pt = o;
         }
+        geometry_log(serde_json::json!({
+            "event": "secret", "wall_ms": wall_ms, "case": key, "step": step,
+            "rect_css": [rect_css.x, rect_css.y, rect_css.w, rect_css.h],
+            "content_origin": [g.content_origin_pt.0, g.content_origin_pt.1],
+            "rect_px": screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX),
+        }));
+        s.tracked.entry(key.to_string()).or_default().push(Tracked {
+            step,
+            rect_css,
+            last_seen_wall_ms: wall_ms,
+        });
         match screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX) {
             Some(rect_px) => {
                 s.masks.push(MaskWall {
@@ -916,6 +976,71 @@ impl VideoHandle {
             rect_css,
             wall_ms,
         });
+    }
+
+    /// D14 ② 位置跟踪：每步结束时重测本用例已登记的 secret 元素（标记号, 视口 CSS 矩形）。
+    /// 位置变了 → 从上一次在旧位置看到它的时刻起，为新位置追加一条打码区域（原有的照旧到用例结束）；
+    /// 重测失败 → 记下原因，写包时按 mask_failed 删除视频（D14 ③）。`None` = 该端不支持跟踪；
+    /// 列表里没有的标记号（元素已不在页面上）不处理
+    pub fn track_secrets(
+        &self,
+        key: &str,
+        measured: Option<Result<Vec<(usize, Rect)>>>,
+        wall_ms: u64,
+    ) {
+        let mut s = self.inner();
+        if s.state != RecState::Recording || s.tracked.get(key).is_none_or(|t| t.is_empty()) {
+            return;
+        }
+        let list = match measured {
+            None => return,
+            Some(Ok(list)) => {
+                geometry_log(serde_json::json!({
+                    "event": "track", "wall_ms": wall_ms, "case": key,
+                    "rects_css": list.iter().map(|(id, r)| serde_json::json!([id, r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
+                }));
+                list
+            }
+            Some(Err(e)) => {
+                geometry_log(serde_json::json!({
+                    "event": "track_failed", "wall_ms": wall_ms, "case": key, "error": format!("{e:#}"),
+                }));
+                if s.track_failed.is_none() {
+                    s.track_failed = Some(format!("重测敏感输入框位置失败：{e:#}"));
+                }
+                return;
+            }
+        };
+        let Some(mut g) = s.geometry else { return };
+        if let Some(o) = s.origin {
+            g.content_origin_pt = o;
+        }
+        let mut added = vec![];
+        if let Some(tracked) = s.tracked.get_mut(key) {
+            for (id, rect) in list {
+                let Some(t) = tracked.get_mut(id) else {
+                    continue;
+                };
+                if !same_rect(&t.rect_css, &rect) && rect.w > 0.0 && rect.h > 0.0 {
+                    if let Some(rect_px) = screen::viewport_rect_to_output(&rect, &g, MASK_PAD_PX) {
+                        added.push(MaskWall {
+                            case: key.to_string(),
+                            step: t.step,
+                            start_wall_ms: t.last_seen_wall_ms.saturating_sub(MASK_LEAD_MS),
+                            end_wall_ms: OPEN,
+                            rect_px,
+                        });
+                    }
+                    t.rect_css = rect;
+                }
+                t.last_seen_wall_ms = wall_ms;
+            }
+        }
+        if !added.is_empty() {
+            s.parts.has_masks.store(true, Ordering::SeqCst);
+            unmasked::set_pending(true);
+            s.masks.extend(added);
+        }
     }
 
     /// 停止录制，并按登记的用例时钟给 Web 步骤写 `video_ms`（`response_snapshot` 与 `full_response` 两处）
@@ -1269,6 +1394,7 @@ impl VideoSession {
                     if !complete {
                         self.stop_error = Some("录制器没有产出视频文件".into());
                     }
+                    self.apply_window_moves(&seg);
                     self.widen_masks(&seg);
                     self.segment = Some(seg);
                 }
@@ -1301,6 +1427,72 @@ impl VideoSession {
     }
 
     /// 审查 I6：打码时间窗两端再各外扩该段对齐误差 + 一帧（误差未知按 1000 ms），宁可多遮不可漏遮
+    /// D14 ②：Chrome 窗口外框偏离录制区域的时段与打码区间重叠时，平移（尺寸不变）就按位移追加一份打码区域；
+    /// 尺寸变了或换算不出（无法界定页面位置）→ 记下原因，写包时按 mask_failed 删除视频
+    fn apply_window_moves(&mut self, seg: &RecordedSegment) {
+        geometry_log(serde_json::json!({
+            "event": "segment", "anchor_wall_ms": seg.anchor_wall_ms, "duration_ms": seg.duration_ms,
+            "window_moves": seg.window_moves.len(),
+        }));
+        for mv in &seg.window_moves {
+            geometry_log(serde_json::json!({
+                "event": "window_move", "start_wall_ms": mv.start_wall_ms, "end_wall_ms": mv.end_wall_ms,
+                "window_pt": [mv.window_pt.x, mv.window_pt.y, mv.window_pt.w, mv.window_pt.h],
+            }));
+        }
+        let Some(g) = self.geometry else { return };
+        let home = g.window_pt;
+        let mut added = vec![];
+        for mv in &seg.window_moves {
+            let from = mv
+                .start_wall_ms
+                .saturating_sub(SAMPLE_PERIOD.as_millis() as u64 + MASK_LEAD_MS);
+            let to = mv.end_wall_ms.saturating_add(MASK_TAIL_MS);
+            let overlapping: Vec<&MaskWall> = self
+                .masks
+                .iter()
+                .filter(|m| m.start_wall_ms <= to && from <= m.end_wall_ms)
+                .collect();
+            if overlapping.is_empty() {
+                continue;
+            }
+            let p = mv.window_pt;
+            if (p.w - home.w).abs() > 1.0 || (p.h - home.h).abs() > 1.0 {
+                self.track_failed.get_or_insert(format!(
+                    "录制期间 Chrome 窗口尺寸变了（{:.0}×{:.0} 点 → {:.0}×{:.0} 点），无法换算敏感输入框位置",
+                    home.w, home.h, p.w, p.h
+                ));
+                return;
+            }
+            // 屏幕点位移 → 输出像素位移（× 缩放 × 输出宽 / 裁剪宽）
+            let k = screen::scale_of(&g.display) * g.out.0 as f64 / g.crop_px.w.max(1) as f64;
+            let (dx, dy) = ((p.x - home.x) * k, (p.y - home.y) * k);
+            for m in overlapping {
+                let r = m.rect_px;
+                let x0 = (r.x as f64 + dx).max(0.0);
+                let y0 = (r.y as f64 + dy).max(0.0);
+                let x1 = (r.x as f64 + r.w as f64 + dx).min(g.out.0 as f64);
+                let y1 = (r.y as f64 + r.h as f64 + dy).min(g.out.1 as f64);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                added.push(MaskWall {
+                    case: m.case.clone(),
+                    step: m.step,
+                    start_wall_ms: from.max(m.start_wall_ms),
+                    end_wall_ms: to.min(m.end_wall_ms),
+                    rect_px: PxRect {
+                        x: x0.floor() as u32,
+                        y: y0.floor() as u32,
+                        w: (x1.ceil() - x0.floor()) as u32,
+                        h: (y1.ceil() - y0.floor()) as u32,
+                    },
+                });
+            }
+        }
+        self.masks.extend(added);
+    }
+
     fn widen_masks(&mut self, seg: &RecordedSegment) {
         let pad = mask_pad_ms(&seg.alignment, seg.params.fps);
         for m in &mut self.masks {
@@ -1386,6 +1578,21 @@ impl VideoSession {
                     (false, why.reason())
                 }
             };
+        }
+        // D14 ③：打码位置无法界定（重测失败、窗口位移无法换算）→ 不打码、直接删除，按 mask_failed
+        if let Some(reason) = self.track_failed.clone() {
+            let _ = std::fs::remove_file(&raw);
+            let _ = std::fs::remove_file(&video);
+            unmasked::set_pending(false);
+            if !cancelled {
+                why.mask_failed = true;
+            }
+            self.notes
+                .push(format!("{reason}，已删除视频（不留可能含明文的成片）"));
+            notices.push(format!(
+                "{reason}，已删除视频（宁可没有视频也不留可能含明文的成片）"
+            ));
+            return (false, why.reason());
         }
         // 被取消时只在中断宽限内尝试打码，来不及就删除（interrupted）
         let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
@@ -1664,7 +1871,7 @@ impl VideoSession {
         // 4. manifest
         if !self.masks.is_empty() {
             self.notes.push(
-                "视频打码按元素在填写时的位置覆盖到用例结束：页面滚动 / 跳转使输入框移位、或页面在别处回显该值时，视频里仍可能看见".into(),
+                "视频打码：录屏时敏感输入框按圆点绘制（不渲染明文），黑框覆盖其位置到用例结束并随位置变化逐步追加，位置无法界定时删除视频；页面在别处回显该值、或敏感值不经 secret 变量输入时，视频里仍可能看见".into(),
             );
         }
         let mut manifest = self.manifest(
@@ -1960,6 +2167,8 @@ mod tests {
         gaps: Vec<GapWall>,
         /// stop 报「文件不完整」
         stop_err: bool,
+        /// 采样线程测到的窗口外框偏离
+        window_moves: Vec<WindowMove>,
     }
 
     /// 假录制器：start 只记状态；stop 在原始录像位置写一个最小 MP4，零点固定为 T0
@@ -2038,6 +2247,7 @@ mod tests {
                     }),
                 },
                 occlusions: self.occlusions.clone(),
+                window_moves: st.window_moves.clone(),
                 masks: vec![],
                 gaps: st.gaps.clone(),
                 cases: Default::default(),
@@ -2521,6 +2731,182 @@ mod tests {
             .read(TRACE_FILE)
             .contains(&format!("file://{root}/page.html")));
         assert_md_matches_trace(&f);
+    }
+
+    fn css(x: f64, y: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            w: 300.0,
+            h: 40.0,
+        }
+    }
+
+    /// 打开窗口、进入步骤、第 2 步登记 secret（css 100,200）
+    fn begin_web_a_with_secret(h: &VideoHandle) {
+        assert_eq!(
+            h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        h.case_begin(KEY_A, T0 + 1_000);
+        h.secret(KEY_A, 2, css(100.0, 200.0), T0 + 3_000);
+    }
+
+    fn mask_rows(f: &Fixture) -> Vec<(u64, u64, Value)> {
+        f.manifest()["masks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["step"].as_u64().unwrap(),
+                    m["start_ms"].as_u64().unwrap(),
+                    m["rect_px"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// D14 ②：登记过的 secret 元素每步结束重测；位置没变不加打码，变了就从上一次看到它的时刻起
+    /// 为新位置追加一条打码区域（同一步号），原有的不动
+    #[cfg(unix)]
+    #[test]
+    fn moved_secret_element_gets_an_extra_mask_from_last_seen() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        begin_web_a_with_secret(&f.h);
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, css(100.0, 200.0))])), T0 + 3_500);
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, css(100.0, 260.0))])), T0 + 4_500);
+        // 不认识的标记号（没有登记过）不处理；不支持跟踪的端（None）不处理
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(7, css(500.0, 500.0))])), T0 + 4_600);
+        f.h.track_secrets(KEY_A, None, T0 + 4_700);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE, "{}", m["video"]);
+        let rows = mask_rows(&f);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].0, 2);
+        assert_eq!(rows[1].0, 2);
+        // 几何：css → 输出像素为 (x, y + 100)，外扩 6
+        assert_eq!(
+            rows[0].2,
+            serde_json::json!({"x": 94, "y": 294, "w": 312, "h": 52})
+        );
+        assert_eq!(
+            rows[1].2,
+            serde_json::json!({"x": 94, "y": 354, "w": 312, "h": 52})
+        );
+        // 新位置从上一次看到旧位置（3500）起算，早于本次测量（4500）
+        assert!(rows[1].1 < 3_500, "{rows:?}");
+        assert!(rows[1].1 > rows[0].1, "{rows:?}");
+        assert_invariants(&f, &[0]);
+    }
+
+    /// D14 ③：重测失败（位置无法界定）→ 视频按 mask_failed 删除，不留可能含明文的成片
+    #[cfg(unix)]
+    #[test]
+    fn failed_secret_measurement_deletes_video_as_mask_failed() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        begin_web_a_with_secret(&f.h);
+        f.h.track_secrets(KEY_A, Some(Err(anyhow!("页面脚本出错"))), T0 + 4_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        let notices = finish(&f, &mut results, true, false);
+        let m = f.manifest();
+        assert_eq!(
+            m["video"]["removed_reason"], "mask_failed",
+            "{}",
+            m["video"]
+        );
+        assert!(m["video"]["file"].is_null());
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(!f.pkg().join(RAW_FILE).exists());
+        assert!(
+            m["notes"].to_string().contains("页面脚本出错"),
+            "{}",
+            m["notes"]
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("已删除视频")),
+            "{notices:?}"
+        );
+    }
+
+    /// 没有登记 secret 时重测失败不影响视频
+    #[cfg(unix)]
+    #[test]
+    fn measurement_failure_without_secrets_is_ignored() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        assert_eq!(
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.track_secrets(KEY_A, Some(Err(anyhow!("x"))), T0 + 2_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+    }
+
+    /// D14 ②：采样线程测到 Chrome 窗口平移（尺寸不变）→ 与之重叠的打码区域按位移追加一份；
+    /// 尺寸变了（无法换算）→ mask_failed 删除视频
+    #[cfg(unix)]
+    #[test]
+    fn window_moves_shift_masks_or_fail() {
+        if !fake_ready() {
+            return;
+        }
+        let moved = |w: f64, dy: f64| WindowMove {
+            start_wall_ms: T0 + 4_000,
+            end_wall_ms: T0 + 4_500,
+            window_pt: PtRect {
+                x: 0.0,
+                y: 25.0 + dy,
+                w,
+                h: 900.0,
+            },
+        };
+        let f = fixture(VideoMode::Always, Some("normal"));
+        lock(&f.st).window_moves = vec![moved(1280.0, 40.0)];
+        begin_web_a_with_secret(&f.h);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+        let rows = mask_rows(&f);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // 窗口下移 40 点 → 输出下移 40 像素
+        assert_eq!(
+            rows[1].2,
+            serde_json::json!({"x": 94, "y": 334, "w": 312, "h": 52})
+        );
+        assert_invariants(&f, &[0]);
+
+        let f = fixture(VideoMode::Always, Some("normal"));
+        lock(&f.st).window_moves = vec![moved(1000.0, 0.0)];
+        begin_web_a_with_secret(&f.h);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        let m = f.manifest();
+        assert_eq!(
+            m["video"]["removed_reason"], "mask_failed",
+            "{}",
+            m["video"]
+        );
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(m["notes"].to_string().contains("窗口"), "{}", m["notes"]);
     }
 
     /// 去项目根前缀只认绝对化后的根（相对根按当前目录绝对化），不改相对路径，也不误伤同名前缀的兄弟目录

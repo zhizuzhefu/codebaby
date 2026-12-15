@@ -129,6 +129,11 @@ pub trait UiDriver {
     /// 动作之后等界面稳定（页面跳转加载完成 / 动画结束），最多等 timeout
     fn settle(&mut self, timeout: Duration);
     fn screenshot(&mut self) -> Result<Shot>;
+    /// 录屏位置跟踪（D14 ②）：已标记的 secret 输入框当前在视口里的矩形（标记号, 视口 CSS 矩形）；
+    /// 没有标记或该端不支持时为 None
+    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, Rect)>>> {
+        None
+    }
     /// 屏幕文字识别（OCR）用的截图：驱动需要先同步窗口位置之类时覆盖，缺省就是普通截图
     fn screenshot_for_ocr(&mut self) -> Result<Shot> {
         self.screenshot()

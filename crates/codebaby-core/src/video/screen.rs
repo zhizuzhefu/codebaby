@@ -2,7 +2,7 @@
 //!
 //! 纯函数部分（换算、判定、合并）不依赖平台；系统调用（主显示器、权限、窗口列表）只在 macOS 实现，
 //! 其他平台返回 None / 空。不读取、不记录窗口标题（`kCGWindowName`）。
-use super::{OcclusionKind, OcclusionWall, PtRect, PxRect};
+use super::{OcclusionKind, OcclusionWall, PtRect, PxRect, WindowMove};
 use crate::engine::ui::Rect;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -186,6 +186,55 @@ pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility
     Visibility::Missing
 }
 
+/// Chrome 自己最上面、与录制区域相交的普通窗口（0 层、不透明）的外框；没有为 None（D14 ② 窗口外框跟踪）
+pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Option<PtRect> {
+    wins.iter()
+        .find(|w| {
+            w.pid == chrome_pid
+                && w.layer == 0
+                && w.alpha > 0.01
+                && w.bounds.is_finite()
+                && intersects(&w.bounds, &region)
+        })
+        .map(|w| w.bounds)
+}
+
+/// 外框与录制区域在 1 点以内视为没动
+fn same_frame(a: &PtRect, b: &PtRect) -> bool {
+    (a.x - b.x).abs() <= 1.0
+        && (a.y - b.y).abs() <= 1.0
+        && (a.w - b.w).abs() <= 1.0
+        && (a.h - b.h).abs() <= 1.0
+}
+
+/// Chrome 窗口外框样本 → 偏离 `expected`（录制区域）的区间：同一外框的连续样本合并，止点 = 最后样本 + 周期；
+/// 找不到窗口的样本不算偏离（已作为「missing」遮挡记录）
+pub fn merge_moves(
+    samples: &[(u64, Option<PtRect>)],
+    expected: PtRect,
+    period_ms: u64,
+) -> Vec<WindowMove> {
+    let mut out: Vec<WindowMove> = vec![];
+    let mut open: Option<WindowMove> = None;
+    for (t, b) in samples {
+        let moved = b.filter(|b| !same_frame(b, &expected));
+        match (&mut open, moved) {
+            (Some(m), Some(b)) if same_frame(&m.window_pt, &b) => m.end_wall_ms = t + period_ms,
+            (_, Some(b)) => {
+                out.extend(open.take());
+                open = Some(WindowMove {
+                    start_wall_ms: *t,
+                    end_wall_ms: t + period_ms,
+                    window_pt: b,
+                });
+            }
+            (_, None) => out.extend(open.take()),
+        }
+    }
+    out.extend(open);
+    out
+}
+
 fn kind_of(v: &Visibility) -> Option<OcclusionKind> {
     match v {
         Visibility::Clear => None,
@@ -245,9 +294,13 @@ fn now_ms() -> u64 {
 pub struct OcclusionSampler {
     active: Arc<AtomicBool>,
     stop_tx: mpsc::Sender<()>,
-    handle: Option<JoinHandle<Vec<(u64, Visibility)>>>,
+    handle: Option<JoinHandle<Samples>>,
     period_ms: u64,
+    region: PtRect,
 }
+
+/// 采样线程的结果：遮挡判定与 Chrome 窗口外框
+type Samples = (Vec<(u64, Visibility)>, Vec<(u64, Option<PtRect>)>);
 
 impl OcclusionSampler {
     pub fn start(chrome_pid: i32, region: PtRect, period: Duration) -> Self {
@@ -266,10 +319,14 @@ impl OcclusionSampler {
         let flag = active.clone();
         let handle = std::thread::spawn(move || {
             let mut samples: Vec<(u64, Visibility)> = Vec::new();
+            let mut frames: Vec<(u64, Option<PtRect>)> = Vec::new();
             let mut was_active = false;
             loop {
                 if flag.load(Ordering::SeqCst) {
-                    samples.push((now_ms(), classify(&sample(), chrome_pid, region)));
+                    let now = now_ms();
+                    let wins = sample();
+                    samples.push((now, classify(&wins, chrome_pid, region)));
+                    frames.push((now, chrome_window(&wins, chrome_pid, region)));
                     was_active = true;
                 } else if was_active {
                     // 非活动期间不采样：落一个 Clear 把前后的区间隔开，避免跨用例合并
@@ -281,13 +338,14 @@ impl OcclusionSampler {
                     _ => break,
                 }
             }
-            samples
+            (samples, frames)
         });
         Self {
             active,
             stop_tx,
             handle: Some(handle),
             period_ms: period.as_millis() as u64,
+            region,
         }
     }
 
@@ -296,14 +354,22 @@ impl OcclusionSampler {
     }
 
     /// 线程退出并合并
-    pub fn stop(mut self) -> Vec<OcclusionWall> {
+    pub fn stop(self) -> Vec<OcclusionWall> {
+        self.stop_full().0
+    }
+
+    /// 线程退出并合并：遮挡区间与 Chrome 窗口外框偏离录制区域的区间
+    pub fn stop_full(mut self) -> (Vec<OcclusionWall>, Vec<WindowMove>) {
         let _ = self.stop_tx.send(());
-        let samples = self
+        let (samples, frames) = self
             .handle
             .take()
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        merge_samples(&samples, self.period_ms)
+        (
+            merge_samples(&samples, self.period_ms),
+            merge_moves(&frames, self.region, self.period_ms),
+        )
     }
 }
 
@@ -904,5 +970,83 @@ mod tests {
         assert!(main_display().is_none());
         assert!(screen_capture_allowed().is_none());
         assert!(window_list().is_empty());
+    }
+
+    fn cwin(pid: i32, layer: i32, alpha: f64, b: (f64, f64, f64, f64)) -> WinInfo {
+        WinInfo {
+            pid,
+            layer,
+            alpha,
+            bounds: PtRect {
+                x: b.0,
+                y: b.1,
+                w: b.2,
+                h: b.3,
+            },
+            owner: format!("app{pid}"),
+        }
+    }
+
+    /// Chrome 窗口外框：取 Chrome 自己最上面、与录制区域相交的普通窗口；透明、非 0 层、不相交的跳过
+    #[test]
+    fn chrome_window_picks_topmost_intersecting_chrome_window() {
+        let region = PtRect {
+            x: 0.0,
+            y: 33.0,
+            w: 1280.0,
+            h: 887.0,
+        };
+        let wins = vec![
+            cwin(7, 0, 1.0, (0.0, 0.0, 500.0, 500.0)),
+            cwin(42, 3, 1.0, (0.0, 33.0, 300.0, 300.0)),
+            cwin(42, 0, 0.0, (0.0, 33.0, 1280.0, 887.0)),
+            cwin(42, 0, 1.0, (2000.0, 0.0, 100.0, 100.0)),
+            cwin(42, 0, 1.0, (10.0, 43.0, 1280.0, 887.0)),
+            cwin(42, 0, 1.0, (0.0, 33.0, 1280.0, 887.0)),
+        ];
+        assert_eq!(
+            chrome_window(&wins, 42, region),
+            Some(PtRect {
+                x: 10.0,
+                y: 43.0,
+                w: 1280.0,
+                h: 887.0
+            })
+        );
+        assert_eq!(chrome_window(&wins[..4], 42, region), None);
+    }
+
+    /// 窗口外框偏离录制区域的样本合并成区间（同一外框连续合并，止点 = 最后样本 + 周期）；
+    /// 1 点以内的抖动不算偏离；找不到窗口的样本不算偏离（那是「missing」遮挡）
+    #[test]
+    fn merge_moves_cases() {
+        let at = |x: f64, y: f64, w: f64| Some(PtRect { x, y, w, h: 887.0 });
+        let home = at(0.0, 33.0, 1280.0).unwrap();
+        let samples = vec![
+            (1_000, at(0.0, 33.0, 1280.0)),
+            (1_250, at(0.5, 33.0, 1280.0)),
+            (1_500, at(0.0, 73.0, 1280.0)),
+            (1_750, at(0.0, 73.0, 1280.0)),
+            (2_000, None),
+            (2_250, at(0.0, 33.0, 1280.0)),
+            (2_500, at(0.0, 33.0, 1000.0)),
+        ];
+        let moves = merge_moves(&samples, home, 250);
+        assert_eq!(
+            moves,
+            vec![
+                WindowMove {
+                    start_wall_ms: 1_500,
+                    end_wall_ms: 2_000,
+                    window_pt: at(0.0, 73.0, 1280.0).unwrap()
+                },
+                WindowMove {
+                    start_wall_ms: 2_500,
+                    end_wall_ms: 2_750,
+                    window_pt: at(0.0, 33.0, 1000.0).unwrap()
+                },
+            ]
+        );
+        assert!(merge_moves(&samples[..2], home, 250).is_empty());
     }
 }
