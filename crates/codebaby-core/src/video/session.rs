@@ -751,6 +751,13 @@ impl VideoHandle {
         if !matches!(self.inner().state, RecState::Idle | RecState::Recording) {
             return None;
         }
+        // 录屏期间不模拟视口与设备像素比：模拟设备像素比 1 时，CDP 截图会让窗口闪出一帧缩小的画面，
+        // 输入框跑出打码框（Task 10 修复轮）。失败也不再套模拟（标志先置），只记一条说明
+        if let Err(e) = page.use_native_metrics() {
+            self.inner()
+                .notes
+                .push(format!("「{case_label}」没能清除浏览器的视口模拟：{e:#}"));
+        }
         let fit = match page.fit_window(project_viewport, (0, 0)) {
             Ok(f) => f,
             Err(e) => return self.window_failed(&format!("摆放浏览器窗口失败：{e:#}")),
@@ -822,7 +829,7 @@ impl VideoHandle {
         }
         if case_viewport != project_viewport {
             s.notes.push(format!(
-                "「{case_label}」的视口 {}×{} 与录制窗口（项目视口 {}×{}）不同，视频里页面可能被裁切或留白",
+                "「{case_label}」的视口 {}×{} 与录制窗口（项目视口 {}×{}）不同：录屏时不模拟视口，页面按录制窗口的实际尺寸渲染，布局可能与不录屏时不同",
                 case_viewport.0, case_viewport.1, project_viewport.0, project_viewport.1
             ));
         }

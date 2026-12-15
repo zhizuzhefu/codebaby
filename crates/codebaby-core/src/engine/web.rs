@@ -69,6 +69,21 @@ pub struct ContentMetrics {
     pub inner_h: f64,
 }
 
+/// 视口模拟参数：非录屏模式按项目视口、设备像素比 1 模拟（既有行为）；录屏模式不模拟（None）
+fn metrics_override(viewport: (u32, u32), native: bool) -> Option<Value> {
+    (!native).then(|| {
+        json!({ "width": viewport.0, "height": viewport.1, "deviceScaleFactor": 1, "mobile": false })
+    })
+}
+
+/// 截图像素 / CSS 像素：非录屏模式模拟了设备像素比 1；录屏模式为屏幕的设备像素比（读不到按 1）
+fn shot_scale(native: bool, dpr: Option<f64>) -> f64 {
+    match dpr {
+        Some(d) if native && d > 0.0 => d,
+        _ => 1.0,
+    }
+}
+
 /// 内容区左上角在屏幕上的位置：左右边框相等，其余的高度差都在顶部（标签栏 / 地址栏）
 pub fn content_origin(m: &ContentMetrics) -> (f64, f64) {
     let border = (m.outer_w - m.inner_w) / 2.0;
@@ -113,6 +128,10 @@ pub struct WebPage<'b> {
     frame_origins: Vec<(f64, f64)>,
     frame: String,
     pub viewport: (u32, u32),
+    /// 录屏模式：不做视口 / 设备像素比模拟，窗口真实内容区即视口（见 [`WebPage::use_native_metrics`]）
+    native_metrics: bool,
+    /// 设备像素比（录屏模式下截图的 `Shot.scale`；第一次截图时读取）
+    dpr: Option<f64>,
     /// 打开页面的超时（项目 timeoutMs）
     nav_timeout: Duration,
     /// 最近一次查找结果（数组对象），元素 handle 是其中的下标
@@ -180,6 +199,8 @@ impl<'b> WebPage<'b> {
             frame_origins: vec![],
             frame: String::new(),
             viewport,
+            native_metrics: false,
+            dpr: None,
             nav_timeout,
             found: None,
             loading: false,
@@ -298,17 +319,29 @@ impl<'b> WebPage<'b> {
         }
     }
 
-    /// 套上项目视口模拟（与 `open` 一致）
+    /// 套上项目视口模拟（与 `open` 一致）；录屏模式下不模拟（见 [`metrics_override`]）
     fn apply_viewport(&mut self) -> Result<()> {
-        self.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
-        )?;
+        if let Some(params) = metrics_override(self.viewport, self.native_metrics) {
+            self.call("Emulation.setDeviceMetricsOverride", params)?;
+        }
+        Ok(())
+    }
+
+    /// 录屏模式：清除视口模拟，此后本页（含之后打开的标签页）都不再模拟视口与设备像素比，
+    /// 页面按窗口真实内容区与屏幕的设备像素比渲染，截图的 `Shot.scale` 为设备像素比。
+    ///
+    /// 原因（真机实验，Retina 屏）：`deviceScaleFactor: 1` 的模拟下，`Page.captureScreenshot` 会让有头窗口
+    /// 显示一帧按 1 倍渲染的画面（整页缩到左上一半），录进视频后输入框跑出打码框；不模拟设备像素比时不再出现。
+    /// 先置标志再清除：清除失败也不会在之后重新套上模拟
+    pub fn use_native_metrics(&mut self) -> Result<()> {
+        self.native_metrics = true;
+        self.call("Emulation.clearDeviceMetricsOverride", json!({}))?;
         Ok(())
     }
 
     /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`。
-    /// 无论成败，返回前都会恢复项目视口模拟，不留「已清除」的脏状态。
+    /// 无论成败，返回前都会恢复项目视口模拟，不留「已清除」的脏状态；录屏模式（[`Self::use_native_metrics`]）下不恢复，
+    /// 成功时 `viewport` 改为实测的内容区尺寸。
     pub fn fit_window(&mut self, viewport: (u32, u32), origin: (i32, i32)) -> Result<WindowFit> {
         let id = self.window_id()?;
         self.set_window(
@@ -321,6 +354,9 @@ impl<'b> WebPage<'b> {
         let restored = self.apply_viewport();
         let (m, ow, oh) = fitted?;
         restored?;
+        if self.native_metrics {
+            self.viewport = (m.inner_w.round() as u32, m.inner_h.round() as u32);
+        }
         let window = self.read_window(id)?;
         let clamped = (window.width as f64) < ow.round() || (window.height as f64) < oh.round();
         Ok(WindowFit {
@@ -2259,12 +2295,18 @@ impl UiDriver for WebPage<'_> {
     }
 
     fn screenshot(&mut self) -> Result<Shot> {
+        if self.native_metrics && self.dpr.is_none() {
+            self.dpr = self.eval("window.devicePixelRatio")?.as_f64();
+        }
         let r = self.call("Page.captureScreenshot", json!({ "format": "png" }))?;
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(r["data"].as_str().unwrap_or_default())
             .context("截图数据无效")?;
-        Ok(Shot { bytes, scale: 1.0 })
+        Ok(Shot {
+            bytes,
+            scale: shot_scale(self.native_metrics, self.dpr),
+        })
     }
 
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>> {
@@ -2840,6 +2882,27 @@ mod tests {
         let again = page.fit_window((800, 600), (0, 0)).unwrap();
         assert_eq!(fit, again);
         page.bring_to_front().unwrap();
+    }
+
+    /// 非录屏模式的视口模拟与此前逐字相同（设备像素比 1）；录屏模式不模拟
+    #[test]
+    fn metrics_override_only_outside_recording() {
+        assert_eq!(
+            metrics_override((1280, 800), false),
+            Some(json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }))
+        );
+        assert_eq!(metrics_override((1280, 800), true), None);
+    }
+
+    /// 截图坐标倍数：非录屏恒为 1（模拟了设备像素比 1）；录屏为设备像素比，读不到或非正按 1
+    #[test]
+    fn shot_scale_follows_device_pixel_ratio_only_when_native() {
+        assert_eq!(shot_scale(false, None), 1.0);
+        assert_eq!(shot_scale(false, Some(2.0)), 1.0);
+        assert_eq!(shot_scale(true, Some(2.0)), 2.0);
+        assert_eq!(shot_scale(true, Some(1.5)), 1.5);
+        assert_eq!(shot_scale(true, None), 1.0);
+        assert_eq!(shot_scale(true, Some(0.0)), 1.0);
     }
 
     #[test]
