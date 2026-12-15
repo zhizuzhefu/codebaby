@@ -1103,10 +1103,13 @@ fn real_web_recording_package() {
     assert!(asserted >= 2 && frames_checked >= 20, "可断言的样本太少");
 
     // ── AC6 续 ──
-    assert!(
-        probe_ms.abs_diff(span) <= 1000,
-        "ffprobe 时长 {probe_ms} 与步骤跨度 {span} 相差超过 1 s"
-    );
+    // 时长与横幅两项放到最后统一判定：先跑完打码 / 明文检查，一项不过不掩盖其余数据
+    let mut deferred: Vec<String> = vec![];
+    if probe_ms.abs_diff(span) > 1000 {
+        deferred.push(format!(
+            "ffprobe 时长 {probe_ms} 与步骤跨度 {span} 相差超过 1 s"
+        ));
+    }
     // 用例中段：取最长那一步（静候 4 s，期间没有截图）的中点，画面里品红占比 ≥ 15%
     let wait = steps.iter().find(|e| e["action"] == "wait").unwrap();
     let mid_ms = wait["video_ms"].as_u64().unwrap() + wait["duration_ms"].as_u64().unwrap() / 2;
@@ -1329,12 +1332,13 @@ fn real_web_recording_package() {
         banner_frames.first(),
         banner_frames.last()
     );
-    assert!(
-        scenes
-            .iter()
-            .any(|(ms, green)| *green >= 20_000 && *ms >= click_v && *ms <= click_v + 2500),
-        "没有含绿色横幅、且在点击后 2500 ms 内的场景关键帧"
-    );
+    if !scenes
+        .iter()
+        .any(|(ms, green)| *green >= 20_000 && *ms >= click_v && *ms <= click_v + 2500)
+    {
+        deferred.push("没有含绿色横幅、且在点击后 2500 ms 内的场景关键帧".into());
+    }
+    assert!(deferred.is_empty(), "{deferred:#?}");
 }
 
 /// AC14：录制中对 codebaby 发 SIGINT → 10 s 内以 130 退出、不残留 ffmpeg、视频可解析
