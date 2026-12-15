@@ -73,7 +73,7 @@
   - **step 行**：`false` 表示 `wall_ms` 来自录制期间登记的时钟——该用例进入步骤循环时登记的墙钟 + 运行历史里该步的 `atMs`；`true` 表示所属用例没有登记录制时钟（非 Web 端、或 Web 用例没进入步骤循环），`wall_ms` = 所属 case 行的 `wall_ms` + `atMs`，其中含浏览器 / 设备准备时间，可能偏差数百毫秒到数秒。读方 **SHOULD NOT** 用 `estimated: true` 的 step 时间做帧级定位。
   - **case 行**：`wall_ms` **恒为** 用例结束时刻 − `duration_ms`（含浏览器冷启动等准备时间），是实测值，不是估算；`estimated` 只表示**该用例没有登记录制时钟**（即它的 step 行是 `estimated: true`）。`estimated: true` 的 case 行（如 API 用例）时间照样准确。
 - **case 行与画面**：录制在第一个 Web 用例的窗口摆好后才开始，所以第一个 Web 用例的 case 行通常 `video_ms` 为 null、`recorded` 为 false；判断画面以 step 行为准。
-- **对齐误差**：`segments[].alignment.error_ms` 是该段 `video_ms` 的误差上界（毫秒，已含一帧时长），null 表示无法估计。读方按时间找画面时 **SHOULD** 把窗口前后各放宽 `error_ms`。方法 `stop_minus_duration`：零点 = 发出停止指令的墙钟 − 成片时长（由 MP4 `mvhd` 解析）；误差 = 它与「首帧就绪墙钟 − 首个进度块的输出时间」两个零点估计之差 + 一帧。方法 `first_progress`：录制进程在停止指令之前已经退出（如终端 Ctrl-C 同时送到了录制进程），或停止指令没让它停下、升级到了信号，此时停止时刻不代表收尾时刻，零点改取「首帧就绪墙钟 − 首个进度块的输出时间」，`error_ms` **MUST** 为 null。
+- **对齐误差**：`segments[].alignment.error_ms` 是该段 `video_ms` 的误差上界（毫秒，已含一帧时长），null 表示无法估计。读方按时间找画面时 **SHOULD** 把窗口前后各放宽 `error_ms`。方法 `stop_minus_duration`：零点 = 发出停止指令的墙钟 − 成片时长（由 MP4 `mvhd` 解析）；误差 = 它与「首帧就绪墙钟 − 首个进度块的输出时间」两个零点估计之差 + 一帧。这是**保守上界**：真机按画面切换点反推，`stop_minus_duration` 零点与真实零点的偏差在一帧量级，`error_ms` 主要反映后一种估计自身的偏差，通常明显大于实际误差；读方 **MAY** 把它当作放宽窗口的上限，不应当作实际误差。方法 `first_progress`：录制进程在停止指令之前已经退出（如终端 Ctrl-C 同时送到了录制进程），或停止指令没让它停下、升级到了信号，此时停止时刻不代表收尾时刻，零点改取「首帧就绪墙钟 − 首个进度块的输出时间」，`error_ms` **MUST** 为 null。
 - **与运行历史一致**：运行历史 JSON（`.codebaby/runs/<运行ID>.json`）里 Web 步骤的 `videoMs` **MUST** 等于 trace 对应 step 行的 `video_ms`。
 - **单位与格式**：trace 与 manifest 里的时间一律整数毫秒。`process.md` 写 `mm:ss.SSS`（分钟至少两位、不封顶，如 `61:01.005`），null 写 `—`；`steps.vtt` 写 `hh:mm:ss.mmm`。
 
