@@ -765,6 +765,53 @@ impl Browser {
         })
     }
 
+    /// 本机启动的浏览器子进程 pid；远程浏览器为 None
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    /// 把不属于 `keep_contexts` 的页面窗口（如启动时的 about:blank）放到 `bounds`
+    pub fn place_idle_windows(
+        &mut self,
+        bounds: super::web::WindowBounds,
+        keep_contexts: &[String],
+    ) -> Result<()> {
+        let t = Duration::from_secs(30);
+        let r = self.cdp.call(None, "Target.getTargets", json!({}), t)?;
+        let infos = r["targetInfos"].as_array().cloned().unwrap_or_default();
+        for info in infos {
+            if info["type"].as_str() != Some("page") {
+                continue;
+            }
+            let ctx = info["browserContextId"].as_str().unwrap_or_default();
+            if keep_contexts.iter().any(|k| k == ctx) {
+                continue;
+            }
+            let Some(id) = info["targetId"].as_str() else {
+                continue;
+            };
+            let w = self.cdp.call(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": id }),
+                t,
+            )?;
+            let Some(win) = w["windowId"].as_i64() else {
+                continue;
+            };
+            self.cdp.call(
+                None,
+                "Browser.setWindowBounds",
+                json!({ "windowId": win, "bounds": {
+                    "windowState": "normal",
+                    "left": bounds.left, "top": bounds.top,
+                    "width": bounds.width, "height": bounds.height } }),
+                t,
+            )?;
+        }
+        Ok(())
+    }
+
     /// 本机浏览器进程还在（远程浏览器以调试连接能否应答为准）
     pub fn alive(&mut self) -> bool {
         match &mut self.child {

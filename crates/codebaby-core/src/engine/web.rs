@@ -49,6 +49,45 @@ struct LiveFrame {
     origin: Option<(f64, f64)>,
 }
 
+/// 浏览器窗口外框（屏幕点）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 页面里读到的窗口与内容区尺寸（`window.screenX` 等）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentMetrics {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub outer_w: f64,
+    pub outer_h: f64,
+    pub inner_w: f64,
+    pub inner_h: f64,
+}
+
+/// 内容区左上角在屏幕上的位置：左右边框相等，其余的高度差都在顶部（标签栏 / 地址栏）
+pub fn content_origin(m: &ContentMetrics) -> (f64, f64) {
+    let border = (m.outer_w - m.inner_w) / 2.0;
+    (
+        m.screen_x + border,
+        m.screen_y + m.outer_h - m.inner_h - border,
+    )
+}
+
+/// `fit_window` 的结果
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFit {
+    /// 读回的窗口外框
+    pub window: WindowBounds,
+    pub content_origin: (f64, f64),
+    /// 读回的窗口小于目标（被屏幕限制）
+    pub clamped: bool,
+}
+
 pub struct WebPage<'b> {
     b: &'b mut Browser,
     context: String,
@@ -176,6 +215,132 @@ impl<'b> WebPage<'b> {
         )?;
         page.process();
         Ok(page)
+    }
+
+    pub fn context_id(&self) -> &str {
+        &self.context
+    }
+
+    fn window_id(&mut self) -> Result<i64> {
+        let t = self.main_target.clone();
+        let r = self.b.cdp.call(
+            None,
+            "Browser.getWindowForTarget",
+            json!({ "targetId": t }),
+            CALL,
+        )?;
+        r["windowId"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("Browser.getWindowForTarget 没有返回 windowId"))
+    }
+
+    fn set_window(&mut self, id: i64, bounds: Value) -> Result<()> {
+        self.b.cdp.call(
+            None,
+            "Browser.setWindowBounds",
+            json!({ "windowId": id, "bounds": bounds }),
+            CALL,
+        )?;
+        Ok(())
+    }
+
+    fn read_window(&mut self, id: i64) -> Result<WindowBounds> {
+        let r = self.b.cdp.call(
+            None,
+            "Browser.getWindowBounds",
+            json!({ "windowId": id }),
+            CALL,
+        )?;
+        let b = &r["bounds"];
+        let n = |k: &str| b[k].as_i64().unwrap_or(0);
+        Ok(WindowBounds {
+            left: n("left") as i32,
+            top: n("top") as i32,
+            width: n("width").max(0) as u32,
+            height: n("height").max(0) as u32,
+        })
+    }
+
+    fn read_metrics(&mut self) -> Result<ContentMetrics> {
+        // 先等渲染进程跑完两帧（上限 300 ms）：刚清除 / 改过模拟或窗口尺寸时直接读会读到旧值
+        let v = self.eval(
+            "new Promise(res => { const t = setTimeout(done, 300); function done() { clearTimeout(t); res({sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, iw: window.innerWidth, ih: window.innerHeight}); } requestAnimationFrame(() => requestAnimationFrame(done)); })",
+        )?;
+        let f = |k: &str| v[k].as_f64().unwrap_or(0.0);
+        Ok(ContentMetrics {
+            screen_x: f("sx"),
+            screen_y: f("sy"),
+            outer_w: f("ow"),
+            outer_h: f("oh"),
+            inner_w: f("iw"),
+            inner_h: f("ih"),
+        })
+    }
+
+    /// 窗口尺寸生效是异步的：轮询（≤ 1 s）直到 `done`，或读数连续不再变化
+    fn settle(&mut self, done: impl Fn(&ContentMetrics) -> bool) -> Result<ContentMetrics> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut last: Option<ContentMetrics> = None;
+        let mut same = 0;
+        loop {
+            let m = self.read_metrics()?;
+            if done(&m) || Instant::now() >= deadline {
+                return Ok(m);
+            }
+            same = if last == Some(m) { same + 1 } else { 0 };
+            if same >= 5 {
+                return Ok(m);
+            }
+            last = Some(m);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`
+    pub fn fit_window(&mut self, viewport: (u32, u32), origin: (i32, i32)) -> Result<WindowFit> {
+        let id = self.window_id()?;
+        self.set_window(id, json!({ "windowState": "normal" }))?;
+        // 先按近似边框设尺寸，清除模拟后才能量到真实的浏览器边框
+        let rect = |w: f64, h: f64| json!({ "left": origin.0, "top": origin.1, "width": w.round() as i64, "height": h.round() as i64 });
+        let (vw, vh) = (viewport.0 as f64, viewport.1 as f64);
+        self.set_window(id, rect(vw, vh + 100.0))?;
+        self.call("Emulation.clearDeviceMetricsOverride", json!({}))?;
+        let rw = |w: f64, h: f64| (w.round(), h.round());
+        let mut want = rw(vw, vh + 100.0);
+        let mut m = self.settle(|m| (m.outer_w, m.outer_h) == want)?;
+        let mut ow = m.outer_w - m.inner_w + vw;
+        let mut oh = m.outer_h - m.inner_h + vh;
+        self.set_window(id, rect(ow, oh))?;
+        want = rw(ow, oh);
+        m =
+            self.settle(|m| (m.outer_w, m.outer_h) == want && (m.inner_w, m.inner_h) == (vw, vh))?;
+        if (m.inner_w, m.inner_h) != (vw, vh) {
+            // 实测边框与估计不同：按这次的量再设一次
+            ow = m.outer_w - m.inner_w + vw;
+            oh = m.outer_h - m.inner_h + vh;
+            self.set_window(id, rect(ow, oh))?;
+            want = rw(ow, oh);
+            m = self
+                .settle(|m| (m.outer_w, m.outer_h) == want && (m.inner_w, m.inner_h) == (vw, vh))?;
+        }
+        let content_origin = content_origin(&m);
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
+        )?;
+        let window = self.read_window(id)?;
+        let clamped = (window.width as f64) < ow.round() || (window.height as f64) < oh.round();
+        Ok(WindowFit {
+            window,
+            content_origin,
+            clamped,
+        })
+    }
+
+    /// 把页面所在窗口带到前台
+    pub fn bring_to_front(&mut self) -> Result<()> {
+        self.call("Page.bringToFront", json!({}))?;
+        Ok(())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -2621,6 +2786,58 @@ impl ScrollChase {
 
 #[cfg(test)]
 mod tests {
+    /// 真机：有头 Chrome。`cargo test -p codebaby-core --lib fit_window -- --ignored`
+    #[test]
+    #[ignore = "需要本机 Chrome 和图形界面"]
+    fn fit_window_places_headed_window() {
+        use super::super::cdp::Browser;
+        use super::super::proxy::ProxyPolicy;
+        let Ok(path) = find_browser(None) else {
+            eprintln!("跳过：没有找到 Chrome");
+            return;
+        };
+        let mut b = Browser::launch(&path, &ProxyPolicy::Off, true, Duration::from_secs(30))
+            .expect("启动有头 Chrome");
+        assert!(b.pid().is_some());
+        let mut page = WebPage::open(&mut b, (1280, 800), Duration::from_secs(30)).unwrap();
+        let fit = page.fit_window((800, 600), (0, 0)).unwrap();
+        assert!(fit.window.width >= 800, "{fit:?}");
+        page.call("Emulation.clearDeviceMetricsOverride", json!({}))
+            .unwrap();
+        let m = page.read_metrics().unwrap();
+        assert_eq!((m.inner_w, m.inner_h), (800.0, 600.0), "{m:?}");
+        let again = page.fit_window((800, 600), (0, 0)).unwrap();
+        assert_eq!(fit, again);
+        page.bring_to_front().unwrap();
+    }
+
+    #[test]
+    fn content_origin_without_border() {
+        let m = ContentMetrics {
+            screen_x: 0.0,
+            screen_y: 0.0,
+            outer_w: 800.0,
+            outer_h: 700.0,
+            inner_w: 800.0,
+            inner_h: 600.0,
+        };
+        assert_eq!(content_origin(&m), (0.0, 100.0));
+    }
+
+    #[test]
+    fn content_origin_with_border() {
+        let m = ContentMetrics {
+            screen_x: 10.0,
+            screen_y: 25.0,
+            outer_w: 816.0,
+            outer_h: 700.0,
+            inner_w: 800.0,
+            inner_h: 600.0,
+        };
+        // 边框 8：x = 10 + 8，y = 25 + 700 - 600 - 8
+        assert_eq!(content_origin(&m), (18.0, 117.0));
+    }
+
     use super::*;
 
     #[test]
