@@ -44,11 +44,14 @@ impl Fixture {
         .unwrap();
     }
 
+    /// 指向一个不存在的 ffmpeg：本文件的测试不碰宿主的 ffmpeg、屏幕录制权限，
+    /// 开启录屏又不带 --dry-run 时前置检查必定失败（结果与宿主环境无关）
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(BIN)
             .args(args)
             .current_dir(self.root.path())
             .env("CODEBABY_HOME", self.home.path())
+            .env("CODEBABY_FFMPEG", self.scratch.path().join("no-ffmpeg"))
             .env_remove("NO_COLOR")
             .output()
             .expect("启动 codebaby 失败")
@@ -99,14 +102,10 @@ fn video_flag_rejects_unknown_mode() {
 #[cfg(unix)]
 #[test]
 fn video_flag_does_not_swallow_paths() {
-    // 两种位置都只跑 x，y 不跑；--video=off 不改变运行行为
+    // --video=off：两种位置都只跑 x，y 不跑，不改变运行行为
     for args in [
         ["run", "--video=off", "collections/x.json"],
         ["run", "collections/x.json", "--video=off"],
-        // 裸 --video 后面的路径不被当作取值（本任务不录屏，只验证路径解析）
-        ["run", "--video", "collections/x.json"],
-        ["run", "collections/x.json", "--video"],
-        ["run", "--video=failed", "collections/x.json"],
     ] {
         let f = Fixture::new(r#"{"version":1}"#);
         f.case("x");
@@ -115,6 +114,36 @@ fn video_flag_does_not_swallow_paths() {
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         assert!(!stderr(&out).contains("unexpected argument"));
         assert_ran_only(&f, &["x"], &["y"]);
+    }
+    // 开启录屏（裸 --video / --video=failed）：路径不被当作 --video 的取值。
+    // 不在宿主上真的录屏（最终审查 I2：结果不能取决于本机有没有 ffmpeg、屏幕录制权限、是不是 macOS）：
+    // --dry-run 不做录屏前置检查，用它看选中了哪些用例；不带 --dry-run 时前置检查必定失败（ffmpeg 不存在）
+    let video_on: [&[&str]; 3] = [
+        &["run", "--video", "collections/x.json"],
+        &["run", "collections/x.json", "--video"],
+        &["run", "--video=failed", "collections/x.json"],
+    ];
+    for args in video_on {
+        let f = Fixture::new(r#"{"version":1}"#);
+        f.case("x");
+        f.case("y");
+        let dry: Vec<&str> = args.iter().copied().chain(["--dry-run"]).collect();
+        let out = f.cli(&dry);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{dry:?}: {}", stderr(&out));
+        assert!(text.contains("cases=1"), "{dry:?}: {text}");
+        let (x, y) = (f.marker("x"), f.marker("y"));
+        assert!(text.contains(&*x.to_string_lossy()), "{dry:?}: {text}");
+        assert!(!text.contains(&*y.to_string_lossy()), "{dry:?}: {text}");
+        assert_ran_only(&f, &[], &["x", "y"]);
+
+        let out = f.cli(args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("无法录屏，运行未开始"), "{args:?}: {err}");
+        assert!(!err.contains("unexpected argument"), "{args:?}: {err}");
+        assert!(!err.contains("invalid value"), "{args:?}: {err}");
+        assert_ran_only(&f, &[], &["x", "y"]);
     }
 }
 
