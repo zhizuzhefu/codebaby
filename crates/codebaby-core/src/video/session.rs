@@ -72,6 +72,61 @@ pub(crate) fn geometry_for(
     ))
 }
 
+/// 去掉项目根的绝对路径前缀（`<根>/x` → `x`，单独的 `<根>` → `.`）。只认绝对化后的根：相对根按当前目录
+/// 绝对化，另认它 canonicalize 后的形式（如 /var → /private/var），长的先换；相对路径（`../`、`./`）原样保留。
+/// 单独出现的根要求其后不是路径名字符，不误伤同名前缀的兄弟目录；根是 `/` 时不处理。按整串查找替换，不做字节切片
+fn scrub_root(s: &str, root: &Path) -> String {
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(root),
+            Err(_) => return s.to_string(),
+        }
+    };
+    let abs: PathBuf = abs
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let mut roots = vec![abs.clone()];
+    if let Ok(c) = abs.canonicalize() {
+        if c != abs {
+            roots.push(c);
+        }
+    }
+    let mut roots: Vec<String> = roots
+        .iter()
+        .map(|r| r.display().to_string().trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    let mut out = s.to_string();
+    for r in &roots {
+        out = out.replace(&format!("{r}/"), "");
+        out = replace_bare_root(&out, r);
+    }
+    out
+}
+
+/// 把单独出现的 `root`（其后是结尾或非路径名字符）换成 `.`
+fn replace_bare_root(s: &str, root: &str) -> String {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(root) {
+        let after = &rest[i + root.len()..];
+        out.push_str(&rest[..i]);
+        if after.chars().next().is_some_and(name_char) {
+            out.push_str(root);
+        } else {
+            out.push('.');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn window_pt_of(b: &WindowBounds) -> PtRect {
     PtRect {
         x: b.left as f64,
@@ -1005,11 +1060,7 @@ impl VideoSession {
 
     /// 去掉项目根的绝对路径前缀（gap 原因里的 ffmpeg stderr、提示等；按整串替换，不做字节切片）
     fn scrub(&self, s: &str) -> String {
-        let root = self.artifacts.root.display().to_string();
-        if root.is_empty() {
-            return s.to_string();
-        }
-        s.replace(&format!("{root}/"), "").replace(&root, ".")
+        scrub_root(s, &self.artifacts.root)
     }
 
     #[cfg(test)]
@@ -1043,6 +1094,30 @@ impl VideoSession {
         m.notes
             .push("成片在写包期间被删除（中断收尾），manifest 按磁盘实际登记为没有成片".into());
         true
+    }
+
+    /// 写进 manifest.json 的值：先打码，再去项目根路径前缀（D15 顺序）
+    fn manifest_value(
+        &self,
+        m: &Manifest,
+        secret_values: &[String],
+        secrets: &[String],
+    ) -> serde_json::Value {
+        let mut value = serde_json::to_value(m).expect("Manifest 可序列化");
+        package::redact_value(&mut value, secret_values, secrets);
+        self.scrub_value(&mut value);
+        value
+    }
+
+    /// 与 manifest.json 内容相同的 [`Manifest`]（md 按它渲染）
+    fn written_manifest(
+        &self,
+        m: &Manifest,
+        secret_values: &[String],
+        secrets: &[String],
+    ) -> Manifest {
+        serde_json::from_value(self.manifest_value(m, secret_values, secrets))
+            .expect("manifest 值可反序列化")
     }
 
     /// 对 JSON 值树每个字符串做 [`Self::scrub`]（在打码之后调用）
@@ -1622,9 +1697,11 @@ impl VideoSession {
                 .map(|e| serde_json::to_string(e).expect("TraceEvent 可序列化") + "\n")
                 .collect()
         });
-        // 去项目根路径前缀在打码与渲染之后（D15）：md 的缺口原因、备注等可能带 ffmpeg stderr 里的路径
+        // md 由 trace 事件与「将写出的 manifest」（先打码、再去项目根路径前缀，D15）渲染，
+        // 不再对 md 全文去前缀：否则 md 与按包内 trace + manifest 重新渲染的结果不一致（规范第 8 节）
         let md = guarded(MARKDOWN_FILE, &|| {
-            self.scrub(&package::render_markdown(&events, &manifest, &sv, &secrets))
+            let written = self.written_manifest(&manifest, &sv, &secrets);
+            package::render_markdown(&events, &written, &sv, &secrets)
         });
         let vtt = guarded(SUBTITLE_FILE, &|| {
             package::render_vtt(&events, &sv, &secrets)
@@ -1650,16 +1727,15 @@ impl VideoSession {
         // 渲染之后到写 manifest 之前成片又被删：按磁盘实际改登记，并重渲染 md 保持一致
         if self.reconcile_video(&mut manifest, &dir, cancelled) {
             if let Some(md) = guarded(MARKDOWN_FILE, &|| {
-                self.scrub(&package::render_markdown(&events, &manifest, &sv, &secrets))
+                let written = self.written_manifest(&manifest, &sv, &secrets);
+                package::render_markdown(&events, &written, &sv, &secrets)
             }) {
                 let _ = std::fs::write(dir.join(MARKDOWN_FILE), md);
             }
         }
 
         // 6. manifest.json 最后原子写入（完整性标记）
-        let mut value = serde_json::to_value(&manifest).expect("Manifest 可序列化");
-        package::redact_value(&mut value, &sv, &secrets);
-        self.scrub_value(&mut value);
+        let value = self.manifest_value(&manifest, &sv, &secrets);
         let text = serde_json::to_string_pretty(&value).expect("JSON 值可序列化");
         if let Err(e) = write_atomic(&dir.join(MANIFEST_FILE), text.as_bytes()) {
             notices.push(format!("写入 {MANIFEST_FILE} 失败，过程包不完整：{e}"));
@@ -2016,9 +2092,18 @@ mod tests {
 
     /// `ffmpeg_mode`：Task 4 假 ffmpeg 的模式（打码 / 抽帧用）；None = 没有后处理工具
     fn fixture(mode: VideoMode, ffmpeg_mode: Option<&str>) -> Fixture {
+        fixture_rooted(mode, ffmpeg_mode, None)
+    }
+
+    /// `root`：项目根（缺省为临时目录本身）；CLI 在项目根运行时它是相对路径 "."
+    fn fixture_rooted(
+        mode: VideoMode,
+        ffmpeg_mode: Option<&str>,
+        root: Option<PathBuf>,
+    ) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let artifacts = ArtifactsDir {
-            root: dir.path().to_path_buf(),
+            root: root.unwrap_or_else(|| dir.path().to_path_buf()),
             dir: dir.path().join(RUN),
         };
         let st = Arc::new(Mutex::new(FakeState {
@@ -2333,6 +2418,7 @@ mod tests {
             std::fs::read(f.pkg().join(ANALYZE_FILE)).unwrap(),
             analyze::TEMPLATE.as_bytes()
         );
+        assert_md_matches_trace(f);
         for name in [TRACE_FILE, MARKDOWN_FILE, SUBTITLE_FILE, ANALYZE_FILE] {
             assert!(f.pkg().join(name).is_file(), "缺 {name}");
         }
@@ -2348,6 +2434,105 @@ mod tests {
             leftovers.is_empty(),
             "残留临时文件 / 原始录像：{leftovers:?}"
         );
+    }
+
+    /// 一致性清单第 9 项：process.md / steps.vtt 与按包内 trace + manifest 重新渲染的结果逐字节相同
+    fn assert_md_matches_trace(f: &Fixture) {
+        let events: Vec<TraceEvent> = f
+            .read(TRACE_FILE)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let m: Manifest = serde_json::from_str(&f.read(MANIFEST_FILE)).unwrap();
+        assert_eq!(
+            package::render_markdown(&events, &m, &[], &[]),
+            f.read(MARKDOWN_FILE),
+            "process.md 不是由包内 trace + manifest 渲染的"
+        );
+        assert_eq!(
+            package::render_vtt(&events, &[], &[]),
+            f.read(SUBTITLE_FILE)
+        );
+    }
+
+    /// 项目根是相对路径 "."（CLI 在项目根运行）时，去路径前缀不得改写 "../"、"./" 这类相对路径；
+    /// md 仍与 trace 一致（Task 10 修复轮：曾把截图列的 "../用例/01.jpg" 改成 ".用例/01.jpg"）
+    #[test]
+    fn relative_project_root_keeps_relative_paths_and_md_matches_trace() {
+        let f = fixture_rooted(VideoMode::Always, None, Some(PathBuf::from(".")));
+        record_web_a(&f.h);
+        let mut results = mixed_results();
+        if let Some(ev) = results[0]
+            .response_snapshot
+            .as_mut()
+            .and_then(|r| r.evidence.as_mut())
+        {
+            ev.steps[1].title = "点击 链接 ../docs/a.html 与 ./b.html".into();
+        }
+        lock(&f.st).gaps.push(GapWall {
+            start_wall_ms: T0 + 50_000,
+            end_wall_ms: T0 + 51_000,
+            reason: "打开 ../x/y.mp4 失败".into(),
+        });
+        finish(&f, &mut results, false, false);
+        let md = f.read(MARKDOWN_FILE);
+        assert!(md.contains("../docs/a.html 与 ./b.html"), "{md}");
+        assert!(md.contains("打开 ../x/y.mp4 失败"), "{md}");
+        assert!(
+            f.manifest()["gaps"].to_string().contains("../x/y.mp4"),
+            "{}",
+            f.manifest()["gaps"]
+        );
+        assert_md_matches_trace(&f);
+    }
+
+    /// 项目根的绝对路径出现在步骤标题（trace 原样保留）与缺口原因（manifest 去前缀）里时，
+    /// md 仍是包内 trace + manifest 的渲染结果：去前缀作用在 manifest 上，不对 md 全文再做
+    #[test]
+    fn absolute_root_paths_keep_md_consistent_with_trace() {
+        let f = fixture(VideoMode::Always, None);
+        let root = f.dir.path().display().to_string();
+        record_web_a(&f.h);
+        let mut results = mixed_results();
+        if let Some(ev) = results[0]
+            .response_snapshot
+            .as_mut()
+            .and_then(|r| r.evidence.as_mut())
+        {
+            ev.steps[0].title = format!("打开 file://{root}/page.html");
+        }
+        lock(&f.st).gaps.push(GapWall {
+            start_wall_ms: T0 + 50_000,
+            end_wall_ms: T0 + 51_000,
+            reason: format!("打开 {root}/x.mp4 失败"),
+        });
+        finish(&f, &mut results, false, false);
+        let gaps = f.manifest()["gaps"].to_string();
+        assert!(gaps.contains("打开 x.mp4 失败"), "{gaps}");
+        assert!(!gaps.contains(&root), "{gaps}");
+        assert!(f
+            .read(TRACE_FILE)
+            .contains(&format!("file://{root}/page.html")));
+        assert_md_matches_trace(&f);
+    }
+
+    /// 去项目根前缀只认绝对化后的根（相对根按当前目录绝对化），不改相对路径，也不误伤同名前缀的兄弟目录
+    #[test]
+    fn scrub_root_only_strips_the_absolute_project_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let here = cwd.display().to_string();
+        let s = format!("../a.jpg ./b {here}/c.txt {here}x/d {here}");
+        assert_eq!(
+            scrub_root(&s, Path::new(".")),
+            format!("../a.jpg ./b c.txt {here}x/d .")
+        );
+        let abs = Path::new("/srv/proj");
+        assert_eq!(
+            scrub_root("/srv/proj/a /srv/project/b /srv/proj ../c", abs),
+            "a /srv/project/b . ../c"
+        );
+        // 根是 "/" 时不动（否则会吃掉所有斜杠）
+        assert_eq!(scrub_root("/a/b ../c", Path::new("/")), "/a/b ../c");
     }
 
     fn trace_step(trace: &[Value], case: usize, step: usize) -> &Value {
