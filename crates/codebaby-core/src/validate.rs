@@ -2439,6 +2439,45 @@ mod tests {
     }
 
     #[test]
+    fn video_config_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scaffold::init_project(dir.path()).unwrap();
+        let pf = dir.path().join("codebaby.json");
+        let check = |video_json: &str| -> Vec<ValidationIssue> {
+            std::fs::write(&pf, format!(r#"{{"version":1,"video":{video_json}}}"#)).unwrap();
+            validate_file(&pf, "dev").unwrap()
+        };
+        for valid in [
+            r#"{"mode":"always","fps":10,"maxWidth":1280}"#,
+            r#"{"mode":"failed"}"#,
+            r#"{"mode":"off","fps":1,"maxWidth":320}"#,
+            r#"{"fps":60,"maxWidth":3840}"#,
+        ] {
+            let errs: Vec<_> = check(valid)
+                .into_iter()
+                .filter(|i| i.level == "error")
+                .collect();
+            assert!(errs.is_empty(), "{valid} → {errs:?}");
+        }
+        for bad in [
+            r#"{"fps":0}"#,
+            r#"{"fps":61}"#,
+            r#"{"maxWidth":100}"#,
+            r#"{"maxWidth":4000}"#,
+            r#"{"mode":"on"}"#,
+            r#"{"extra":1}"#,
+        ] {
+            let issues = check(bad);
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.level == "error" && i.rule == "schema"),
+                "{bad} 应报 schema 错误：{issues:?}"
+            );
+        }
+    }
+
+    #[test]
     fn remote_config_rules() {
         let dir = tempfile::tempdir().unwrap();
         crate::scaffold::init_project(dir.path()).unwrap();

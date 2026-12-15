@@ -1,11 +1,36 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/zhizuzhefu/codebaby/main/docs/schema/process-trace.schema.json",
   "title": "codebaby 过程包 trace.jsonl 的一行（codebaby.process/1）",
-  "description": "trace.jsonl 每行一个对象；type 取 run / case / step，首行且只有首行是 run；seq 从 0 递增。时间一律为整数毫秒。",
+  "description": "trace.jsonl 每行一个对象；type 取 run / case / step，首行且只有首行是 run，seq 从 0 递增且等于行号 − 1。时间一律为整数毫秒。",
+  "definitions": {
+    "side": {
+      "enum": [
+        "web",
+        "android",
+        "desktop",
+        "vnc",
+        "http",
+        "grpc",
+        "ws",
+        "exec"
+      ],
+      "description": "事件所属的端（由用例协议映射）；以后可新增取值"
+    },
+    "status": {
+      "enum": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "description": "用例 / 步骤状态"
+    }
+  },
   "oneOf": [
     {
       "type": "object",
       "additionalProperties": false,
+      "description": "运行头：整个运行的元信息",
       "required": [
         "type",
         "seq",
@@ -21,46 +46,57 @@
       ],
       "properties": {
         "type": {
-          "const": "run"
+          "const": "run",
+          "description": "行类型：run（运行头，只有首行）"
         },
         "seq": {
-          "type": "integer",
-          "minimum": 0
+          "const": 0,
+          "description": "行序号；run 行固定为 0"
         },
         "format": {
-          "const": "codebaby.process/1"
+          "const": "codebaby.process/1",
+          "description": "过程包格式版本"
         },
         "run_id": {
-          "type": "string"
+          "type": "string",
+          "description": "运行 ID（.codebaby/runs/<运行ID>）"
         },
         "codebaby_version": {
-          "type": "string"
+          "type": "string",
+          "description": "生成该包的 codebaby 版本"
         },
         "env": {
-          "type": "string"
+          "type": "string",
+          "description": "环境名"
         },
         "command": {
-          "type": "string"
+          "type": "string",
+          "description": "等价命令行"
         },
         "source": {
-          "type": "string"
+          "type": "string",
+          "description": "发起来源（cli / desktop 等）"
         },
         "started_wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "运行开始的墙钟（Unix 毫秒）"
         },
         "finished_wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "运行结束的墙钟（Unix 毫秒）"
         },
         "cancelled": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "运行是否被取消 / 中断"
         }
       }
     },
     {
       "type": "object",
       "additionalProperties": false,
+      "description": "用例行",
       "required": [
         "type",
         "seq",
@@ -81,74 +117,73 @@
       ],
       "properties": {
         "type": {
-          "const": "case"
+          "const": "case",
+          "description": "行类型：case（一个用例）"
         },
         "seq": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "description": "行序号：从 0 递增且等于行号 − 1；case 行不小于 1"
         },
         "side": {
-          "enum": [
-            "web",
-            "android",
-            "desktop",
-            "vnc",
-            "http",
-            "grpc",
-            "ws",
-            "exec"
-          ]
+          "$ref": "#/definitions/side"
         },
         "recorded": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "该用例是否被录进视频（该端有录制器、video_ms 非空、不在缺口内）"
         },
         "case": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "用例在 RunReport.results 里的下标"
         },
         "file": {
-          "type": "string"
+          "type": "string",
+          "description": "用例文件"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "description": "用例名"
         },
         "status": {
-          "enum": [
-            "passed",
-            "failed",
-            "skipped"
-          ]
+          "$ref": "#/definitions/status"
         },
         "wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "开始时刻的墙钟（Unix 毫秒），整个运行共用同一时间轴"
         },
         "duration_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "持续毫秒数"
         },
         "estimated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "wall_ms 是否为估算（没有登记时钟的用例，按用例结束时间反推）"
         },
         "video_ms": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "在视频里的毫秒位置（= wall_ms − 该段 anchor_wall_ms）；不在任何段内为 null"
         },
         "segment": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "所在段下标（manifest.segments[]）；没有为 null"
         },
         "detail": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "错误或首个失败断言；没有为 null"
         },
         "request": {
           "anyOf": [
@@ -158,6 +193,7 @@
             {
               "type": "object",
               "additionalProperties": false,
+              "description": "请求摘要；整个对象为 null 表示该用例没有请求",
               "required": [
                 "method",
                 "url",
@@ -166,29 +202,28 @@
               ],
               "properties": {
                 "method": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string",
+                  "description": "请求方法（HTTP 方法 / gRPC 方法等）"
                 },
                 "url": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string",
+                  "description": "请求地址（已打码）"
                 },
                 "body": {
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "请求体摘要（已打码，截前 1000 个字符）；没有或为空时为 null"
                 },
                 "truncated": {
-                  "type": "boolean"
+                  "type": "boolean",
+                  "description": "body 是否被截断"
                 }
               }
             }
-          ]
+          ],
+          "description": "请求摘要；没有请求为 null"
         },
         "response": {
           "anyOf": [
@@ -198,6 +233,7 @@
             {
               "type": "object",
               "additionalProperties": false,
+              "description": "响应摘要；整个对象为 null 表示该用例没有响应",
               "required": [
                 "status",
                 "status_text",
@@ -206,36 +242,39 @@
               ],
               "properties": {
                 "status": {
-                  "type": [
-                    "integer",
-                    "null"
-                  ],
-                  "minimum": 0
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "响应状态码"
                 },
                 "status_text": {
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "状态文本；没有时为 null"
                 },
                 "body": {
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "响应体摘要（已打码，截前 1000 个字符）；没有或为空时为 null"
                 },
                 "truncated": {
-                  "type": "boolean"
+                  "type": "boolean",
+                  "description": "body 是否被截断"
                 }
               }
             }
-          ]
+          ],
+          "description": "响应摘要；没有响应为 null"
         }
       }
     },
     {
       "type": "object",
       "additionalProperties": false,
+      "description": "步骤行",
       "required": [
         "type",
         "seq",
@@ -259,96 +298,100 @@
       ],
       "properties": {
         "type": {
-          "const": "step"
+          "const": "step",
+          "description": "行类型：step（界面用例的一步）"
         },
         "seq": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1,
+          "description": "行序号：从 0 递增且等于行号 − 1；step 行不小于 1"
         },
         "side": {
-          "enum": [
-            "web",
-            "android",
-            "desktop",
-            "vnc",
-            "http",
-            "grpc",
-            "ws",
-            "exec"
-          ]
+          "$ref": "#/definitions/side"
         },
         "recorded": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "该步是否被录进视频"
         },
         "case": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "所属用例在 RunReport.results 里的下标"
         },
         "step": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "步号（StepRecord.index）"
         },
         "action": {
-          "type": "string"
+          "type": "string",
+          "description": "动作键：goto / click / fill …"
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "description": "步骤标题（已打码）"
         },
         "status": {
-          "enum": [
-            "passed",
-            "failed",
-            "skipped"
-          ]
+          "$ref": "#/definitions/status"
         },
         "wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "开始时刻的墙钟（Unix 毫秒），整个运行共用同一时间轴"
         },
         "duration_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "持续毫秒数"
         },
         "estimated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "wall_ms 是否为估算（没有登记时钟的用例，按用例结束时间反推）"
         },
         "video_ms": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "在视频里的毫秒位置（= wall_ms − 该段 anchor_wall_ms）；不在任何段内为 null"
         },
         "segment": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "所在段下标（manifest.segments[]）；没有为 null"
         },
         "detail": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "失败原因或补充说明；没有为 null"
         },
         "screenshot": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "截图路径（相对 process/）；没有为 null"
         },
         "keyframes": {
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "description": "挂在该步上的关键帧（相对 process/ 的路径）"
         },
         "occluded": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "该步期间窗口是否被遮挡 / 不在前台"
         },
         "masked": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "该步期间视频里是否有打码区域"
         }
       }
     }

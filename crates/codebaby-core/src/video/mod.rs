@@ -157,6 +157,14 @@ pub struct PtRect {
     pub h: f64,
 }
 
+impl PtRect {
+    /// 四个分量都是有限数。非有限值会被 serde_json 写成 null，使 manifest 不合规：
+    /// 写包前用它检查，非有限时记一条 notes 并钳到 0。
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+    }
+}
+
 /// 像素矩形
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PxRect {
@@ -182,6 +190,8 @@ pub enum CaptureTarget {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RecorderMark {
+    /// `wall_ms` 必须是该用例 `StepRecord.at_ms` 的零点（进入步骤循环的墙钟），
+    /// 即 `CaseClock.steps_started_wall_ms`；在浏览器启动前打点会让所有 `video_ms` 差一个冷启动时间。
     CaseBegin {
         key: String,
         wall_ms: u64,
@@ -230,6 +240,21 @@ pub struct PointPt {
     pub y: f64,
 }
 
+/// 与录制方式相关的几何（判别字段 `kind`）。以后新增端（Android / VNC）加新取值，不改已有取值的字段语义；
+/// 消费者遇到未知 `kind` 忽略该段的这个属性。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SegmentCapture {
+    /// 本机屏幕上的一个窗口（avfoundation 裁剪）
+    ScreenWindow {
+        screen: ScreenInfo,
+        window_pt: PtRect,
+        content_origin_pt: PointPt,
+        crop_px: PxRect,
+    },
+}
+
 /// 一段录制的参数（manifest `segments[]` 的录制部分）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentParams {
@@ -237,10 +262,17 @@ pub struct SegmentParams {
     pub width: u32,
     pub height: u32,
     pub encoder: String,
-    pub screen: ScreenInfo,
-    pub window_pt: PtRect,
-    pub content_origin_pt: PointPt,
-    pub crop_px: PxRect,
+    /// 该段没有对应几何时为 None
+    pub capture: Option<SegmentCapture>,
+}
+
+/// 时间对齐方法；以后新增方法加变体，消费者忽略未知取值
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AlignmentMethod {
+    /// 零点 = 发出停止指令的墙钟 − 成片时长
+    StopMinusDuration,
 }
 
 /// 遮挡种类
@@ -318,8 +350,9 @@ pub enum TraceStatus {
 /// 请求摘要
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceRequest {
-    pub method: Option<String>,
-    pub url: Option<String>,
+    pub method: String,
+    pub url: String,
+    /// 没有 body（或为空）时写 null，不写 `""`
     pub body: Option<String>,
     pub truncated: bool,
 }
@@ -327,8 +360,10 @@ pub struct TraceRequest {
 /// 响应摘要
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceResponse {
-    pub status: Option<u32>,
+    pub status: u32,
+    /// 没有状态文本时写 null，不写 `""`
     pub status_text: Option<String>,
+    /// 没有 body（或为空）时写 null，不写 `""`
     pub body: Option<String>,
     pub truncated: bool,
 }
@@ -454,16 +489,14 @@ pub struct ManifestSegment {
     pub width: u32,
     pub height: u32,
     pub encoder: String,
-    pub screen: ScreenInfo,
-    pub window_pt: PtRect,
-    pub content_origin_pt: PointPt,
-    pub crop_px: PxRect,
+    pub capture: Option<SegmentCapture>,
+    pub alignment: SegmentAlignment,
 }
 
+/// 一段的时间对齐信息
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ManifestAlignment {
-    /// 固定为 `stop_minus_duration`
-    pub method: String,
+pub struct SegmentAlignment {
+    pub method: AlignmentMethod,
     pub error_ms: Option<u64>,
 }
 
@@ -530,7 +563,6 @@ pub struct Manifest {
     pub result: ManifestResult,
     pub video: ManifestVideo,
     pub segments: Vec<ManifestSegment>,
-    pub alignment: ManifestAlignment,
     pub gaps: Vec<ManifestGap>,
     pub occlusions: Vec<ManifestOcclusion>,
     pub masks: Vec<ManifestMask>,

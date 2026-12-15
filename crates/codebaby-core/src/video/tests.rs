@@ -43,13 +43,13 @@ fn sample_trace() -> Vec<TraceEvent> {
             segment: None,
             detail: None,
             request: Some(TraceRequest {
-                method: Some("GET".into()),
-                url: Some("http://127.0.0.1/x".into()),
+                method: "GET".into(),
+                url: "http://127.0.0.1/x".into(),
                 body: None,
                 truncated: false,
             }),
             response: Some(TraceResponse {
-                status: Some(200),
+                status: 200,
                 status_text: Some("OK".into()),
                 body: Some("{}".into()),
                 truncated: false,
@@ -138,29 +138,31 @@ fn sample_manifest() -> Manifest {
             width: 1280,
             height: 800,
             encoder: "h264_videotoolbox".into(),
-            screen: ScreenInfo {
-                device_index: 1,
-                name: "Capture screen 0".into(),
-                scale: 2.0,
-            },
-            window_pt: PtRect {
-                x: 0.0,
-                y: 25.0,
-                w: 1280.0,
-                h: 900.0,
-            },
-            content_origin_pt: PointPt { x: 0.0, y: 100.0 },
-            crop_px: PxRect {
-                x: 0,
-                y: 50,
-                w: 2560,
-                h: 1800,
+            capture: Some(SegmentCapture::ScreenWindow {
+                screen: ScreenInfo {
+                    device_index: 1,
+                    name: "Capture screen 0".into(),
+                    scale: 2.0,
+                },
+                window_pt: PtRect {
+                    x: 0.0,
+                    y: 25.0,
+                    w: 1280.0,
+                    h: 900.0,
+                },
+                content_origin_pt: PointPt { x: 0.0, y: 100.0 },
+                crop_px: PxRect {
+                    x: 0,
+                    y: 50,
+                    w: 2560,
+                    h: 1800,
+                },
+            }),
+            alignment: SegmentAlignment {
+                method: AlignmentMethod::StopMinusDuration,
+                error_ms: Some(80),
             },
         }],
-        alignment: ManifestAlignment {
-            method: "stop_minus_duration".into(),
-            error_ms: None,
-        },
         gaps: vec![ManifestGap {
             segment: None,
             start_wall_ms: 8_000,
@@ -311,4 +313,315 @@ fn video_mode_parses_and_prints() {
 #[test]
 fn analyze_template_is_embedded() {
     assert!(!analyze::TEMPLATE.trim().is_empty());
+}
+
+fn assert_valid(schema: &JSONSchema, v: &Value) {
+    if let Err(errs) = schema.validate(v) {
+        panic!("{v}\n{:?}", errs.map(|e| e.to_string()).collect::<Vec<_>>());
+    }
+}
+
+// 编译期守卫：新增枚举变体而不更新下面的全量列表时，这些 match 无法编译（M1）
+fn all_sides() -> Vec<Side> {
+    let all = vec![
+        Side::Web,
+        Side::Android,
+        Side::Desktop,
+        Side::Vnc,
+        Side::Http,
+        Side::Grpc,
+        Side::Ws,
+        Side::Exec,
+    ];
+    for s in &all {
+        match s {
+            Side::Web
+            | Side::Android
+            | Side::Desktop
+            | Side::Vnc
+            | Side::Http
+            | Side::Grpc
+            | Side::Ws
+            | Side::Exec => {}
+        }
+    }
+    all
+}
+
+fn all_statuses() -> Vec<TraceStatus> {
+    let all = vec![
+        TraceStatus::Passed,
+        TraceStatus::Failed,
+        TraceStatus::Skipped,
+    ];
+    for s in &all {
+        match s {
+            TraceStatus::Passed | TraceStatus::Failed | TraceStatus::Skipped => {}
+        }
+    }
+    all
+}
+
+fn all_removed_reasons() -> Vec<RemovedReason> {
+    let all = vec![
+        RemovedReason::AllPassed,
+        RemovedReason::MaskFailed,
+        RemovedReason::Incomplete,
+        RemovedReason::NotStarted,
+        RemovedReason::NoWebCases,
+        RemovedReason::Interrupted,
+    ];
+    for r in &all {
+        match r {
+            RemovedReason::AllPassed
+            | RemovedReason::MaskFailed
+            | RemovedReason::Incomplete
+            | RemovedReason::NotStarted
+            | RemovedReason::NoWebCases
+            | RemovedReason::Interrupted => {}
+        }
+    }
+    all
+}
+
+fn all_occlusion_kinds() -> Vec<OcclusionKind> {
+    let all = vec![
+        OcclusionKind::Occluded,
+        OcclusionKind::NotFrontmost,
+        OcclusionKind::Missing,
+    ];
+    for k in &all {
+        match k {
+            OcclusionKind::Occluded | OcclusionKind::NotFrontmost | OcclusionKind::Missing => {}
+        }
+    }
+    all
+}
+
+fn all_modes() -> Vec<VideoMode> {
+    let all = vec![VideoMode::Off, VideoMode::Always, VideoMode::Failed];
+    for m in &all {
+        match m {
+            VideoMode::Off | VideoMode::Always | VideoMode::Failed => {}
+        }
+    }
+    all
+}
+
+fn step_with(side: Side, status: TraceStatus, nulls: bool) -> TraceEvent {
+    TraceEvent::Step {
+        seq: 1,
+        side,
+        recorded: !nulls,
+        case: 0,
+        step: 0,
+        action: "open".into(),
+        title: "t".into(),
+        status,
+        wall_ms: 1,
+        duration_ms: 2,
+        estimated: nulls,
+        video_ms: (!nulls).then_some(5),
+        segment: (!nulls).then_some(0),
+        detail: (!nulls).then(|| "d".to_string()),
+        screenshot: (!nulls).then(|| "../x/00-open.jpg".to_string()),
+        keyframes: if nulls {
+            vec![]
+        } else {
+            vec!["keyframes/a.jpg".into()]
+        },
+        occluded: !nulls,
+        masked: !nulls,
+    }
+}
+
+#[test]
+fn every_trace_enum_value_and_nullable_branch_validates() {
+    let schema = compile(TRACE_SCHEMA);
+    for side in all_sides() {
+        for status in all_statuses() {
+            for nulls in [true, false] {
+                assert_valid(
+                    &schema,
+                    &serde_json::to_value(step_with(side, status, nulls)).unwrap(),
+                );
+                let case = TraceEvent::Case {
+                    seq: 1,
+                    side,
+                    recorded: false,
+                    case: 0,
+                    file: "f".into(),
+                    name: "n".into(),
+                    status,
+                    wall_ms: 1,
+                    duration_ms: 1,
+                    estimated: nulls,
+                    video_ms: (!nulls).then_some(1),
+                    segment: (!nulls).then_some(0),
+                    detail: (!nulls).then(|| "d".to_string()),
+                    request: if nulls {
+                        None
+                    } else {
+                        Some(TraceRequest {
+                            method: "POST".into(),
+                            url: "http://127.0.0.1".into(),
+                            body: Some("b".into()),
+                            truncated: true,
+                        })
+                    },
+                    response: if nulls {
+                        None
+                    } else {
+                        Some(TraceResponse {
+                            status: 500,
+                            status_text: None,
+                            body: None,
+                            truncated: false,
+                        })
+                    },
+                };
+                assert_valid(&schema, &serde_json::to_value(case).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn trace_seq_rules_in_schema() {
+    let schema = compile(TRACE_SCHEMA);
+    let mut run = serde_json::to_value(&sample_trace()[0]).unwrap();
+    run["seq"] = 5.into();
+    assert!(!schema.is_valid(&run), "run 行 seq 必须为 0");
+    let mut step = serde_json::to_value(step_with(Side::Web, TraceStatus::Passed, false)).unwrap();
+    step["seq"] = 0.into();
+    assert!(!schema.is_valid(&step), "step 行 seq 不能为 0");
+}
+
+#[test]
+fn every_manifest_enum_value_and_nullable_branch_validates() {
+    let schema = compile(MANIFEST_SCHEMA);
+    for side in all_sides() {
+        for mode in all_modes() {
+            let mut m = sample_manifest();
+            m.segments[0].side = side;
+            m.video.mode = mode;
+            assert_valid(&schema, &serde_json::to_value(&m).unwrap());
+        }
+    }
+    for reason in all_removed_reasons() {
+        let mut m = sample_manifest();
+        m.video.removed_reason = Some(reason);
+        assert_valid(&schema, &serde_json::to_value(&m).unwrap());
+    }
+    for kind in all_occlusion_kinds() {
+        let mut m = sample_manifest();
+        m.occlusions[0].kind = kind;
+        assert_valid(&schema, &serde_json::to_value(&m).unwrap());
+    }
+    // 所有可空字段为 null
+    let mut m = sample_manifest();
+    m.run.git = Some(ManifestGit {
+        commit: None,
+        branch: None,
+        dirty: None,
+    });
+    m.video.file = None;
+    m.video.duration_ms = None;
+    m.segments[0].file = None;
+    m.segments[0].capture = None;
+    m.segments[0].alignment.error_ms = None;
+    m.gaps[0].video_start_ms = None;
+    m.keyframes.skipped_reason = None;
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v["segments"][0]["capture"].is_null());
+    assert_valid(&schema, &v);
+    // 所有可空字段有值
+    let mut m = sample_manifest();
+    m.gaps[0].segment = Some(0);
+    m.gaps[0].video_start_ms = Some(6_500);
+    m.gaps[0].video_end_ms = Some(7_000);
+    m.keyframes.skipped_reason = Some("cancelled".into());
+    m.keyframes.truncated = true;
+    m.video.removed_reason = Some(RemovedReason::Interrupted);
+    assert_valid(&schema, &serde_json::to_value(&m).unwrap());
+    // capture 带 kind，顶层不再有 alignment
+    let v = serde_json::to_value(sample_manifest()).unwrap();
+    assert_eq!(v["segments"][0]["capture"]["kind"], "screen_window");
+    assert!(v.get("alignment").is_none());
+    assert_eq!(
+        v["segments"][0]["alignment"]["method"],
+        "stop_minus_duration"
+    );
+    let mut bad = v.clone();
+    bad["segments"][0]["capture"]["kind"] = "device".into();
+    assert!(!schema.is_valid(&bad), "未知 kind 在 v1 schema 里被拒绝");
+    let mut bad = v;
+    bad["alignment"] = Value::Null;
+    assert!(!schema.is_valid(&bad), "顶层 alignment 已删除");
+}
+
+/// 契约 schema 每个字段都必须有 description（guide 的字段参考不遍历 oneOf / anyOf，这里自己走）
+#[test]
+fn process_schemas_describe_every_field() {
+    fn walk(root: &Value, node: &Value, path: &str, missing: &mut Vec<String>) {
+        let node = match node.get("$ref").and_then(Value::as_str) {
+            Some(r) => root.pointer(r.trim_start_matches('#')).unwrap(),
+            None => node,
+        };
+        if let Some(props) = node.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                let target = match v.get("$ref").and_then(Value::as_str) {
+                    Some(r) => root.pointer(r.trim_start_matches('#')).unwrap(),
+                    None => v,
+                };
+                let described = |x: &Value| {
+                    x.get("description")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| !d.trim().is_empty())
+                };
+                if !described(v) && !described(target) {
+                    missing.push(format!("{path}.{k}"));
+                }
+                walk(root, v, &format!("{path}.{k}"), missing);
+            }
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            for (i, sub) in node
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                walk(root, sub, &format!("{path}.{key}[{i}]"), missing);
+            }
+        }
+        if let Some(items) = node.get("items") {
+            walk(root, items, &format!("{path}[]"), missing);
+        }
+    }
+    for (name, text) in [("trace", TRACE_SCHEMA), ("manifest", MANIFEST_SCHEMA)] {
+        let root: Value = serde_json::from_str(text).unwrap();
+        assert!(root["$id"].as_str().is_some_and(|s| s.ends_with(".json")));
+        let mut missing = vec![];
+        walk(&root, &root, "", &mut missing);
+        assert!(missing.is_empty(), "{name} 缺少 description：{missing:?}");
+    }
+}
+
+#[test]
+fn pt_rect_finiteness() {
+    let ok = PtRect {
+        x: 0.0,
+        y: 1.0,
+        w: 2.0,
+        h: 3.0,
+    };
+    assert!(ok.is_finite());
+    assert!(!PtRect { w: f64::NAN, ..ok }.is_finite());
+    assert!(!PtRect {
+        x: f64::INFINITY,
+        ..ok
+    }
+    .is_finite());
 }

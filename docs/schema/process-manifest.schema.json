@@ -1,4 +1,56 @@
 {
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/zhizuzhefu/codebaby/main/docs/schema/process-manifest.schema.json",
+  "title": "codebaby 过程包 manifest.json（codebaby.process/1）",
+  "description": "过程包清单：运行元信息、录制参数、段、缺口、遮挡、打码区域与关键帧。时间一律为整数毫秒；新增字段只增不改，枚举可新增取值。",
+  "definitions": {
+    "side": {
+      "enum": [
+        "web",
+        "android",
+        "desktop",
+        "vnc",
+        "http",
+        "grpc",
+        "ws",
+        "exec"
+      ],
+      "description": "事件所属的端（由用例协议映射）；以后可新增取值"
+    },
+    "px_rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "像素矩形（左上原点）",
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "左边界（像素）"
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "上边界（像素）"
+        },
+        "w": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "宽（像素）"
+        },
+        "h": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "高（像素）"
+        }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -8,7 +60,6 @@
     "result",
     "video",
     "segments",
-    "alignment",
     "gaps",
     "occlusions",
     "masks",
@@ -18,14 +69,17 @@
   ],
   "properties": {
     "format": {
-      "const": "codebaby.process/1"
+      "const": "codebaby.process/1",
+      "description": "过程包格式版本"
     },
     "codebaby_version": {
-      "type": "string"
+      "type": "string",
+      "description": "生成该包的 codebaby 版本"
     },
     "run": {
       "type": "object",
       "additionalProperties": false,
+      "description": "运行元信息",
       "required": [
         "id",
         "env",
@@ -38,27 +92,34 @@
       ],
       "properties": {
         "id": {
-          "type": "string"
+          "type": "string",
+          "description": "运行 ID"
         },
         "env": {
-          "type": "string"
+          "type": "string",
+          "description": "环境名"
         },
         "command": {
-          "type": "string"
+          "type": "string",
+          "description": "等价命令行"
         },
         "source": {
-          "type": "string"
+          "type": "string",
+          "description": "发起来源"
         },
         "started_wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "运行开始的墙钟（Unix 毫秒）"
         },
         "finished_wall_ms": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "运行结束的墙钟（Unix 毫秒）"
         },
         "cancelled": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "是否被取消 / 中断"
         },
         "git": {
           "anyOf": [
@@ -68,6 +129,7 @@
             {
               "type": "object",
               "additionalProperties": false,
+              "description": "git 信息",
               "required": [
                 "commit",
                 "branch",
@@ -78,29 +140,34 @@
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "提交"
                 },
                 "branch": {
                   "type": [
                     "string",
                     "null"
-                  ]
+                  ],
+                  "description": "分支"
                 },
                 "dirty": {
                   "type": [
                     "boolean",
                     "null"
-                  ]
+                  ],
+                  "description": "工作区是否有未提交改动"
                 }
               }
             }
-          ]
+          ],
+          "description": "git 信息；不在仓库内为 null"
         }
       }
     },
     "result": {
       "type": "object",
       "additionalProperties": false,
+      "description": "运行结果汇总",
       "required": [
         "total",
         "passed",
@@ -111,28 +178,34 @@
       "properties": {
         "total": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "用例总数"
         },
         "passed": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "通过数"
         },
         "failed": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "失败数"
         },
         "skipped": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "跳过数"
         },
         "run_passed": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "整次运行是否通过"
         }
       }
     },
     "video": {
       "type": "object",
       "additionalProperties": false,
+      "description": "视频概况",
       "required": [
         "mode",
         "file",
@@ -145,13 +218,15 @@
             "off",
             "always",
             "failed"
-          ]
+          ],
+          "description": "录屏模式"
         },
         "file": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "视频文件（相对 process/）；没有为 null"
         },
         "removed_reason": {
           "enum": [
@@ -162,14 +237,16 @@
             "no_web_cases",
             "interrupted",
             null
-          ]
+          ],
+          "description": "没有视频的原因；有视频为 null"
         },
         "duration_ms": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "成片时长（毫秒）；没有为 null"
         }
       }
     },
@@ -178,6 +255,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
+        "description": "一段连续视频（第一期只有一段 web）",
         "required": [
           "index",
           "side",
@@ -190,181 +268,200 @@
           "width",
           "height",
           "encoder",
-          "screen",
-          "window_pt",
-          "content_origin_pt",
-          "crop_px"
+          "capture",
+          "alignment"
         ],
         "properties": {
           "index": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "段下标"
           },
           "side": {
-            "enum": [
-              "web",
-              "android",
-              "desktop",
-              "vnc",
-              "http",
-              "grpc",
-              "ws",
-              "exec"
-            ]
+            "$ref": "#/definitions/side"
           },
           "recorder": {
-            "type": "string"
+            "type": "string",
+            "description": "录制器标识（如 ffmpeg-avfoundation）；以后可新增取值"
           },
           "file": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "该段的视频文件（相对 process/）；被删除或没有为 null"
           },
           "start_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "段内起点（毫秒，视频时间轴）"
           },
           "end_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "段内终点（毫秒，视频时间轴）"
           },
           "anchor_wall_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "视频零点对应的墙钟（Unix 毫秒）：video_ms = wall_ms − anchor_wall_ms"
           },
           "fps": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "帧率"
           },
           "width": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "成片宽（像素）"
           },
           "height": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "成片高（像素）"
           },
           "encoder": {
-            "type": "string"
+            "type": "string",
+            "description": "编码器"
           },
-          "screen": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "device_index",
-              "name",
-              "scale"
-            ],
-            "properties": {
-              "device_index": {
-                "type": "integer",
-                "minimum": 0
+          "capture": {
+            "anyOf": [
+              {
+                "type": "null"
               },
-              "name": {
-                "type": "string"
-              },
-              "scale": {
-                "type": "number"
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "本机屏幕窗口录制的几何",
+                "required": [
+                  "kind",
+                  "screen",
+                  "window_pt",
+                  "content_origin_pt",
+                  "crop_px"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "screen_window",
+                    "description": "几何类型：本机屏幕上的一个窗口；以后可新增取值，消费者忽略未知 kind"
+                  },
+                  "screen": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "屏幕设备",
+                    "required": [
+                      "device_index",
+                      "name",
+                      "scale"
+                    ],
+                    "properties": {
+                      "device_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "ffmpeg avfoundation 的屏幕设备序号"
+                      },
+                      "name": {
+                        "type": "string",
+                        "description": "设备名（如 Capture screen 0）"
+                      },
+                      "scale": {
+                        "type": "number",
+                        "description": "物理像素 / 屏幕点"
+                      }
+                    }
+                  },
+                  "window_pt": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "屏幕点矩形（左上原点）",
+                    "required": [
+                      "x",
+                      "y",
+                      "w",
+                      "h"
+                    ],
+                    "properties": {
+                      "x": {
+                        "type": "number",
+                        "description": "x（屏幕点）"
+                      },
+                      "y": {
+                        "type": "number",
+                        "description": "y（屏幕点）"
+                      },
+                      "w": {
+                        "type": "number",
+                        "description": "w（屏幕点）"
+                      },
+                      "h": {
+                        "type": "number",
+                        "description": "h（屏幕点）"
+                      }
+                    }
+                  },
+                  "content_origin_pt": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "屏幕点坐标",
+                    "required": [
+                      "x",
+                      "y"
+                    ],
+                    "properties": {
+                      "x": {
+                        "type": "number",
+                        "description": "x（屏幕点）"
+                      },
+                      "y": {
+                        "type": "number",
+                        "description": "y（屏幕点）"
+                      }
+                    }
+                  },
+                  "crop_px": {
+                    "$ref": "#/definitions/px_rect"
+                  }
+                }
               }
-            }
+            ],
+            "description": "与录制方式相关的几何；该段没有对应几何时为 null"
           },
-          "window_pt": {
+          "alignment": {
             "type": "object",
             "additionalProperties": false,
+            "description": "该段的时间对齐信息",
             "required": [
-              "x",
-              "y",
-              "w",
-              "h"
+              "method",
+              "error_ms"
             ],
             "properties": {
-              "x": {
-                "type": "number"
+              "method": {
+                "enum": [
+                  "stop_minus_duration"
+                ],
+                "description": "对齐方法：stop_minus_duration = 发出停止指令的墙钟 − 成片时长；以后可新增取值"
               },
-              "y": {
-                "type": "number"
-              },
-              "w": {
-                "type": "number"
-              },
-              "h": {
-                "type": "number"
-              }
-            }
-          },
-          "content_origin_pt": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "x",
-              "y"
-            ],
-            "properties": {
-              "x": {
-                "type": "number"
-              },
-              "y": {
-                "type": "number"
-              }
-            }
-          },
-          "crop_px": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "x",
-              "y",
-              "w",
-              "h"
-            ],
-            "properties": {
-              "x": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "y": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "w": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "h": {
-                "type": "integer",
-                "minimum": 0
+              "error_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "description": "对齐误差上界（毫秒）；无法估计为 null"
               }
             }
           }
         }
-      }
-    },
-    "alignment": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "method",
-        "error_ms"
-      ],
-      "properties": {
-        "method": {
-          "const": "stop_minus_duration"
-        },
-        "error_ms": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 0
-        }
-      }
+      },
+      "description": "视频段；第一期只有一段"
     },
     "gaps": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
+        "description": "录制缺口",
         "required": [
           "segment",
           "start_wall_ms",
@@ -379,41 +476,49 @@
               "integer",
               "null"
             ],
-            "minimum": 0
+            "minimum": 0,
+            "description": "所在段下标"
           },
           "start_wall_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "缺口开始墙钟"
           },
           "end_wall_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "缺口结束墙钟"
           },
           "video_start_ms": {
             "type": [
               "integer",
               "null"
             ],
-            "minimum": 0
+            "minimum": 0,
+            "description": "缺口在视频里的起点；不在段内为 null"
           },
           "video_end_ms": {
             "type": [
               "integer",
               "null"
             ],
-            "minimum": 0
+            "minimum": 0,
+            "description": "缺口在视频里的终点；不在段内为 null"
           },
           "reason": {
-            "type": "string"
+            "type": "string",
+            "description": "原因（已脱敏）"
           }
         }
-      }
+      },
+      "description": "录制缺口（录制中断等）"
     },
     "occlusions": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
+        "description": "遮挡区间",
         "required": [
           "segment",
           "start_ms",
@@ -424,37 +529,44 @@
         "properties": {
           "segment": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "段下标"
           },
           "start_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "起点（视频毫秒）"
           },
           "end_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "终点（视频毫秒）"
           },
           "kind": {
             "enum": [
               "occluded",
               "not_frontmost",
               "missing"
-            ]
+            ],
+            "description": "遮挡种类：被盖住 / 不在前台 / 窗口不见了"
           },
           "by": {
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "遮挡者（应用名）"
           }
         }
-      }
+      },
+      "description": "窗口被遮挡 / 不在前台的区间"
     },
     "masks": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
+        "description": "打码区域",
         "required": [
           "segment",
           "case",
@@ -466,58 +578,40 @@
         "properties": {
           "segment": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "段下标"
           },
           "case": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "用例下标"
           },
           "step": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "步号"
           },
           "start_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "起点（视频毫秒）"
           },
           "end_ms": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "终点（视频毫秒）"
           },
           "rect_px": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "x",
-              "y",
-              "w",
-              "h"
-            ],
-            "properties": {
-              "x": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "y": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "w": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "h": {
-                "type": "integer",
-                "minimum": 0
-              }
-            }
+            "$ref": "#/definitions/px_rect"
           }
         }
-      }
+      },
+      "description": "视频里的打码区域（secret 输入）"
     },
     "keyframes": {
       "type": "object",
       "additionalProperties": false,
+      "description": "关键帧概况",
       "required": [
         "count",
         "limit",
@@ -529,29 +623,35 @@
       "properties": {
         "count": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "关键帧总数"
         },
         "limit": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "数量上限"
         },
         "scene_threshold": {
-          "type": "number"
+          "type": "number",
+          "description": "场景变化阈值"
         },
         "truncated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "是否因上限被截断"
         },
         "skipped_reason": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "没有抽关键帧的原因"
         },
         "scene": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
+            "description": "场景帧",
             "required": [
               "video_ms",
               "file"
@@ -559,13 +659,16 @@
             "properties": {
               "video_ms": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "视频毫秒"
               },
               "file": {
-                "type": "string"
+                "type": "string",
+                "description": "文件（相对 process/）"
               }
             }
-          }
+          },
+          "description": "没有挂到步骤上的场景变化帧"
         }
       }
     },
@@ -573,11 +676,13 @@
       "type": "array",
       "items": {
         "type": "string"
-      }
+      },
+      "description": "提示（残余风险、视口不一致等）"
     },
     "files": {
       "type": "object",
       "additionalProperties": false,
+      "description": "过程包内的文件名",
       "required": [
         "trace",
         "markdown",
@@ -587,24 +692,26 @@
       ],
       "properties": {
         "trace": {
-          "type": "string"
+          "type": "string",
+          "description": "trace 文件名"
         },
         "markdown": {
-          "type": "string"
+          "type": "string",
+          "description": "markdown 文件名"
         },
         "subtitles": {
-          "type": "string"
+          "type": "string",
+          "description": "字幕文件名"
         },
         "analyze": {
-          "type": "string"
+          "type": "string",
+          "description": "分析说明文件名"
         },
         "keyframes_dir": {
-          "type": "string"
+          "type": "string",
+          "description": "关键帧目录名"
         }
       }
     }
-  },
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "codebaby 过程包 manifest.json（codebaby.process/1）",
-  "description": "过程包清单：运行元信息、录制参数、段、对齐误差、缺口、遮挡、打码区域与关键帧。时间一律为整数毫秒。"
+  }
 }
