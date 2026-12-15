@@ -13,7 +13,7 @@ use super::preflight::{self, PreflightFacts};
 use super::screen::{self, CaptureGeometry, DisplayInfo, OcclusionSampler, WinInfo};
 use super::*;
 use crate::config::Project;
-use crate::engine::ui::Rect;
+use crate::engine::ui::{Rect, SecretPos};
 use crate::engine::web::{WebPage, WindowBounds, WindowFit};
 use crate::report::RunReport;
 use crate::runner::{ArtifactsDir, CaseResult};
@@ -579,8 +579,8 @@ pub struct VideoSession {
     /// 当前 Web 用例的内容区原点（屏幕点）：打码换算按用例取（审查 Minor 6）
     origin: Option<(f64, f64)>,
     secret_values: Vec<String>,
-    /// D14 ②：各用例已登记的 secret 元素（按登记顺序，下标即页面里的标记号）
-    tracked: BTreeMap<String, Vec<Tracked>>,
+    /// D14 ②：各用例已登记的 secret 元素（标记号由页面驱动分配 → 跟踪状态）
+    tracked: BTreeMap<String, BTreeMap<usize, Tracked>>,
     /// D14 ③：打码位置无法界定的原因（有则视频按 mask_failed 删除）
     track_failed: Option<String>,
     notes: Vec<String>,
@@ -795,8 +795,8 @@ impl VideoHandle {
             return None;
         }
         // 录屏期间不模拟视口与设备像素比：模拟设备像素比 1 时，CDP 截图会让窗口闪出一帧缩小的画面，
-        // 输入框跑出打码框（Task 10 修复轮）。失败也不再套模拟（标志先置），只记一条说明
-        page.set_recording_secrets(self.inner().secret_values.clone());
+        // 输入框跑出打码框（Task 10 修复轮）。失败也不再套模拟（标志先置），只记一条说明。
+        // 录屏模式下 fill / select 的 secret 目标由 runner 判定后经 `UiDriver::protect_secret` 加保护（D14 ①）
         if let Err(e) = page.use_native_metrics() {
             self.inner()
                 .notes
@@ -933,11 +933,39 @@ impl VideoHandle {
         s.check_alive(wall_ms);
     }
 
-    /// 登记敏感输入区域（D14）：[该步开始 − 300 ms, 该用例结束 + 300 ms] 在成片里涂黑
-    pub fn secret(&self, key: &str, step: usize, rect_css: Rect, wall_ms: u64) {
+    /// 登记敏感输入区域（D14）：[该步开始 − 300 ms, 该用例结束 + 300 ms] 在成片里涂黑。
+    /// `protected`：页面驱动给这个元素加保护的结果（`UiDriver::protect_secret`，fill / select 同一套标记）。
+    /// Ok(标记号) → 之后每步按标记号重测（D14 ②）；Err → 视同没有保护，视频按 mask_failed 删除（D14 ③）
+    pub fn secret(
+        &self,
+        key: &str,
+        step: usize,
+        rect_css: Rect,
+        wall_ms: u64,
+        protected: Result<usize>,
+    ) {
         let mut s = self.inner();
         if s.state != RecState::Recording {
             return;
+        }
+        match protected {
+            Ok(id) => {
+                s.tracked.entry(key.to_string()).or_default().insert(
+                    id,
+                    Tracked {
+                        step,
+                        rect_css,
+                        last_seen_wall_ms: wall_ms,
+                    },
+                );
+            }
+            Err(e) => {
+                geometry_log(serde_json::json!({
+                    "event": "track_failed", "wall_ms": wall_ms, "case": key, "step": step, "error": format!("{e:#}"),
+                }));
+                s.track_failed
+                    .get_or_insert(format!("第 {step} 步的敏感输入框没能加上保护：{e:#}"));
+            }
         }
         let Some(mut g) = s.geometry else { return };
         if let Some(o) = s.origin {
@@ -949,11 +977,6 @@ impl VideoHandle {
             "content_origin": [g.content_origin_pt.0, g.content_origin_pt.1],
             "rect_px": screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX),
         }));
-        s.tracked.entry(key.to_string()).or_default().push(Tracked {
-            step,
-            rect_css,
-            last_seen_wall_ms: wall_ms,
-        });
         match screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX) {
             Some(rect_px) => {
                 s.masks.push(MaskWall {
@@ -978,47 +1001,56 @@ impl VideoHandle {
         });
     }
 
-    /// D14 ② 位置跟踪：每步结束时重测本用例已登记的 secret 元素（标记号, 视口 CSS 矩形）。
+    /// D14 ② 位置跟踪：每步结束时重测本用例已登记的 secret 元素（标记号 → 位置）。
     /// 位置变了 → 从上一次在旧位置看到它的时刻起，为新位置追加一条打码区域（原有的照旧到用例结束）；
-    /// 重测失败 → 记下原因，写包时按 mask_failed 删除视频（D14 ③）。`None` = 该端不支持跟踪；
-    /// 列表里没有的标记号（元素已不在页面上）不处理
+    /// 已确定不会再绘制（[`SecretPos::Gone`]）→ 不处理；
+    /// 重测失败、驱动没有给出结果（`None`）、或某个已登记的标记号没有出现在结果里 → 位置无法界定，
+    /// 记下原因，写包时按 mask_failed 删除视频（D14 ③）
     pub fn track_secrets(
         &self,
         key: &str,
-        measured: Option<Result<Vec<(usize, Rect)>>>,
+        measured: Option<Result<Vec<(usize, SecretPos)>>>,
         wall_ms: u64,
     ) {
         let mut s = self.inner();
         if s.state != RecState::Recording || s.tracked.get(key).is_none_or(|t| t.is_empty()) {
             return;
         }
-        let list = match measured {
-            None => return,
-            Some(Ok(list)) => {
-                geometry_log(serde_json::json!({
-                    "event": "track", "wall_ms": wall_ms, "case": key,
-                    "rects_css": list.iter().map(|(id, r)| serde_json::json!([id, r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
-                }));
-                list
-            }
-            Some(Err(e)) => {
-                geometry_log(serde_json::json!({
-                    "event": "track_failed", "wall_ms": wall_ms, "case": key, "error": format!("{e:#}"),
-                }));
-                if s.track_failed.is_none() {
-                    s.track_failed = Some(format!("重测敏感输入框位置失败：{e:#}"));
-                }
-                return;
-            }
+        let fail = |s: &mut VideoSession, why: String| {
+            geometry_log(serde_json::json!({
+                "event": "track_failed", "wall_ms": wall_ms, "case": key, "error": why,
+            }));
+            s.track_failed
+                .get_or_insert(format!("重测敏感输入框位置失败：{why}"));
         };
+        let list: BTreeMap<usize, SecretPos> = match measured {
+            None => return fail(&mut s, "页面没有返回已登记输入框的位置".into()),
+            Some(Err(e)) => return fail(&mut s, format!("{e:#}")),
+            Some(Ok(list)) => list.into_iter().collect(),
+        };
+        geometry_log(serde_json::json!({
+            "event": "track", "wall_ms": wall_ms, "case": key,
+            "rects_css": list.iter().map(|(id, p)| match p {
+                SecretPos::At(r) => serde_json::json!([id, r.x, r.y, r.w, r.h]),
+                SecretPos::Gone => serde_json::json!([id, "gone"]),
+            }).collect::<Vec<_>>(),
+        }));
+        let missing: Vec<usize> = s.tracked[key]
+            .keys()
+            .filter(|id| !list.contains_key(id))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return fail(&mut s, format!("找不到已登记的输入框（标记 {missing:?}）"));
+        }
         let Some(mut g) = s.geometry else { return };
         if let Some(o) = s.origin {
             g.content_origin_pt = o;
         }
         let mut added = vec![];
         if let Some(tracked) = s.tracked.get_mut(key) {
-            for (id, rect) in list {
-                let Some(t) = tracked.get_mut(id) else {
+            for (id, t) in tracked.iter_mut() {
+                let SecretPos::At(rect) = list[id] else {
                     continue;
                 };
                 if !same_rect(&t.rect_css, &rect) && rect.w > 0.0 && rect.h > 0.0 {
@@ -2504,6 +2536,7 @@ mod tests {
                 h: 40.0,
             },
             T0 + 3_000,
+            Ok(0),
         );
         h.case_end(KEY_A, T0 + 6_000);
     }
@@ -2749,7 +2782,7 @@ mod tests {
             None
         );
         h.case_begin(KEY_A, T0 + 1_000);
-        h.secret(KEY_A, 2, css(100.0, 200.0), T0 + 3_000);
+        h.secret(KEY_A, 2, css(100.0, 200.0), T0 + 3_000, Ok(0));
     }
 
     fn mask_rows(f: &Fixture) -> Vec<(u64, u64, Value)> {
@@ -2777,11 +2810,15 @@ mod tests {
         }
         let f = fixture(VideoMode::Always, Some("normal"));
         begin_web_a_with_secret(&f.h);
-        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, css(100.0, 200.0))])), T0 + 3_500);
-        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, css(100.0, 260.0))])), T0 + 4_500);
-        // 不认识的标记号（没有登记过）不处理；不支持跟踪的端（None）不处理
-        f.h.track_secrets(KEY_A, Some(Ok(vec![(7, css(500.0, 500.0))])), T0 + 4_600);
-        f.h.track_secrets(KEY_A, None, T0 + 4_700);
+        let at = |x, y| SecretPos::At(css(x, y));
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, at(100.0, 200.0))])), T0 + 3_500);
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, at(100.0, 260.0))])), T0 + 4_500);
+        // 不认识的标记号（本会话没有登记过）不处理
+        f.h.track_secrets(
+            KEY_A,
+            Some(Ok(vec![(0, at(100.0, 260.0)), (7, at(500.0, 500.0))])),
+            T0 + 4_600,
+        );
         f.h.case_end(KEY_A, T0 + 6_000);
         let mut results = mixed_results();
         finish(&f, &mut results, true, false);
@@ -2837,6 +2874,133 @@ mod tests {
             notices.iter().any(|n| n.contains("已删除视频")),
             "{notices:?}"
         );
+    }
+
+    /// 视频按 mask_failed 删除且 notes 写明原因
+    fn assert_mask_failed(f: &Fixture, notices: &[String], why: &str) {
+        let m = f.manifest();
+        assert_eq!(
+            m["video"]["removed_reason"], "mask_failed",
+            "{}",
+            m["video"]
+        );
+        assert!(m["video"]["file"].is_null());
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(!f.pkg().join(RAW_FILE).exists());
+        assert!(m["notes"].to_string().contains(why), "{}", m["notes"]);
+        assert!(
+            notices.iter().any(|n| n.contains("已删除视频")),
+            "{notices:?}"
+        );
+    }
+
+    /// D14 ①③：页面驱动没能给 secret 输入框加上保护（含读回的计算样式不是 disc）→ 视同没有保护，
+    /// 视频按 mask_failed 删除；对照：保护成功的同一流程保留视频
+    #[cfg(unix)]
+    #[test]
+    fn failed_protection_deletes_video_as_mask_failed() {
+        if !fake_ready() {
+            return;
+        }
+        for ok in [true, false] {
+            let f = fixture(VideoMode::Always, Some("normal"));
+            assert_eq!(
+                f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            let protected = if ok {
+                Ok(0)
+            } else {
+                Err(anyhow!("没能让输入框按圆点显示"))
+            };
+            f.h.secret(KEY_A, 2, css(100.0, 200.0), T0 + 3_000, protected);
+            f.h.track_secrets(
+                KEY_A,
+                ok.then(|| Ok(vec![(0, SecretPos::At(css(100.0, 200.0)))])),
+                T0 + 3_500,
+            );
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let mut results = mixed_results();
+            let notices = finish(&f, &mut results, true, false);
+            if ok {
+                assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+                assert_eq!(mask_rows(&f).len(), 1);
+            } else {
+                assert_mask_failed(&f, &notices, "没能让输入框按圆点显示");
+            }
+        }
+    }
+
+    /// D14 ③：已登记的输入框找不到（不在测量结果里），或驱动没有给出测量结果 → mask_failed，不当作「已离开页面」跳过
+    #[cfg(unix)]
+    #[test]
+    fn missing_secret_measurement_deletes_video_as_mask_failed() {
+        if !fake_ready() {
+            return;
+        }
+        type Measured = Option<Result<Vec<(usize, SecretPos)>>>;
+        let cases: [(Measured, &str); 2] = [
+            (
+                Some(Ok(vec![(1, SecretPos::At(css(100.0, 200.0)))])),
+                "找不到已登记的输入框",
+            ),
+            (None, "页面没有返回"),
+        ];
+        for (measured, why) in cases {
+            let f = fixture(VideoMode::Always, Some("normal"));
+            begin_web_a_with_secret(&f.h);
+            f.h.track_secrets(KEY_A, measured, T0 + 4_000);
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let mut results = mixed_results();
+            let notices = finish(&f, &mut results, true, false);
+            assert_mask_failed(&f, &notices, why);
+        }
+    }
+
+    /// 审查 I1：标记号由页面驱动分配（不按登记顺序），fill 与 select 共用一套；select 先登记、
+    /// 页面给的标记号不连续时，各自的新位置仍归到各自的步骤。已确定不再绘制（Gone）的不追加、不判失败
+    #[cfg(unix)]
+    #[test]
+    fn select_and_fill_marks_track_their_own_steps() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        assert_eq!(
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        // 第 1 步 select（标记 5），第 2 步 fill（标记 2）
+        f.h.secret(KEY_A, 1, css(100.0, 100.0), T0 + 2_000, Ok(5));
+        f.h.secret(KEY_A, 2, css(100.0, 200.0), T0 + 3_000, Ok(2));
+        let at = |x, y| SecretPos::At(css(x, y));
+        // 两个都下移 50
+        f.h.track_secrets(
+            KEY_A,
+            Some(Ok(vec![(2, at(100.0, 250.0)), (5, at(100.0, 150.0))])),
+            T0 + 4_000,
+        );
+        // fill 的输入框被页面移出文档（Gone），select 不动
+        f.h.track_secrets(
+            KEY_A,
+            Some(Ok(vec![(2, SecretPos::Gone), (5, at(100.0, 150.0))])),
+            T0 + 5_000,
+        );
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+        let mut rows: Vec<(u64, Value)> = mask_rows(&f).into_iter().map(|r| (r.0, r.2)).collect();
+        rows.sort_by_key(|r| (r.0, r.1["y"].as_u64()));
+        let px = |y: u64| serde_json::json!({"x": 94, "y": y, "w": 312, "h": 52});
+        // css y → 输出 y + 100，外扩 6
+        assert_eq!(
+            rows,
+            vec![(1, px(194)), (1, px(244)), (2, px(294)), (2, px(344))]
+        );
+        assert_invariants(&f, &[0]);
     }
 
     /// 没有登记 secret 时重测失败不影响视频
@@ -3799,7 +3963,7 @@ exit 0
             None
         );
         f.h.case_begin(KEY_A, T0 + 1_000);
-        f.h.secret(KEY_A, 1, rect, T0 + 1_500);
+        f.h.secret(KEY_A, 1, rect, T0 + 1_500, Ok(0));
         f.h.case_end(KEY_A, T0 + 2_000);
         let mut shifted = fit();
         shifted.content_origin.1 += 40.0;
@@ -3808,7 +3972,7 @@ exit 0
             None
         );
         f.h.case_begin(KEY_B, T0 + 3_000);
-        f.h.secret(KEY_B, 1, rect, T0 + 3_500);
+        f.h.secret(KEY_B, 1, rect, T0 + 3_500, Ok(0));
         f.h.case_end(KEY_B, T0 + 4_000);
         let (a, b) = {
             let s = f.h.inner();
@@ -3853,7 +4017,7 @@ exit 0
         );
         assert_eq!(f.h.idle_bounds(), None);
         f.h.case_begin(KEY_A, T0 + 1_000);
-        f.h.secret(KEY_A, 2, Rect::default(), T0 + 3_000);
+        f.h.secret(KEY_A, 2, Rect::default(), T0 + 3_000, Ok(0));
         f.h.case_end(KEY_A, T0 + 6_000);
         let notices = finish(&f, &mut results, true, false);
         assert_invariants(&f, &[0]);
@@ -4032,6 +4196,7 @@ exit 0
                 h: 20.0,
             },
             T0 + 2_000,
+            Ok(0),
         );
         let parts = f.h.parts();
         assert!(lock(&ACTIVE)
@@ -4258,6 +4423,7 @@ exit 0
                     h: 20.0,
                 },
                 T0 + 1_500,
+                Ok(0),
             );
         }
         write_mp4(&raw, 5_000);

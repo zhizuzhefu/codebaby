@@ -27,6 +27,15 @@ impl Rect {
     }
 }
 
+/// 录屏位置跟踪（D14 ②）：一个已登记 secret 元素这一次的测量结果
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SecretPos {
+    /// 在页面上：当前的视口矩形（Web：CSS 像素）
+    At(Rect),
+    /// 已确定不会再被绘制：节点已移出文档，或它所在的文档 / 标签页已被替换、关闭
+    Gone,
+}
+
 /// 找到的一个元素（驱动按需填写；handle 是驱动内部的引用，下一次查找后失效）
 #[derive(Debug, Clone, Default)]
 pub struct Element {
@@ -129,9 +138,14 @@ pub trait UiDriver {
     /// 动作之后等界面稳定（页面跳转加载完成 / 动画结束），最多等 timeout
     fn settle(&mut self, timeout: Duration);
     fn screenshot(&mut self) -> Result<Shot>;
-    /// 录屏位置跟踪（D14 ②）：已标记的 secret 输入框当前在视口里的矩形（标记号, 视口 CSS 矩形）；
-    /// 没有标记或该端不支持时为 None
-    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, Rect)>>> {
+    /// 录屏打码（D14 ①②）：登记一个 secret 目标元素（fill / select 共用），返回驱动分配的标记号。
+    /// `dots` 为真（fill）时还要让元素按圆点绘制文字，并读回确认已生效。
+    /// 失败（含不在录屏模式、该端不支持、确认不了已生效）返回 Err，调用方按「没有保护」处理
+    fn protect_secret(&mut self, _el: &Element, _dots: bool) -> Result<usize> {
+        anyhow::bail!("{} 用例不支持录屏打码保护", self.kind().label())
+    }
+    /// 录屏位置跟踪（D14 ②）：每个已登记 secret 元素（标记号）的当前位置；没有登记时为 None
+    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, SecretPos)>>> {
         None
     }
     /// 屏幕文字识别（OCR）用的截图：驱动需要先同步窗口位置之类时覆盖，缺省就是普通截图

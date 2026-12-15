@@ -1518,15 +1518,17 @@ impl Runner {
                             Err(e) => return wait_err(e),
                         };
                         let value = step.value.clone().unwrap_or_default();
-                        // D14：密码框或填入值含 secret 变量值时登记视频打码区域（先于填写，填到一半失败也已登记）
+                        // D14：secret 目标先加保护（fill 按圆点显示）并登记视频打码区域，再填写 / 选择；
+                        // fill 与 select 用同一个判定、同一套由页面驱动分配的标记号
                         if let (UiKind::Web, Some(v)) = (kind, &opts.video) {
-                            let has_secret = self
-                                .ctx
-                                .secret_values
-                                .iter()
-                                .any(|sv| !sv.is_empty() && value.contains(sv.as_str()));
-                            if el.secret || has_secret {
-                                v.secret(&ev.dir, n, el.rect, step_wall_ms);
+                            if let Some(dots) = secret_protection(
+                                action,
+                                el.secret,
+                                &value,
+                                &self.ctx.secret_values,
+                            ) {
+                                let protected = d.protect_secret(&el, dots);
+                                v.secret(&ev.dir, n, el.rect, step_wall_ms, protected);
                             }
                         }
                         let mark = Mark {
@@ -2480,6 +2482,20 @@ fn describe_into(steps: &[UiStep], vars: &Vars, kind: UiKind, depth: usize, out:
     }
 }
 
+/// 录屏打码（D14）：fill / select 的目标是密码框，或填入 / 选择的值含任一 secret 变量值时要加保护。
+/// 返回 Some(是否按圆点显示)：fill 为真；select 的选中项不是文本输入，只跟踪位置。不是 secret 目标为 None
+fn secret_protection(
+    action: UiAction,
+    el_secret: bool,
+    value: &str,
+    secrets: &[String],
+) -> Option<bool> {
+    let has_secret = secrets
+        .iter()
+        .any(|s| !s.is_empty() && value.contains(s.as_str()));
+    (el_secret || has_secret).then_some(action == UiAction::Fill)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2581,6 +2597,26 @@ mod tests {
         assert_eq!(out.within.as_deref(), Some("任务 数学周练"));
         assert_eq!(out.name.as_deref(), Some("催收"));
         assert!(l.texts().iter().any(|t| t.contains("{{task}}")));
+    }
+
+    /// 审查 I1：fill 与 select 用同一个判定（密码框，或值含任一非空 secret 值）；fill 要求按圆点显示，
+    /// select 只跟踪位置；不是 secret 目标时不加保护
+    #[test]
+    fn fill_and_select_share_one_secret_condition() {
+        let secrets = vec!["PIN-424242".to_string(), String::new()];
+        for (action, dots) in [(UiAction::Fill, true), (UiAction::Select, false)] {
+            assert_eq!(
+                secret_protection(action, false, "x PIN-424242 y", &secrets),
+                Some(dots)
+            );
+            assert_eq!(
+                secret_protection(action, true, "plain", &secrets),
+                Some(dots)
+            );
+            assert_eq!(secret_protection(action, false, "plain", &secrets), None);
+            // 空 secret 值不算命中
+            assert_eq!(secret_protection(action, false, "", &secrets), None);
+        }
     }
 
     struct ClipStub {

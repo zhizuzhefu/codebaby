@@ -6,7 +6,9 @@
 //! - 一路记下控制台、网络请求与主文档的 HTTP 状态，失败时连同页面结构一起留作现场
 pub use super::cdp::find_browser;
 use super::cdp::{Browser, Event};
-use super::ui::{Actionable, Artifact, Element, PageInfo, Rect, ScrollTick, Shot, UiDriver};
+use super::ui::{
+    Actionable, Artifact, Element, PageInfo, Rect, ScrollTick, SecretPos, Shot, UiDriver,
+};
 use crate::config::Locator;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -17,6 +19,25 @@ use std::time::{Duration, Instant};
 /// 单条命令的等待上限（页面卡死时不至于一直挂着）
 const CALL: Duration = Duration::from_secs(30);
 const GROUP: &str = "rb";
+/// 录屏时登记的 secret 元素句柄所在的对象组：整个用例期间不释放（查找用的 GROUP 每次查找都会释放）
+const SECRET_GROUP: &str = "rb-secret";
+
+/// 录屏时登记的一个 secret 元素（D14 ①②）：按登记时拿到的元素对象重测，不靠文档级查询，
+/// 所以 Shadow DOM 里的元素也测得到
+#[derive(Debug, Clone)]
+struct SecretHandle {
+    /// 元素本身的远程对象（[`SECRET_GROUP`]）
+    object: String,
+    /// 元素所在标签页的 session 与 targetId
+    session: String,
+    target: String,
+    /// 登记时主文档的 loaderId：句柄失效时据此确认文档已被替换
+    loader: String,
+    /// 要求按圆点显示（fill）；select 只跟踪位置
+    dots: bool,
+    /// 在 iframe 里：坐标无法换算到窗口，位置无法跟踪
+    in_frame: bool,
+}
 
 struct PageTab {
     id: String,
@@ -83,27 +104,6 @@ fn screenshot_params() -> Value {
     json!({ "format": "png" })
 }
 
-/// 填写输入框的操作顺序（D14 ①）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FillOp {
-    /// 给元素加 secret 标记并设 `-webkit-text-security: disc`：明文从一开始就不绘制
-    Protect,
-    /// 聚焦、输入
-    Type,
-}
-
-/// 录屏模式下，目标是密码框或填入值含 secret 时先保护再输入；其余情况（含非录屏模式）只输入
-fn fill_ops(recording: bool, el_secret: bool, value: &str, secrets: &[String]) -> Vec<FillOp> {
-    let has_secret = secrets
-        .iter()
-        .any(|s| !s.is_empty() && value.contains(s.as_str()));
-    if recording && (el_secret || has_secret) {
-        vec![FillOp::Protect, FillOp::Type]
-    } else {
-        vec![FillOp::Type]
-    }
-}
-
 fn shot_scale(native: bool, dpr: Option<f64>) -> f64 {
     match dpr {
         Some(d) if native && d > 0.0 => d,
@@ -159,12 +159,8 @@ pub struct WebPage<'b> {
     native_metrics: bool,
     /// 设备像素比（录屏模式下截图的 `Shot.scale`；第一次截图时读取）
     dpr: Option<f64>,
-    /// 录屏模式下要保护的 secret 值（D14 ①：填入含这些值的输入框先设 `-webkit-text-security`）
-    recording_secrets: Vec<String>,
-    /// 已加保护标记的 secret 输入框个数（标记号 = 登记顺序）
-    secret_marks: usize,
-    /// 有 secret 输入框在 iframe 里（主文档里重测不到，位置无法跟踪）
-    secret_in_frame: bool,
+    /// 录屏模式下登记的 secret 元素（D14 ①②）：下标即标记号，由本页分配，fill / select 共用
+    secrets: Vec<SecretHandle>,
     /// 打开页面的超时（项目 timeoutMs）
     nav_timeout: Duration,
     /// 最近一次查找结果（数组对象），元素 handle 是其中的下标
@@ -234,9 +230,7 @@ impl<'b> WebPage<'b> {
             viewport,
             native_metrics: false,
             dpr: None,
-            recording_secrets: vec![],
-            secret_marks: 0,
-            secret_in_frame: false,
+            secrets: vec![],
             nav_timeout,
             found: None,
             loading: false,
@@ -375,76 +369,83 @@ impl<'b> WebPage<'b> {
         Ok(())
     }
 
-    /// D14 ①：给 secret 输入框加标记与 `-webkit-text-security: disc`（标记号按登记顺序递增）
-    fn protect_secret_input(&mut self, el: &Element) -> Result<()> {
-        let id = self.secret_marks;
-        let top = self.on_found(
-            &with_el(PROTECT_JS),
-            vec![json!(el.handle), json!(id)],
-            false,
+    /// 主文档当前的 loaderId（跨文档跳转后会变）：判断登记的 secret 元素所在文档是否已被替换
+    fn loader_id(&mut self, session: &str) -> Result<String> {
+        let t = self
+            .b
+            .cdp
+            .call(Some(session), "Page.getFrameTree", json!({}), CALL)?;
+        str_of(&t["frameTree"]["frame"], "loaderId")
+    }
+
+    /// 在登记的 secret 元素本身上执行函数（this = 元素）
+    fn on_secret(&mut self, h: &SecretHandle, func: &str, args: Vec<Value>) -> Result<Value> {
+        let args: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
+        let r = self.b.cdp.call(
+            Some(&h.session),
+            "Runtime.callFunctionOn",
+            json!({ "objectId": h.object, "functionDeclaration": func, "arguments": args, "returnByValue": true }),
+            CALL,
         )?;
-        self.secret_marks += 1;
-        if top != Value::Bool(true) {
-            self.secret_in_frame = true;
+        if let Some(e) = r.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
         }
-        Ok(())
+        Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
     }
 
-    /// 聚焦并输入（空值 = 删掉）；日期 / 数字等不接受文本输入的输入框直接设值
-    fn type_value(&mut self, el: &Element, value: &str) -> Result<()> {
-        self.on_found(&with_el(FOCUS_SELECT_JS), vec![json!(el.handle)], false)?;
-        if value.is_empty() {
-            let (m, k, c, code, _) = key_event("Backspace")?;
-            for t in ["rawKeyDown", "keyUp"] {
-                self.call("Input.dispatchKeyEvent", json!({ "type": t, "modifiers": m, "key": k, "code": c, "windowsVirtualKeyCode": code }))?;
+    /// 登记元素的句柄失效时：它所在的标签页已关闭、或主文档已换成另一个文档（跨文档跳转）——
+    /// 能确认这一点才算「不会再被绘制」，否则是测量失败
+    fn secret_document_gone(&mut self, h: &SecretHandle) -> bool {
+        if !self.tabs.iter().any(|t| t.id == h.target && t.alive) {
+            return true;
+        }
+        let session = h.session.clone();
+        matches!(self.loader_id(&session), Ok(l) if l != h.loader)
+    }
+
+    /// D14 ②：重测一个登记的 secret 元素。句柄失效且确认不了文档已被替换时重试一次再报错
+    fn measure_secret(&mut self, i: usize) -> Result<SecretPos> {
+        let h = self.secrets[i].clone();
+        if h.in_frame {
+            bail!("iframe 里的敏感输入框无法换算到窗口坐标，位置无法跟踪");
+        }
+        let mut last = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                // 页面跳转的瞬间执行上下文可能短暂不可用：处理完事件、等一下再测一次
+                let _ = self.b.cdp.pump(Duration::from_millis(100));
+                self.process();
             }
-        } else {
-            self.call("Input.insertText", json!({ "text": value }))?;
+            match self.on_secret(&h, SECRET_MEASURE_JS, vec![json!(h.dots)]) {
+                Ok(v) => {
+                    if v["gone"].as_bool() == Some(true) {
+                        return Ok(SecretPos::Gone);
+                    }
+                    if v["disc"].as_bool() != Some(true) {
+                        bail!("页面去掉了敏感输入框的圆点显示");
+                    }
+                    let n = |k: &str| {
+                        v[k].as_f64()
+                            .ok_or_else(|| anyhow!("重测敏感输入框：页面返回的矩形无效"))
+                    };
+                    return Ok(SecretPos::At(Rect {
+                        x: n("x")?,
+                        y: n("y")?,
+                        w: n("w")?,
+                        h: n("h")?,
+                    }));
+                }
+                Err(e) => {
+                    if self.secret_document_gone(&h) {
+                        return Ok(SecretPos::Gone);
+                    }
+                    last = Some(e);
+                }
+            }
         }
-        // 日期 / 数字等特殊输入框不接受文本输入：直接设值并触发 input / change
-        let now = self.on_found(&with_el(VALUE_JS), vec![json!(el.handle)], false)?;
-        if now.as_str().map(|s| s.trim_end_matches('\n')) != Some(value) {
-            self.on_found(
-                &with_el(SET_VALUE_JS),
-                vec![json!(el.handle), json!(value)],
-                false,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// D14 ②：主文档里已标记 secret 输入框的当前矩形；有标记在 iframe 里时位置无法跟踪，报错
-    fn measure_secret_inputs(&mut self) -> Result<Vec<(usize, Rect)>> {
-        if self.secret_in_frame {
-            bail!("iframe 里的敏感输入框无法在主文档里重测位置");
-        }
-        let v = self.eval(SECRET_RECTS_JS)?;
-        let rows = v
-            .as_array()
-            .ok_or_else(|| anyhow!("重测敏感输入框：页面没有返回列表"))?;
-        rows.iter()
-            .map(|r| {
-                let n = |i: usize| {
-                    r[i].as_f64()
-                        .ok_or_else(|| anyhow!("重测敏感输入框：页面返回的矩形无效"))
-                };
-                Ok((
-                    n(0)? as usize,
-                    Rect {
-                        x: n(1)?,
-                        y: n(2)?,
-                        w: n(3)?,
-                        h: n(4)?,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// 录屏模式下要保护的 secret 值（D14 ①）：填入含这些值的输入框先设 `-webkit-text-security`；
-    /// 只在 [`Self::use_native_metrics`] 之后（录屏模式）生效
-    pub fn set_recording_secrets(&mut self, values: Vec<String>) {
-        self.recording_secrets = values;
+        Err(last
+            .unwrap_or_else(|| anyhow!("未知错误"))
+            .context("重测敏感输入框"))
     }
 
     /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`。
@@ -1963,27 +1964,32 @@ const ACTIONABLE_JS: &str = r#"function(i){ EL
   }); }));
 }"#;
 
-/// D14 ①：标记 secret 输入框（`data-codebaby-secret` = 标记号），并在它所在文档注入一条只作用于该标记的样式，
-/// 文字按圆点绘制；返回是否在顶层文档（iframe 里的无法在主文档重测位置）
-const PROTECT_JS: &str = r#"function(i, id){ EL
-  const el = E(i); el.setAttribute('data-codebaby-secret', String(id));
-  const d = el.ownerDocument;
-  if (!d.getElementById('codebaby-secret-style')) {
-    const s = d.createElement('style'); s.id = 'codebaby-secret-style';
-    s.textContent = '[data-codebaby-secret]{-webkit-text-security:disc !important}';
-    (d.head || d.documentElement).appendChild(s);
-  }
-  return window === window.top;
+/// 取下标为 i 的元素本身（作为远程对象留给 secret 登记用）
+const SECRET_EL_JS: &str = "function(i){ EL return E(i); }";
+
+/// D14 ①：在元素自身上用 CSSOM 设内联 `-webkit-text-security: disc !important`（`dots` 为真时），
+/// 再读回计算样式确认生效。CSSOM 不受 CSP 的 style-src 限制，也不依赖样式表能否匹配到 Shadow DOM 里的元素。
+/// 返回 `{disc, top}`：`top` = 元素在顶层文档（iframe 里的无法换算到窗口坐标）
+const SECRET_PROTECT_JS: &str = r#"function(dots){
+  if (dots) this.style.setProperty('-webkit-text-security', 'disc', 'important');
+  const v = (this.ownerDocument && this.ownerDocument.defaultView) || window;
+  const cs = v.getComputedStyle(this);
+  const disc = (cs.getPropertyValue('-webkit-text-security') || cs.webkitTextSecurity) === 'disc';
+  return { disc, top: v === v.top, connected: this.isConnected };
+}"#;
+
+/// D14 ②：登记的 secret 元素当前的视口矩形；已移出文档为 `{gone: true}`；`disc` = 圆点保护仍然生效（不要求时恒真）
+const SECRET_MEASURE_JS: &str = r#"function(dots){
+  if (!this.isConnected) return { gone: true };
+  const r = this.getBoundingClientRect();
+  const v = (this.ownerDocument && this.ownerDocument.defaultView) || window;
+  const cs = v.getComputedStyle(this);
+  const disc = !dots || (cs.getPropertyValue('-webkit-text-security') || cs.webkitTextSecurity) === 'disc';
+  return { x: r.x, y: r.y, w: r.width, h: r.height, disc };
 }"#;
 
 /// 诊断：页面滚动位置、窗口外框与内容区尺寸（屏幕点）
 const STEP_GEOMETRY_JS: &str = "({scrollX: window.scrollX, scrollY: window.scrollY, screenX: window.screenX, screenY: window.screenY, outerWidth: window.outerWidth, outerHeight: window.outerHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight})";
-
-/// D14 ②：主文档里所有已标记 secret 输入框的当前矩形（视口 CSS px）
-const SECRET_RECTS_JS: &str = r#"Array.from(document.querySelectorAll('[data-codebaby-secret]')).map(e => {
-  const r = e.getBoundingClientRect();
-  return [Number(e.getAttribute('data-codebaby-secret')), r.x, r.y, r.width, r.height];
-})"#;
 
 const FOCUS_SELECT_JS: &str = r#"function(i){ EL
   const el = E(i); el.focus();
@@ -2252,18 +2258,23 @@ impl UiDriver for WebPage<'_> {
             bail!("输入框是只读的");
         }
         self.begin_action();
-        let ops = fill_ops(
-            self.native_metrics,
-            el.secret,
-            value,
-            &self.recording_secrets,
-        );
-        // 按 fill_ops 的顺序执行：录屏模式下先保护（明文不绘制）再输入
-        for op in ops {
-            match op {
-                FillOp::Protect => self.protect_secret_input(el)?,
-                FillOp::Type => self.type_value(el, value)?,
+        self.on_found(&with_el(FOCUS_SELECT_JS), vec![json!(el.handle)], false)?;
+        if value.is_empty() {
+            let (m, k, c, code, _) = key_event("Backspace")?;
+            for t in ["rawKeyDown", "keyUp"] {
+                self.call("Input.dispatchKeyEvent", json!({ "type": t, "modifiers": m, "key": k, "code": c, "windowsVirtualKeyCode": code }))?;
             }
+        } else {
+            self.call("Input.insertText", json!({ "text": value }))?;
+        }
+        // 日期 / 数字等特殊输入框不接受文本输入：直接设值并触发 input / change
+        let now = self.on_found(&with_el(VALUE_JS), vec![json!(el.handle)], false)?;
+        if now.as_str().map(|s| s.trim_end_matches('\n')) != Some(value) {
+            self.on_found(
+                &with_el(SET_VALUE_JS),
+                vec![json!(el.handle), json!(value)],
+                false,
+            )?;
         }
         Ok(())
     }
@@ -2419,7 +2430,46 @@ impl UiDriver for WebPage<'_> {
         self.process();
     }
 
-    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, Rect)>>> {
+    fn protect_secret(&mut self, el: &Element, dots: bool) -> Result<usize> {
+        // 非录屏模式不碰页面（行为与不录屏时逐字相同）
+        if !self.native_metrics {
+            bail!("不在录屏模式");
+        }
+        if el.visual {
+            bail!("按屏幕文字（ocr）定位的输入框没有页面节点，无法按圆点显示、也无法跟踪位置");
+        }
+        let arr = self
+            .found
+            .clone()
+            .ok_or_else(|| anyhow!("元素已失效，需要重新查找"))?;
+        let r = self.call(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": arr, "functionDeclaration": with_el(SECRET_EL_JS), "arguments": [{ "value": el.handle }], "objectGroup": SECRET_GROUP, "returnByValue": false }),
+        )?;
+        if let Some(e) = r.get("exceptionDetails") {
+            bail!("页面脚本出错：{}", exception_text(e));
+        }
+        let object = str_of(&r["result"], "objectId").context("取不到输入框节点")?;
+        let session = self.session.clone();
+        let loader = self.loader_id(&session)?;
+        let mut h = SecretHandle {
+            object,
+            session,
+            target: self.target.clone(),
+            loader,
+            dots,
+            in_frame: false,
+        };
+        let v = self.on_secret(&h, SECRET_PROTECT_JS, vec![json!(dots)])?;
+        if dots && v["disc"].as_bool() != Some(true) {
+            bail!("没能让输入框按圆点显示（读回的计算样式不是 disc）");
+        }
+        h.in_frame = v["top"].as_bool() != Some(true);
+        self.secrets.push(h);
+        Ok(self.secrets.len() - 1)
+    }
+
+    fn secret_rects(&mut self) -> Option<Result<Vec<(usize, SecretPos)>>> {
         if self.native_metrics && std::env::var_os("CODEBABY_VIDEO_GEOMETRY_LOG").is_some() {
             // 诊断：每步记一次页面滚动位置与窗口几何（只在设了几何日志时多一次页面求值）
             let v = self.eval(STEP_GEOMETRY_JS).unwrap_or(Value::Null);
@@ -2427,7 +2477,14 @@ impl UiDriver for WebPage<'_> {
                 "event": "step", "wall_ms": crate::history::now_ms(), "page": v,
             }));
         }
-        (self.native_metrics && self.secret_marks > 0).then(|| self.measure_secret_inputs())
+        if self.secrets.is_empty() {
+            return None;
+        }
+        Some(
+            (0..self.secrets.len())
+                .map(|i| Ok((i, self.measure_secret(i)?)))
+                .collect(),
+        )
     }
 
     fn screenshot(&mut self) -> Result<Shot> {
@@ -3031,24 +3088,249 @@ mod tests {
         assert_eq!(metrics_override((1280, 800), true), None);
     }
 
-    /// D14 ①：录屏模式下，目标是密码框或填入值含 secret 时先保护（设 -webkit-text-security）再输入；
-    /// 非录屏模式、或值里没有 secret（含空 secret 值）时只输入
+    /// 无头 Chrome（不碰屏幕）；本机没有 Chrome 时跳过
+    fn headless_browser() -> Option<crate::engine::cdp::Browser> {
+        use crate::engine::cdp::Browser;
+        use crate::engine::proxy::ProxyPolicy;
+        let Ok(path) = find_browser(None) else {
+            eprintln!("跳过：没有找到 Chrome");
+            return None;
+        };
+        Some(
+            Browser::launch(&path, &ProxyPolicy::Off, false, Duration::from_secs(30))
+                .expect("启动无头 Chrome"),
+        )
+    }
+
+    /// 测试页三种形态：输入框直接在文档里、在 open Shadow DOM 里、页面带严格 CSP（style-src 只放行带 nonce 的样式）
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Shape {
+        Plain,
+        Shadow,
+        Csp,
+    }
+
+    /// 黄底橙字的大号文本框 #pin（光标透明、无外框，截图只随文字变）与一个下拉框 #sel
+    fn secret_page(shape: Shape) -> String {
+        let css = "input,select{position:absolute;left:20px;font:32px monospace;color:#ff8000;background:#ffff00;caret-color:transparent;border:0;outline:none;width:420px;height:60px;padding:0 10px}#pin{top:20px}#sel{top:120px}";
+        let fields = "<input id=pin><select id=sel><option>普通</option><option>PIN-424242</option></select>";
+        let html = match shape {
+            Shape::Plain => format!("<html><head><style>{css}</style></head><body>{fields}</body></html>"),
+            Shape::Shadow => format!(
+                "<html><body><div id=host></div><script>document.getElementById('host').attachShadow({{mode:'open'}}).innerHTML = \"<style>{css}</style>{fields}\";</script></body></html>"
+            ),
+            Shape::Csp => format!(
+                "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"style-src 'nonce-t1'\"><style nonce=t1>{css}</style></head><body>{fields}</body></html>"
+            ),
+        };
+        format!(
+            "data:text/html;charset=utf-8,{}",
+            html.replace('%', "%25").replace('#', "%23")
+        )
+    }
+
+    /// 页面里按形态取到元素的表达式
+    fn el_expr(id: &str) -> String {
+        format!("(document.getElementById('host') ? document.getElementById('host').shadowRoot : document).getElementById('{id}')")
+    }
+
+    fn css_id(id: &str) -> Locator {
+        Locator {
+            css: Some(format!("#{id}")),
+            ..Default::default()
+        }
+    }
+
+    fn find_one(page: &mut WebPage, id: &str) -> Element {
+        let mut els = page.find(&css_id(id)).unwrap();
+        assert_eq!(els.len(), 1, "#{id}");
+        els.remove(0)
+    }
+
+    fn text_security(page: &mut WebPage, id: &str) -> String {
+        page.eval(&format!(
+            "getComputedStyle({}).getPropertyValue('-webkit-text-security')",
+            el_expr(id)
+        ))
+        .unwrap()
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+    }
+
+    /// 输入框区域的截图像素（RGB）
+    fn shot_of(page: &mut WebPage, el: &Element) -> Vec<u8> {
+        let shot = page.screenshot().unwrap();
+        let img = image::load_from_memory(&shot.bytes).unwrap().to_rgb8();
+        let k = shot.scale;
+        let (x, y) = ((el.rect.x * k) as u32, (el.rect.y * k) as u32);
+        let (w, h) = ((el.rect.w * k) as u32, (el.rect.h * k) as u32);
+        image::imageops::crop_imm(&img, x, y, w, h)
+            .to_image()
+            .into_raw()
+    }
+
+    /// 橙色文字像素个数（与黄底、白底都区分得开）
+    fn orange_px(rgb: &[u8]) -> usize {
+        rgb.chunks(3)
+            .filter(|p| p[0] > 200 && (90..=190).contains(&p[1]) && p[2] < 90)
+            .count()
+    }
+
+    const PIN: &str = "PIN-424242";
+    const DUMMY: &str = "QXZ-919191";
+
+    /// 审查 C1 / I2：三种页面上，录屏模式填写 secret 后计算样式为 disc，截图里输入框区域与填入内容无关
+    /// （填 PIN 与填等长的另一串，像素完全相同）——明文没有绘制；对照：非录屏模式两张截图不同（明文可见，
+    /// 判据确实能看出字形），且页面上没有任何保护痕迹（行为与不录屏时一致）。重测能穿透 Shadow DOM 拿到位置
     #[test]
-    fn fill_protects_before_typing_only_when_recording_a_secret() {
-        use FillOp::{Protect, Type};
-        let secrets = vec!["PIN-424242".to_string(), String::new()];
+    fn recording_protection_hides_plaintext_on_plain_shadow_and_csp_pages() {
+        let Some(mut b) = headless_browser() else {
+            return;
+        };
+        for shape in [Shape::Plain, Shape::Shadow, Shape::Csp] {
+            let url = secret_page(shape);
+            // 非录屏模式（对照）：不加保护、不碰页面，明文按字形绘制
+            let (plain_pin, plain_dummy) = {
+                let mut page = WebPage::open(&mut b, (1280, 800), Duration::from_secs(30)).unwrap();
+                page.goto(&url).unwrap();
+                let styles = page
+                    .eval("document.querySelectorAll('style').length")
+                    .unwrap();
+                let el = find_one(&mut page, "pin");
+                let err = page.protect_secret(&el, true).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("不在录屏模式"),
+                    "{shape:?} {err:#}"
+                );
+                assert!(page.secret_rects().is_none(), "{shape:?}");
+                page.fill(&el, PIN).unwrap();
+                assert_eq!(text_security(&mut page, "pin"), "none", "{shape:?}");
+                assert_eq!(
+                    page.eval(&format!("{}.getAttribute('style')", el_expr("pin")))
+                        .unwrap(),
+                    Value::Null,
+                    "{shape:?}"
+                );
+                assert_eq!(
+                    page.eval("document.querySelectorAll('style').length")
+                        .unwrap(),
+                    styles,
+                    "{shape:?}"
+                );
+                let a = shot_of(&mut page, &el);
+                let el = find_one(&mut page, "pin");
+                page.fill(&el, DUMMY).unwrap();
+                (a, shot_of(&mut page, &el))
+            };
+            assert!(orange_px(&plain_pin) > 200, "{shape:?}：截图里应有橙色文字");
+            assert_ne!(
+                plain_pin, plain_dummy,
+                "{shape:?}：明文时截图随内容变化（判据有效）"
+            );
+
+            // 录屏模式：先保护再填写
+            let mut page = WebPage::open(&mut b, (1280, 800), Duration::from_secs(30)).unwrap();
+            page.goto(&url).unwrap();
+            page.use_native_metrics().unwrap();
+            if shape != Shape::Plain {
+                // 肯定对照：旧做法（文档级注入 <style>）在这两种页面上不生效
+                let old = page
+                    .eval(&format!(
+                        "(() => {{ const s = document.createElement('style'); s.textContent = '#pin{{-webkit-text-security:disc}}'; document.head.appendChild(s); const v = getComputedStyle({}).getPropertyValue('-webkit-text-security'); s.remove(); return v; }})()",
+                        el_expr("pin")
+                    ))
+                    .unwrap();
+                assert_eq!(old, json!("none"), "{shape:?}：文档级样式本应进不去");
+            }
+            let el = find_one(&mut page, "pin");
+            assert_eq!(page.protect_secret(&el, true).unwrap(), 0, "{shape:?}");
+            page.fill(&el, PIN).unwrap();
+            assert_eq!(text_security(&mut page, "pin"), "disc", "{shape:?}");
+            let rec_pin = shot_of(&mut page, &el);
+            let el = find_one(&mut page, "pin");
+            page.fill(&el, DUMMY).unwrap();
+            let rec_dummy = shot_of(&mut page, &el);
+            assert!(
+                orange_px(&rec_pin) > 50,
+                "{shape:?}：圆点应可见（截图确实拍到了输入框内容）"
+            );
+            assert_eq!(
+                rec_pin, rec_dummy,
+                "{shape:?}：录屏模式截图不随内容变化（明文没有绘制）"
+            );
+            assert_ne!(rec_pin, plain_pin, "{shape:?}");
+            // select 同一套标记：只跟踪位置，不改样式
+            let sel = find_one(&mut page, "sel");
+            assert_eq!(page.protect_secret(&sel, false).unwrap(), 1, "{shape:?}");
+            assert_eq!(text_security(&mut page, "sel"), "none", "{shape:?}");
+            let rects = page.secret_rects().unwrap().unwrap();
+            assert_eq!(rects.len(), 2, "{shape:?}");
+            for ((id, pos), want) in rects.into_iter().zip([el.rect, sel.rect]) {
+                let SecretPos::At(r) = pos else {
+                    panic!("{shape:?} #{id}: {pos:?}")
+                };
+                assert!(
+                    (r.x - want.x).abs() < 1.0 && (r.y - want.y).abs() < 1.0,
+                    "{shape:?} #{id}: {r:?} vs {want:?}"
+                );
+            }
+        }
+    }
+
+    /// D14 ②③（审查 C1 / m4）：节点移出文档或填写后跳转 → Gone（不判失败）；页面去掉了圆点保护 → 重测报错；
+    /// 页面让 CSSOM 写入失效（模拟保护失败）→ 登记报错（调用方按 mask_failed 处理）
+    #[test]
+    fn secret_tracking_distinguishes_gone_from_lost_protection() {
+        let Some(mut b) = headless_browser() else {
+            return;
+        };
+        let url = secret_page(Shape::Plain);
+        let mut page = WebPage::open(&mut b, (1280, 800), Duration::from_secs(30)).unwrap();
+        page.goto(&url).unwrap();
+        page.use_native_metrics().unwrap();
+        let el = find_one(&mut page, "pin");
+        page.protect_secret(&el, true).unwrap();
+        page.fill(&el, PIN).unwrap();
+        // 页面脚本去掉了保护：重测报错
+        page.eval(&format!(
+            "{}.style.removeProperty('-webkit-text-security')",
+            el_expr("pin")
+        ))
+        .unwrap();
+        let err = page.secret_rects().unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("圆点"), "{err:#}");
+        // 节点移出文档：Gone
+        page.eval(&format!(
+            "{}.style.setProperty('-webkit-text-security','disc','important'); {}.remove()",
+            el_expr("pin"),
+            el_expr("pin")
+        ))
+        .unwrap();
         assert_eq!(
-            fill_ops(true, false, "x PIN-424242 y", &secrets),
-            vec![Protect, Type]
+            page.secret_rects().unwrap().unwrap(),
+            vec![(0, SecretPos::Gone)]
         );
+
+        // 填写后跳转到另一个文档：句柄失效但能确认文档已替换 → Gone
+        page.goto(&url).unwrap();
+        let el = find_one(&mut page, "pin");
+        assert_eq!(page.protect_secret(&el, true).unwrap(), 1);
+        page.fill(&el, PIN).unwrap();
+        page.goto(&secret_page(Shape::Csp)).unwrap();
         assert_eq!(
-            fill_ops(true, true, "anything", &secrets),
-            vec![Protect, Type]
+            page.secret_rects().unwrap().unwrap(),
+            vec![(0, SecretPos::Gone), (1, SecretPos::Gone)]
         );
-        assert_eq!(fill_ops(true, false, "plain", &secrets), vec![Type]);
-        assert_eq!(fill_ops(false, false, "PIN-424242", &secrets), vec![Type]);
-        assert_eq!(fill_ops(false, true, "PIN-424242", &secrets), vec![Type]);
-        assert_eq!(fill_ops(true, false, "", &secrets), vec![Type]);
+
+        // 模拟保护失败：页面让 CSSOM 写入失效，读回的计算样式不是 disc → 登记报错，不分配标记号
+        page.goto(&url).unwrap();
+        page.eval("CSSStyleDeclaration.prototype.setProperty = function(){}")
+            .unwrap();
+        let el = find_one(&mut page, "pin");
+        let err = page.protect_secret(&el, true).unwrap_err();
+        assert!(format!("{err:#}").contains("圆点"), "{err:#}");
+        assert_eq!(page.secrets.len(), 2);
     }
 
     /// 截图请求参数：两种模式相同、逐字不变，录屏模式不带任何缩放参数
