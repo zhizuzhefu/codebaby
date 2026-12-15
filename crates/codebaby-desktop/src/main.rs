@@ -112,11 +112,12 @@ fn main() {
             cx.on_action(|_: &Minimize, cx| window_op(cx, |w| w.minimize_window()));
             cx.on_action(|_: &Zoom, cx| window_op(cx, |w| w.zoom_window()));
             cx.on_action(|_: &ToggleFullscreen, cx| window_op(cx, |w| w.toggle_fullscreen()));
-            // 已下载并校验好新版本时，退出就是安装时机：把替换交给独立的更新程序（它等本进程退出后原子替换，失败保留旧版本）
+            // 退出：先收尾正在录的屏，再交给更新程序（见 on_quit）
             cx.on_app_quit(|_| {
-                if let Some(p) = codebaby_core::update_app::read_pending() {
-                    let _ = codebaby_core::update_app::spawn_apply(&p, false, 180);
-                }
+                on_quit(
+                    codebaby_core::video::session::shutdown_active,
+                    apply_pending_update,
+                );
                 async {}
             })
             .detach();
@@ -220,5 +221,53 @@ fn main() {
 fn window_op(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
     if let Some(handle) = cx.active_window() {
         let _ = handle.update(cx, |_, window, _| f(window));
+    }
+}
+
+/// 退出应用时的收尾，按顺序：
+/// 1. 停掉正在录的屏（D11）：与 CLI 中断收尾是同一个入口（`shutdown_active`）。桌面端没有中断回调，
+///    会话在运行线程里也不保证析构；ffmpeg 与本进程同组，不会随本进程退出，不停就作为孤儿继续录屏。
+///    登记过打码区域时删除来不及打码的原始录像，否则改名为成片；不写其他文件。
+/// 2. 已下载并校验好新版本时，退出就是安装时机：把替换交给独立的更新程序
+fn on_quit(stop_video: impl FnOnce(), apply_update: impl FnOnce()) {
+    stop_video();
+    apply_update();
+}
+
+/// 已下载并校验好的新版本交给独立的更新程序（它等本进程退出后原子替换，失败保留旧版本）
+fn apply_pending_update() {
+    if let Some(p) = codebaby_core::update_app::read_pending() {
+        let _ = codebaby_core::update_app::spawn_apply(&p, false, 180);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // 不用 super::*：gpui_kit::* 里的 test 宏会顶替标准库的 #[test]
+    use super::on_quit;
+    use std::cell::RefCell;
+
+    /// 最终审查 I4：退出应用先停正在录的屏，再交给更新程序。
+    /// 桌面端没有中断回调，运行线程里的会话也不保证析构；不停的话同组的 ffmpeg 不随本进程退出，作为孤儿继续录屏
+    #[test]
+    fn quit_stops_recording_before_handing_over_update() {
+        let calls = RefCell::new(Vec::new());
+        on_quit(
+            || calls.borrow_mut().push("video"),
+            || calls.borrow_mut().push("update"),
+        );
+        assert_eq!(*calls.borrow(), ["video", "update"]);
+    }
+
+    /// 接线用的就是 CLI 中断收尾的同一个入口：没有正在录的会话时立即返回，不挡住退出
+    #[test]
+    fn quit_with_real_video_shutdown_and_no_recording_returns_promptly() {
+        let started = std::time::Instant::now();
+        let mut updated = false;
+        on_quit(codebaby_core::video::session::shutdown_active, || {
+            updated = true
+        });
+        assert!(updated);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

@@ -6,7 +6,8 @@
 //! 再 [`VideoHandle::write_package`] 写出 `process/` 过程包（manifest 最后原子写入，作为完整标记）。
 //!
 //! 过程包的任何故障都不改变用例结论与退出码：只记入 `manifest.notes` 与结束提示。
-//! Ctrl-C 时 CLI 在既有中断回调里调用 [`shutdown_active`] 收尾正在录的 ffmpeg（不写其他文件）。
+//! Ctrl-C 时 CLI 在既有中断回调里、退出桌面应用时桌面端在 `on_app_quit` 里调用 [`shutdown_active`]
+//! 收尾正在录的 ffmpeg（不写其他文件）。
 use super::ffmpeg::{self, Encoder, FfmpegProcess, RecordParams};
 use super::package::{self, SegmentClock, TraceInput};
 use super::preflight::{self, PreflightFacts};
@@ -530,7 +531,7 @@ fn unregister(parts: &Arc<Parts>) {
     lock(&ACTIVE).retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(parts)));
 }
 
-/// 中断收尾（CLI 中断回调在退出前调用）：停止正在录的 ffmpeg（D11 顺序）；
+/// 中断收尾（CLI 中断回调、桌面端退出应用时在退出前调用）：停止正在录的 ffmpeg（D11 顺序）；
 /// 本次运行登记过打码区域则删除 `.recording.mp4`（不留未打码的视频），否则改名为 `process.mp4`。不写其他文件
 pub fn shutdown_active() {
     let parts: Vec<Arc<Parts>> = {
