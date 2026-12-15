@@ -664,28 +664,15 @@ pub fn redact_events(
     events
         .iter()
         .map(|e| {
-            let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
+            let mut v = serde_json::to_value(e)
+                .expect("内部不变式：TraceEvent 只含可序列化的基础类型，序列化不会失败");
             redact_value(&mut v, secret_values, secrets);
-            // 打码只改字符串内容，类型不变，反序列化不会失败；万一失败宁可丢弃该事件也不回退到未打码的原值
-            serde_json::from_value(v).ok()
+            // 打码只改字符串内容、不改结构与类型，反序列化回 TraceEvent 不会失败；
+            // 若失败说明该不变式被破坏——此时宁可 panic 也不回退到未打码的原值或用占位事件顶替
+            serde_json::from_value(v)
+                .expect("内部不变式：打码只替换字符串内容，反序列化回 TraceEvent 不会失败")
         })
-        .map(|e| e.unwrap_or_else(redaction_failed_placeholder))
         .collect()
-}
-
-fn redaction_failed_placeholder() -> TraceEvent {
-    TraceEvent::Run {
-        seq: 0,
-        format: FORMAT.into(),
-        run_id: String::new(),
-        codebaby_version: String::new(),
-        env: String::new(),
-        command: String::new(),
-        source: String::new(),
-        started_wall_ms: 0,
-        finished_wall_ms: 0,
-        cancelled: false,
-    }
 }
 
 /// manifest 里会进 md 的字符串逐个打码
