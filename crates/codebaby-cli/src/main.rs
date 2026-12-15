@@ -964,10 +964,13 @@ fn print_suggestions(status: &str, body: &str, is_bad: bool, exit_code: Option<u
 
 /// 执行用例的命令（run / workflow / verify / send）接住 Ctrl-C、SIGTERM、SIGHUP：
 /// 先取消运行（exec 命令在自己的进程组里收不到终端的 Ctrl-C，由引擎结束整个进程组），
-/// 2 秒内没收尾就直接以 128 + 信号号退出；再按一次 Ctrl-C 立即退出；启动时已被忽略的信号不接管
+/// 2 秒内没收尾就直接以 128 + 信号号退出；再按一次 Ctrl-C 立即退出；启动时已被忽略的信号不接管。
+/// 直接退出前先收尾正在录的屏（D11）：ffmpeg 与 codebaby 同组，只对 codebaby 发的信号它收不到，
+/// 不停掉就会成为继续录屏的孤儿进程；登记过打码区域时删除未打码的录像
 pub(crate) fn interrupt_cancel() -> Option<runner::CancelToken> {
     codebaby_core::interrupt::install(|code| {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        codebaby_core::video::session::shutdown_active();
         std::process::exit(code.into());
     })
 }
