@@ -790,24 +790,25 @@ impl Browser {
             let Some(id) = info["targetId"].as_str() else {
                 continue;
             };
-            let w = self.cdp.call(
+            // 目标可能在枚举后刚好关闭：单个失败不影响其余窗口
+            let Ok(w) = self.cdp.call(
                 None,
                 "Browser.getWindowForTarget",
                 json!({ "targetId": id }),
                 t,
-            )?;
+            ) else {
+                continue;
+            };
             let Some(win) = w["windowId"].as_i64() else {
                 continue;
             };
-            self.cdp.call(
+            let _ = self.cdp.call(
                 None,
                 "Browser.setWindowBounds",
-                json!({ "windowId": win, "bounds": {
-                    "windowState": "normal",
-                    "left": bounds.left, "top": bounds.top,
-                    "width": bounds.width, "height": bounds.height } }),
+                json!({ "windowId": win, "bounds": super::web::window_rect(
+                    (bounds.left, bounds.top), bounds.width as f64, bounds.height as f64) }),
                 t,
-            )?;
+            );
         }
         Ok(())
     }

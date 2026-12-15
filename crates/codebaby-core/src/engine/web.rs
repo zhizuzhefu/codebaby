@@ -78,6 +78,11 @@ pub fn content_origin(m: &ContentMetrics) -> (f64, f64) {
     )
 }
 
+/// `Browser.setWindowBounds` 的 bounds 参数（恢复为 normal 状态并给出位置与尺寸）
+pub(super) fn window_rect(origin: (i32, i32), w: f64, h: f64) -> Value {
+    json!({ "windowState": "normal", "left": origin.0, "top": origin.1, "width": w.round() as i64, "height": h.round() as i64 })
+}
+
 /// `fit_window` 的结果
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowFit {
@@ -203,10 +208,7 @@ impl<'b> WebPage<'b> {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        page.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": viewport.0, "height": viewport.1, "deviceScaleFactor": 1, "mobile": false }),
-        )?;
+        page.apply_viewport()?;
         page.b.cdp.call(
             None,
             "Target.setDiscoverTargets",
@@ -296,21 +298,52 @@ impl<'b> WebPage<'b> {
         }
     }
 
-    /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`
+    /// 套上项目视口模拟（与 `open` 一致）
+    fn apply_viewport(&mut self) -> Result<()> {
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
+        )?;
+        Ok(())
+    }
+
+    /// 把窗口放到 `origin`，内容区（清除视口模拟后的 `innerWidth/innerHeight`）等于 `viewport`。
+    /// 无论成败，返回前都会恢复项目视口模拟，不留「已清除」的脏状态。
     pub fn fit_window(&mut self, viewport: (u32, u32), origin: (i32, i32)) -> Result<WindowFit> {
         let id = self.window_id()?;
-        self.set_window(id, json!({ "windowState": "normal" }))?;
+        self.set_window(
+            id,
+            window_rect(origin, viewport.0 as f64, viewport.1 as f64 + 100.0),
+        )?;
         // 先按近似边框设尺寸，清除模拟后才能量到真实的浏览器边框
-        let rect = |w: f64, h: f64| json!({ "left": origin.0, "top": origin.1, "width": w.round() as i64, "height": h.round() as i64 });
-        let (vw, vh) = (viewport.0 as f64, viewport.1 as f64);
-        self.set_window(id, rect(vw, vh + 100.0))?;
         self.call("Emulation.clearDeviceMetricsOverride", json!({}))?;
+        let fitted = self.fit_cleared(id, viewport, origin);
+        let restored = self.apply_viewport();
+        let (m, ow, oh) = fitted?;
+        restored?;
+        let window = self.read_window(id)?;
+        let clamped = (window.width as f64) < ow.round() || (window.height as f64) < oh.round();
+        Ok(WindowFit {
+            window,
+            content_origin: content_origin(&m),
+            clamped,
+        })
+    }
+
+    /// `fit_window` 里清除模拟之后的部分：量边框、按实测重设窗口、等 inner 到位
+    fn fit_cleared(
+        &mut self,
+        id: i64,
+        viewport: (u32, u32),
+        origin: (i32, i32),
+    ) -> Result<(ContentMetrics, f64, f64)> {
+        let (vw, vh) = (viewport.0 as f64, viewport.1 as f64);
         let rw = |w: f64, h: f64| (w.round(), h.round());
         let mut want = rw(vw, vh + 100.0);
         let mut m = self.settle(|m| (m.outer_w, m.outer_h) == want)?;
         let mut ow = m.outer_w - m.inner_w + vw;
         let mut oh = m.outer_h - m.inner_h + vh;
-        self.set_window(id, rect(ow, oh))?;
+        self.set_window(id, window_rect(origin, ow, oh))?;
         want = rw(ow, oh);
         m =
             self.settle(|m| (m.outer_w, m.outer_h) == want && (m.inner_w, m.inner_h) == (vw, vh))?;
@@ -318,23 +351,12 @@ impl<'b> WebPage<'b> {
             // 实测边框与估计不同：按这次的量再设一次
             ow = m.outer_w - m.inner_w + vw;
             oh = m.outer_h - m.inner_h + vh;
-            self.set_window(id, rect(ow, oh))?;
+            self.set_window(id, window_rect(origin, ow, oh))?;
             want = rw(ow, oh);
             m = self
                 .settle(|m| (m.outer_w, m.outer_h) == want && (m.inner_w, m.inner_h) == (vw, vh))?;
         }
-        let content_origin = content_origin(&m);
-        self.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
-        )?;
-        let window = self.read_window(id)?;
-        let clamped = (window.width as f64) < ow.round() || (window.height as f64) < oh.round();
-        Ok(WindowFit {
-            window,
-            content_origin,
-            clamped,
-        })
+        Ok((m, ow, oh))
     }
 
     /// 把页面所在窗口带到前台
@@ -360,11 +382,7 @@ impl<'b> WebPage<'b> {
         ] {
             self.call(m, json!({}))?;
         }
-        self.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": self.viewport.0, "height": self.viewport.1, "deviceScaleFactor": 1, "mobile": false }),
-        )?;
-        Ok(())
+        self.apply_viewport()
     }
 
     fn sync_root_frame(&mut self) -> Result<()> {
@@ -2806,6 +2824,19 @@ mod tests {
             .unwrap();
         let m = page.read_metrics().unwrap();
         assert_eq!((m.inner_w, m.inner_h), (800.0, 600.0), "{m:?}");
+        assert!(!fit.clamped, "{fit:?}");
+        let (ox, oy) = fit.content_origin;
+        assert!(ox >= fit.window.left as f64, "{fit:?}");
+        // 内容区在外框内、标签栏 / 地址栏之下
+        assert!(oy > fit.window.top as f64, "{fit:?}");
+        // 内容区原点与实测几何一致：外框宽 - 内容宽 = 两侧边框；顶部偏移 = 外框高 - 内容高 - 边框
+        assert_eq!(content_origin(&m), fit.content_origin, "{m:?} {fit:?}");
+        assert_eq!(
+            fit.content_origin.1 - fit.window.top as f64,
+            m.outer_h - m.inner_h - (m.outer_w - m.inner_w) / 2.0,
+            "{m:?}"
+        );
+        // 说明：fit_window 清除模拟后任一步失败也会恢复项目视口模拟（错误路径需真机故障注入，这里不覆盖）
         let again = page.fit_window((800, 600), (0, 0)).unwrap();
         assert_eq!(fit, again);
         page.bring_to_front().unwrap();
