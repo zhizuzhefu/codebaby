@@ -795,6 +795,37 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// 被取消的运行打码的时限：CLI 中断宽限只有 2 s，来不及就删除视频（`interrupted`）
+const CANCEL_MASK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// 没有成片的各个原因（可同时成立）
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Removal {
+    no_web_cases: bool,
+    not_started: bool,
+    interrupted: bool,
+    incomplete: bool,
+    mask_failed: bool,
+    all_passed: bool,
+}
+
+impl Removal {
+    /// 契约：多个原因同时成立时取优先级最高者
+    /// `no_web_cases` > `not_started` > `interrupted` > `incomplete` > `mask_failed` > `all_passed`
+    fn reason(self) -> Option<RemovedReason> {
+        [
+            (self.no_web_cases, RemovedReason::NoWebCases),
+            (self.not_started, RemovedReason::NotStarted),
+            (self.interrupted, RemovedReason::Interrupted),
+            (self.incomplete, RemovedReason::Incomplete),
+            (self.mask_failed, RemovedReason::MaskFailed),
+            (self.all_passed, RemovedReason::AllPassed),
+        ]
+        .into_iter()
+        .find_map(|(on, r)| on.then_some(r))
+    }
+}
+
 /// 关键帧抽取结果
 struct Keyframes {
     count: usize,
@@ -985,63 +1016,84 @@ impl VideoSession {
         package::to_video_ms(wall_ms, &self.seg_clock()?)
     }
 
-    /// D14 打码 → D16 → 成片；返回 (成片是否存在, 删除 / 没有的原因)
+    /// D16 → D14 打码 → 成片；返回 (成片是否存在, 没有成片的原因)。
+    /// 各原因可能同时成立，按契约优先级取第一个（[`Removal::reason`]）
     fn finish_video(
         &mut self,
         run_passed: bool,
+        cancelled: bool,
         notices: &mut Vec<String>,
     ) -> (bool, Option<RemovedReason>) {
         let video = self.parts.video.clone();
+        let has_masks = !self.masks.is_empty();
+        let no_web_cases = self.web_cases == 0;
+        let not_started = !no_web_cases
+            && (matches!(self.state, RecState::Failed(_))
+                || (self.segment.is_none() && self.stop_error.is_none()));
+        let mut why = Removal {
+            no_web_cases,
+            not_started,
+            // 被取消且登记过打码区域：只要最后没有打好码的成片，就是「来不及打码」
+            interrupted: cancelled && has_masks,
+            all_passed: self.mode == VideoMode::Failed && run_passed,
+            ..Default::default()
+        };
         let raw = self
             .segment
             .as_ref()
             .and_then(|s| s.raw_file.clone())
             .filter(|p| p.exists());
         let Some(raw) = raw else {
-            let reason = if self.web_cases == 0 {
-                RemovedReason::NoWebCases
-            } else if matches!(self.state, RecState::Failed(_))
-                || (self.segment.is_none() && self.stop_error.is_none())
-            {
-                RemovedReason::NotStarted
-            } else {
-                RemovedReason::Incomplete
-            };
-            return (false, Some(reason));
+            why.incomplete = !no_web_cases && !not_started;
+            return (false, why.reason());
         };
-        if self.mode == VideoMode::Failed && run_passed {
+        if why.all_passed {
             let _ = std::fs::remove_file(&raw);
-            return (false, Some(RemovedReason::AllPassed));
+            return (false, why.reason());
         }
-        if self.masks.is_empty() {
+        if !has_masks {
             return match std::fs::rename(&raw, &video) {
                 Ok(()) => (true, None),
                 Err(e) => {
                     let _ = std::fs::remove_file(&raw);
                     self.notes.push(format!("视频改名失败：{e}"));
-                    (false, Some(RemovedReason::Incomplete))
+                    why.incomplete = true;
+                    (false, why.reason())
                 }
             };
         }
-        let masked = self.mask_video(&raw, &video);
+        // 被取消时只在中断宽限内尝试打码，来不及就删除（interrupted）
+        let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
+        let masked = self.mask_video(&raw, &video, timeout);
         let _ = std::fs::remove_file(&raw);
         match masked {
             Ok(()) => (true, None),
             Err(e) => {
                 let _ = std::fs::remove_file(&video);
-                let why = format!("{e:#}");
+                let why_text = format!("{e:#}");
+                let what = if cancelled {
+                    "运行被取消，来不及打码"
+                } else {
+                    why.mask_failed = true;
+                    "视频打码失败"
+                };
                 self.notes.push(format!(
-                    "视频打码失败，已删除视频（不留未打码的成片）：{why}"
+                    "{what}，已删除视频（不留未打码的成片）：{why_text}"
                 ));
                 notices.push(format!(
-                    "视频打码失败，已删除视频（宁可没有视频也不留未打码的成片）：{why}"
+                    "{what}，已删除视频（宁可没有视频也不留未打码的成片）：{why_text}"
                 ));
-                (false, Some(RemovedReason::MaskFailed))
+                (false, why.reason())
             }
         }
     }
 
-    fn mask_video(&self, raw: &Path, video: &Path) -> Result<()> {
+    fn mask_video(
+        &self,
+        raw: &Path,
+        video: &Path,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<()> {
         let (ffmpeg_path, encoder) = self
             .tools
             .clone()
@@ -1062,7 +1114,8 @@ impl VideoSession {
             })
             .collect();
         let args = ffmpeg::mask_args(raw, video, &boxes, encoder, seg.params.fps);
-        let timeout = std::time::Duration::from_millis(60_000 + seg.duration_ms * 3);
+        let timeout = timeout
+            .unwrap_or_else(|| std::time::Duration::from_millis(60_000 + seg.duration_ms * 3));
         ffmpeg::run_to_completion(&ffmpeg_path, &args, timeout)?;
         mp4::duration_ms(video)?;
         Ok(())
@@ -1136,7 +1189,8 @@ impl VideoSession {
             if files.len() >= max {
                 truncated = true;
             }
-            for (f, ms) in files.iter().zip(times) {
+            // 文件名前缀与写进 manifest 的 video_ms 取同一个数（showinfo 的 pts 换算的毫秒）
+            for (f, ms) in files.iter().zip(times.iter().copied()) {
                 let mut name = format!("{ms:08}-scene.jpg");
                 let mut k = 2;
                 while kdir.join(&name).exists() {
@@ -1146,7 +1200,8 @@ impl VideoSession {
                 std::fs::rename(f, kdir.join(&name))?;
                 scene.push((ms, name));
             }
-            for f in outputs("scene") {
+            // 没有对上 showinfo 时间的多余输出（无法确定时间）不保留
+            for f in files.iter().skip(times.len()) {
                 let _ = std::fs::remove_file(f);
             }
         }
@@ -1182,7 +1237,8 @@ impl VideoSession {
         let mut notices = std::mem::take(&mut self.notices);
 
         // 1. 视频：打码 → mode=failed
-        let (video_present, removed_reason) = self.finish_video(run_passed, &mut notices);
+        let (video_present, removed_reason) =
+            self.finish_video(run_passed, cancelled, &mut notices);
 
         // 2. trace（数据源为导出层打码后的报告；所有字符串先打码再截断）
         let masked = crate::mask::mask_for_export(report);
@@ -1462,7 +1518,7 @@ fn removed_text(r: RemovedReason) -> &'static str {
         RemovedReason::Incomplete => "录屏文件不完整，已删除",
         RemovedReason::NotStarted => "录屏没能开始",
         RemovedReason::NoWebCases => "本次运行没有 Web 用例，没有启动录屏",
-        RemovedReason::Interrupted => "运行被中断",
+        RemovedReason::Interrupted => "运行被取消，来不及打码，视频已删除",
     }
 }
 
@@ -1898,6 +1954,83 @@ mod tests {
             "video.file 与 removed_reason 恰有一个为 null：{}",
             m["video"]
         );
+        // 没有成片时 duration_ms 也为 null；有成片时文件存在
+        assert_eq!(
+            m["video"]["file"].is_null(),
+            m["video"]["duration_ms"].is_null(),
+            "{}",
+            m["video"]
+        );
+        if let Some(file) = m["video"]["file"].as_str() {
+            assert!(f.pkg().join(file).is_file());
+        }
+        assert_eq!(trace[0]["run_id"], m["run"]["id"]);
+        // 一致性清单第 3 项：video_ms = wall_ms − 段零点，且落在段内；为 null 时 recorded 为 false
+        for row in &trace[1..] {
+            match row["video_ms"].as_u64() {
+                Some(v) => {
+                    let seg = &m["segments"][row["segment"].as_u64().unwrap() as usize];
+                    let anchor = seg["anchor_wall_ms"].as_u64().unwrap();
+                    assert_eq!(v, row["wall_ms"].as_u64().unwrap() - anchor, "{row}");
+                    assert!(v >= seg["start_ms"].as_u64().unwrap());
+                    assert!(v <= seg["end_ms"].as_u64().unwrap());
+                }
+                None => assert_eq!(row["recorded"], false, "{row}"),
+            }
+        }
+        // 第 7 项：每条打码登记对应一条 masked 的 step 行
+        for mk in m["masks"].as_array().unwrap() {
+            let row = trace_step(
+                &trace,
+                mk["case"].as_u64().unwrap() as usize,
+                mk["step"].as_u64().unwrap() as usize,
+            );
+            assert_eq!(row["masked"], true, "{row}");
+        }
+        // 第 6 项：关键帧文件名格式、步骤帧前缀、场景帧前缀 = scene[].video_ms
+        let name_re = regex::Regex::new(
+            r"^([0-9]{8,})-(c([0-9]+)-s([0-9]+)-(start|end)|scene)(-[0-9]+)?\.jpg$",
+        )
+        .unwrap();
+        let kfiles: Vec<String> = std::fs::read_dir(f.pkg().join(KEYFRAME_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(m["keyframes"]["count"].as_u64(), Some(kfiles.len() as u64));
+        assert!(kfiles.len() <= KEYFRAME_LIMIT);
+        for n in &kfiles {
+            let c = name_re
+                .captures(n)
+                .unwrap_or_else(|| panic!("关键帧文件名不合契约：{n}"));
+            let prefix: u64 = c[1].parse().unwrap();
+            if let (Some(case), Some(step), Some(tag)) = (c.get(3), c.get(4), c.get(5)) {
+                let row = trace_step(
+                    &trace,
+                    case.as_str().parse().unwrap(),
+                    step.as_str().parse().unwrap(),
+                );
+                let v = row["video_ms"].as_u64().unwrap();
+                let want = match tag.as_str() {
+                    "start" => v,
+                    _ => (v + row["duration_ms"].as_u64().unwrap())
+                        .min(m["segments"][0]["end_ms"].as_u64().unwrap()),
+                };
+                assert_eq!(prefix, want, "{n}");
+            }
+        }
+        for sc in m["keyframes"]["scene"].as_array().unwrap() {
+            let file = sc["file"].as_str().unwrap();
+            let name = file.strip_prefix("keyframes/").unwrap();
+            let c = name_re.captures(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(&c[2], "scene");
+            assert_eq!(
+                c[1].parse::<u64>().unwrap(),
+                sc["video_ms"].as_u64().unwrap(),
+                "{file}"
+            );
+            assert!(f.pkg().join(file).is_file());
+        }
         for o in m["occlusions"].as_array().unwrap() {
             if o["kind"] != "occluded" {
                 assert_eq!(o["by"], serde_json::json!([]));
@@ -2120,6 +2253,7 @@ mod tests {
         let m = f.manifest();
         assert_eq!(m["video"]["removed_reason"], "mask_failed");
         assert!(m["video"]["file"].is_null());
+        assert!(m["video"]["duration_ms"].is_null());
         assert!(m["segments"][0]["file"].is_null());
         assert_eq!(m["keyframes"]["count"], 0);
         assert!(
@@ -2212,6 +2346,7 @@ mod tests {
         assert_invariants(&f, &[0]);
         let m = f.manifest();
         assert_eq!(m["video"]["removed_reason"], "not_started");
+        assert!(m["video"]["duration_ms"].is_null());
         assert!(m["segments"].as_array().unwrap().is_empty());
         assert!(m["gaps"][0]["segment"].is_null());
         assert!(
@@ -2253,6 +2388,7 @@ mod tests {
         let m = f.manifest();
         assert_eq!(m["video"]["removed_reason"], "all_passed");
         assert!(m["video"]["file"].is_null());
+        assert!(m["video"]["duration_ms"].is_null());
         assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
         assert_eq!(m["keyframes"]["count"], 0);
         assert!(m["keyframes"]["skipped_reason"].is_string());
@@ -2288,6 +2424,7 @@ mod tests {
         assert_invariants(&f, &[]);
         let m = f.manifest();
         assert_eq!(m["video"]["removed_reason"], "no_web_cases");
+        assert!(m["video"]["duration_ms"].is_null());
         assert!(m["segments"].as_array().unwrap().is_empty());
         assert!(!f.pkg().join(VIDEO_FILE).exists());
         assert!(notices[0].contains("没有 Web 用例"), "{notices:?}");
@@ -2451,6 +2588,100 @@ mod tests {
             "{notices:?}"
         );
         assert!(f.pkg().join(ANALYZE_FILE).is_file());
+    }
+
+    /// 契约：多个 removed_reason 同时成立时取优先级最高者
+    #[test]
+    fn removed_reason_follows_contract_priority() {
+        use RemovedReason::*;
+        let all = Removal {
+            no_web_cases: true,
+            not_started: true,
+            interrupted: true,
+            incomplete: true,
+            mask_failed: true,
+            all_passed: true,
+        };
+        assert_eq!(Removal::default().reason(), None);
+        // 依次去掉最高的那个，下一个接上：完整给出优先级顺序
+        let mut r = all;
+        let mut got = vec![];
+        while let Some(x) = r.reason() {
+            got.push(x);
+            match x {
+                NoWebCases => r.no_web_cases = false,
+                NotStarted => r.not_started = false,
+                Interrupted => r.interrupted = false,
+                Incomplete => r.incomplete = false,
+                MaskFailed => r.mask_failed = false,
+                AllPassed => r.all_passed = false,
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                NoWebCases,
+                NotStarted,
+                Interrupted,
+                Incomplete,
+                MaskFailed,
+                AllPassed
+            ]
+        );
+        // 两两相邻成立时取靠前者
+        let pair = |a: fn(&mut Removal), b: fn(&mut Removal)| {
+            let mut r = Removal::default();
+            a(&mut r);
+            b(&mut r);
+            r.reason()
+        };
+        assert_eq!(
+            pair(|r| r.interrupted = true, |r| r.incomplete = true),
+            Some(Interrupted)
+        );
+        assert_eq!(
+            pair(|r| r.incomplete = true, |r| r.mask_failed = true),
+            Some(Incomplete)
+        );
+        assert_eq!(
+            pair(|r| r.mask_failed = true, |r| r.all_passed = true),
+            Some(MaskFailed)
+        );
+        assert_eq!(
+            pair(|r| r.not_started = true, |r| r.interrupted = true),
+            Some(NotStarted)
+        );
+    }
+
+    /// 被取消且登记过打码区域：宽限内打好码就保留；打码失败（来不及）取 interrupted（高于 mask_failed）
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_run_with_masks_is_interrupted_unless_masked_in_time() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("mask_fail"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        let notices = finish(&f, &mut results, false, true);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "interrupted");
+        assert!(m["video"]["duration_ms"].is_null());
+        assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
+        assert!(
+            notices.iter().any(|n| n.contains("来不及打码")),
+            "{notices:?}"
+        );
+
+        let f = fixture(VideoMode::Always, Some("normal"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, false, true);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE);
+        assert_eq!(m["keyframes"]["count"], 0, "被取消的运行不抽关键帧");
     }
 
     // ───── WebRecorder + Task 4 假 ffmpeg ─────
