@@ -1976,6 +1976,9 @@ const PROTECT_JS: &str = r#"function(i, id){ EL
   return window === window.top;
 }"#;
 
+/// 诊断：页面滚动位置、窗口外框与内容区尺寸（屏幕点）
+const STEP_GEOMETRY_JS: &str = "({scrollX: window.scrollX, scrollY: window.scrollY, screenX: window.screenX, screenY: window.screenY, outerWidth: window.outerWidth, outerHeight: window.outerHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight})";
+
 /// D14 ②：主文档里所有已标记 secret 输入框的当前矩形（视口 CSS px）
 const SECRET_RECTS_JS: &str = r#"Array.from(document.querySelectorAll('[data-codebaby-secret]')).map(e => {
   const r = e.getBoundingClientRect();
@@ -2417,6 +2420,13 @@ impl UiDriver for WebPage<'_> {
     }
 
     fn secret_rects(&mut self) -> Option<Result<Vec<(usize, Rect)>>> {
+        if self.native_metrics && std::env::var_os("CODEBABY_VIDEO_GEOMETRY_LOG").is_some() {
+            // 诊断：每步记一次页面滚动位置与窗口几何（只在设了几何日志时多一次页面求值）
+            let v = self.eval(STEP_GEOMETRY_JS).unwrap_or(Value::Null);
+            crate::video::session::geometry_log(json!({
+                "event": "step", "wall_ms": crate::history::now_ms(), "page": v,
+            }));
+        }
         (self.native_metrics && self.secret_marks > 0).then(|| self.measure_secret_inputs())
     }
 

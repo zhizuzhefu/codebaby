@@ -609,7 +609,7 @@ struct Tracked {
 
 /// 诊断用（真机测试定位打码位移）：设了 `CODEBABY_VIDEO_GEOMETRY_LOG`（文件路径）时，
 /// 把窗口外框、内容区原点、敏感输入框矩形等几何事件按 JSON 行追加到该文件；没设时什么也不做
-fn geometry_log(event: serde_json::Value) {
+pub(crate) fn geometry_log(event: serde_json::Value) {
     let Some(path) = std::env::var_os("CODEBABY_VIDEO_GEOMETRY_LOG") else {
         return;
     };

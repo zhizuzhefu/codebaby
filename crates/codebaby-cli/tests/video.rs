@@ -1134,7 +1134,7 @@ fn real_web_recording_package() {
         leaks.len()
     );
     match (leak_frames.iter().min(), &log_dir) {
-        // 检出泄漏：首个泄漏帧与其前一帧存为 PNG（只有测试页与测试用 PIN），几何日志保留
+        // 检出泄漏：首个泄漏帧与其前一帧缩到 160 宽存为 PNG（只有测试页与测试用 PIN），几何日志保留
         (Some(&first), Some(dir)) => {
             for n in [first.saturating_sub(1), first] {
                 let png = dir.join(format!("leak-{}-frame-{n:04}.png", std::process::id()));
@@ -1143,7 +1143,7 @@ fn real_web_recording_package() {
                     .arg(&video)
                     .args([
                         "-vf",
-                        &format!("select=eq(n\\,{n})"),
+                        &format!("select=eq(n\\,{n}),scale=160:-2"),
                         "-frames:v",
                         "1",
                         "-y",
