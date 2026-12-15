@@ -476,6 +476,88 @@ fn region_stats(px: &[u8], width: usize, r: &Value) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
+/// 逐帧泄漏扫描的结果。只统计没有被遮挡的帧：帧时间（帧号 × 帧长）落在任一 `manifest.occlusions`
+/// 区间内的帧，画面里是遮挡者而不是被测页面，不计入泄漏，单独计数为 `occluded_frames`。
+/// 区间起点前推一个采样周期（`SAMPLE_PERIOD`，250 ms）：遮挡是按周期采样的，区间起点是第一个看到遮挡的样本，
+/// 遮挡者可能在上一个样本之后的任一时刻就已出现（批次 7：第 26 帧 2600 ms 已是遮挡者画面，记录的起点为 2720 ms）；
+/// 止点已含一个周期（screen::merge_samples），不再外扩
+#[derive(Debug, Default)]
+struct LeakScan {
+    frames: u64,
+    occluded_frames: u64,
+    /// 以下都只统计有效（未遮挡）帧
+    max_orange: usize,
+    max_yellow: usize,
+    masked_frames: u64,
+    worst_mask: (f64, f64),
+    leaks: Vec<String>,
+    leak_frames: Vec<u64>,
+}
+
+/// 泄漏判据（有效帧）：任何一帧都没有输入框里的橙色明文；每条打码登记的时间窗内该帧打码矩形近乎纯黑；
+/// 所有打码都生效的时段里黄色输入框不可见。`masks` 为空时只做橙色检查
+fn leak_scan(
+    tools: &RealTools,
+    video: &Path,
+    size: (usize, usize),
+    fps: u64,
+    masks: &[Value],
+    occlusions: &[Value],
+) -> LeakScan {
+    let frame_ms = 1000 / fps.max(1);
+    let ms_of = |m: &Value, k: &str| m[k].as_u64().unwrap_or(0);
+    let lead = codebaby_core::video::SAMPLE_PERIOD.as_millis() as u64;
+    let occluded = |t: u64| {
+        occlusions
+            .iter()
+            .any(|o| t + lead >= ms_of(o, "start_ms") && t <= ms_of(o, "end_ms"))
+    };
+    let mask_start = masks.iter().map(|m| ms_of(m, "start_ms")).max();
+    let mask_end = masks.iter().map(|m| ms_of(m, "end_ms")).min();
+    let mut r = LeakScan::default();
+    r.frames = scan_frames(tools, video, size, |n, px| {
+        let t = n * frame_ms;
+        if occluded(t) {
+            r.occluded_frames += 1;
+            return;
+        }
+        let leak = |r: &mut LeakScan, why: String| {
+            r.leaks.push(why);
+            if r.leak_frames.last() != Some(&n) {
+                r.leak_frames.push(n);
+            }
+        };
+        let orange = count(px, is_orange);
+        r.max_orange = r.max_orange.max(orange);
+        if orange > 10 {
+            leak(&mut r, format!("第 {n} 帧橙色明文像素 {orange}"));
+        }
+        for m in masks {
+            if t >= ms_of(m, "start_ms") && t <= ms_of(m, "end_ms") {
+                let (mean, sd) = region_stats(px, size.0, &m["rect_px"]);
+                r.worst_mask = (r.worst_mask.0.max(mean), r.worst_mask.1.max(sd));
+                r.masked_frames += 1;
+                if mean >= 20.0 || sd >= 10.0 {
+                    leak(
+                        &mut r,
+                        format!("第 {n} 帧打码区域 均值 {mean:.1} 标准差 {sd:.1}"),
+                    );
+                }
+            }
+        }
+        if let (Some(a), Some(b)) = (mask_start, mask_end) {
+            if t >= a && t <= b {
+                let yellow = count(px, is_yellow);
+                r.max_yellow = r.max_yellow.max(yellow);
+                if yellow > 50 {
+                    leak(&mut r, format!("第 {n} 帧露出黄色输入框 {yellow}"));
+                }
+            }
+        }
+    });
+    r
+}
+
 fn md_time(ms: u64) -> String {
     format!(
         "{:02}:{:02}.{:03}",
@@ -630,6 +712,63 @@ fn frame_readers_run_offline_within_budget() {
     timed("decode_rgb jpg", &mut || jpx = decode_rgb(&tools, &jpg, ""));
     assert_eq!(jpx.len(), w * h * 3);
     println!("OFFLINE frames={frames} timings={timings:?}");
+}
+
+/// 离线：泄漏扫描只统计没有被遮挡的帧。合成视频（lavfi，不碰屏幕，黑底 320×240、10 fps、3 s）里两段橙色色块：
+/// 帧 5–10（0.5–1.0 s）落在遮挡区间 [500, 1000] 内 → 不计入泄漏，计为遮挡帧（区间起点前推一个采样周期，
+/// 帧 3–10 共 8 帧）；帧 20–22（2.0–2.2 s）在区间外 → 计入泄漏。
+/// 对照：不给遮挡区间时两段都计入（判据确实能抓到区间内的橙色）。没有 ffmpeg / ffprobe 时跳过
+#[test]
+fn leak_scan_ignores_occluded_frames_only() {
+    let Ok(ffmpeg) = codebaby_core::video::ffmpeg::locate() else {
+        println!("跳过：找不到 ffmpeg");
+        return;
+    };
+    let ffprobe = ffmpeg.with_file_name("ffprobe");
+    if !ffprobe.is_file() {
+        println!("跳过：ffmpeg 旁边没有 ffprobe");
+        return;
+    }
+    let tools = RealTools { ffmpeg, ffprobe };
+    let dir = TempDir::new().unwrap();
+    let video = dir.path().join("synthetic.mp4");
+    let orange = |a: &str, b: &str| {
+        format!("drawbox=x=20:y=20:w=80:h=40:color=0xFF8000@1:t=fill:enable='between(t,{a},{b})'")
+    };
+    let st = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "color=c=black:s=320x240:r=10:d=3,{},{}",
+            orange("0.45", "1.05"),
+            orange("1.95", "2.25")
+        ))
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let size = probe_size(&tools, &video);
+    assert_eq!(size, (320, 240));
+    // 打码区域在一直是黑的位置：时间窗内每帧都检查，且不该报
+    let masks = vec![
+        serde_json::json!({"start_ms": 0, "end_ms": 3000, "rect_px": {"x": 200, "y": 150, "w": 60, "h": 40}}),
+    ];
+    let occlusions = vec![
+        serde_json::json!({"segment": 0, "start_ms": 500, "end_ms": 1000, "kind": "occluded", "by": ["其他应用"]}),
+    ];
+
+    let s = leak_scan(&tools, &video, size, 10, &masks, &occlusions);
+    assert_eq!(s.frames, 30);
+    // 帧 3–10（250–1000 ms）按遮挡处理：区间内的橙色不计入泄漏
+    assert_eq!(s.occluded_frames, 8, "{s:?}");
+    assert_eq!(s.leak_frames, vec![20, 21, 22], "{s:?}");
+    assert!(s.leaks.iter().all(|l| l.contains("橙色")), "{s:?}");
+    assert_eq!(s.masked_frames, 22, "{s:?}");
+
+    // 对照：同一视频不给遮挡区间 → 区间内的橙色也计入
+    let s = leak_scan(&tools, &video, size, 10, &masks, &[]);
+    assert_eq!(s.occluded_frames, 0);
+    assert_eq!(s.leak_frames, vec![5, 6, 7, 8, 9, 10, 20, 21, 22], "{s:?}");
 }
 
 #[test]
@@ -1079,38 +1218,17 @@ fn real_web_recording_package() {
     let ms_of = |m: &Value, k: &str| m[k].as_u64().unwrap();
     let mask_start = masks.iter().map(|m| ms_of(m, "start_ms")).max().unwrap();
     let mask_end = masks.iter().map(|m| ms_of(m, "end_ms")).min().unwrap();
-    let mut worst_mask = (0.0f64, 0.0f64);
-    let (mut max_orange, mut max_yellow, mut masked_frames) = (0usize, 0usize, 0u64);
-    let mut leaks: Vec<String> = vec![];
-    let mut leak_frames: Vec<u64> = vec![];
-    let frames = scan_frames(&tools, &video, size, |n, px| {
-        let t = n * frame_ms;
-        let orange = count(px, is_orange);
-        max_orange = max_orange.max(orange);
-        if orange > 10 {
-            leaks.push(format!("第 {n} 帧橙色明文像素 {orange}"));
-            leak_frames.push(n);
-        }
-        for m in &masks {
-            if t >= ms_of(m, "start_ms") && t <= ms_of(m, "end_ms") {
-                let (mean, sd) = region_stats(px, w, &m["rect_px"]);
-                worst_mask = (worst_mask.0.max(mean), worst_mask.1.max(sd));
-                masked_frames += 1;
-                if mean >= 20.0 || sd >= 10.0 {
-                    leaks.push(format!("第 {n} 帧打码区域 均值 {mean:.1} 标准差 {sd:.1}"));
-                    leak_frames.push(n);
-                }
-            }
-        }
-        if t >= mask_start && t <= mask_end {
-            let yellow = count(px, is_yellow);
-            max_yellow = max_yellow.max(yellow);
-            if yellow > 50 {
-                leaks.push(format!("第 {n} 帧露出黄色输入框 {yellow}"));
-                leak_frames.push(n);
-            }
-        }
-    });
+    let scan = leak_scan(&tools, &video, size, fps, &masks, &occlusions);
+    let LeakScan {
+        frames,
+        occluded_frames,
+        max_orange,
+        max_yellow,
+        masked_frames,
+        worst_mask,
+        leaks,
+        leak_frames,
+    } = scan;
     // 肯定对照：codebaby 自己的步骤截图里填写后的橙色文字（录屏模式下是圆点）可见，证明橙色判据能抓到输入框文字像素
     let ev_dir = root.join(
         report["results"][0]["response"]["evidence"]["dir"]
@@ -1128,7 +1246,7 @@ fn real_web_recording_package() {
         is_orange,
     );
     println!(
-        "LEAKSCAN frames={frames} max_orange={max_orange} mask_frames={masked_frames} worst_mask(mean,sd)=({:.1},{:.1}) max_yellow_in_window={max_yellow} leaks={} control_orange_in_step_screenshot={control}",
+        "LEAKSCAN frames={frames} occluded_frames={occluded_frames} max_orange={max_orange} mask_frames={masked_frames} worst_mask(mean,sd)=({:.1},{:.1}) max_yellow_in_window={max_yellow} leaks={} control_orange_in_step_screenshot={control}",
         worst_mask.0,
         worst_mask.1,
         leaks.len()
