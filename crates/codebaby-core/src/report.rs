@@ -69,7 +69,7 @@ impl CaseReport {
     }
 
     /// 未打码的映射：整份报告要先跨用例收集密值再打码（`RunReport::new` → `from_cases`）
-    fn unmasked(r: &CaseResult, include_curl: bool) -> Self {
+    pub(crate) fn unmasked(r: &CaseResult, include_curl: bool) -> Self {
         Self {
             file: r.rel.clone(),
             name: r.name.clone(),

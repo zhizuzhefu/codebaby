@@ -1,1 +1,2286 @@
-//! 过程包的构建与渲染：trace / md / vtt / manifest（Task 3 实现）
+//! 过程包的构建与渲染：trace / md / vtt / 关键帧计划 / 时间换算 / 文本打码（纯函数，不碰文件系统与进程）
+//!
+//! trace 是唯一事实源；`process.md` 与 `steps.vtt` 只由 trace 事件（加 manifest）渲染，
+//! 同一输入渲染两次字节相同。
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::*;
+use crate::engine::ui::UiStepStatus;
+use crate::mask::{replace_secrets, MASK};
+use crate::report::{CaseReport, RunReport};
+
+// ───────────────────────── 时间换算与格式 ─────────────────────────
+
+/// 一段录制在时间换算里的最小信息：`[anchor, anchor + end_ms]`（墙钟毫秒）闭区间内的时刻才有视频时间
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentClock {
+    pub index: usize,
+    pub anchor_wall_ms: u64,
+    pub end_ms: u64,
+}
+
+/// 墙钟 → 段内视频毫秒；落在 `[anchor, anchor + end_ms]` 闭区间外为 `None`
+pub fn to_video_ms(wall_ms: u64, seg: &SegmentClock) -> Option<u64> {
+    let off = wall_ms.checked_sub(seg.anchor_wall_ms)?;
+    (off <= seg.end_ms).then_some(off)
+}
+
+/// `mm:ss.SSS`（分钟至少两位、不封顶）；`None` 写 `—`
+pub fn fmt_md_time(ms: Option<u64>) -> String {
+    match ms {
+        None => "—".into(),
+        Some(ms) => format!(
+            "{:02}:{:02}.{:03}",
+            ms / 60_000,
+            ms / 1_000 % 60,
+            ms % 1_000
+        ),
+    }
+}
+
+/// `hh:mm:ss.mmm`
+pub fn fmt_vtt_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
+/// Unix 毫秒 → `2026-12-15T02:00:03.456Z`（Hinnant civil_from_days，仓库没有日期库）
+pub fn iso_utc(ms: u64) -> String {
+    let days = (ms / 86_400_000) as i64;
+    let rem = ms % 86_400_000;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1_000 % 60,
+        rem % 1_000
+    )
+}
+
+// ───────────────────────── 构建 trace ─────────────────────────
+
+pub struct TraceInput<'a> {
+    /// 已 `mask_for_export` 的报告
+    pub report: &'a RunReport,
+    /// 证据目录相对项目根，如 `.codebaby/runs/<id>`
+    pub artifacts_rel: &'a str,
+    /// 键 = `UiEvidence.dir`
+    pub clocks: &'a BTreeMap<String, CaseClock>,
+    pub segments: &'a [SegmentClock],
+    /// 有录制器的端
+    pub recorded_sides: &'a [Side],
+    pub gaps: &'a [GapWall],
+    pub occlusions: &'a [OcclusionWall],
+    pub masks: &'a [MaskWall],
+}
+
+/// 墙钟 → (视频毫秒, 段下标)。非录屏端、缺口内、不在任何段内都是 `(None, None)`
+fn locate(wall_ms: u64, side: Side, input: &TraceInput) -> (Option<u64>, Option<usize>) {
+    if !input.recorded_sides.contains(&side) {
+        return (None, None);
+    }
+    if input
+        .gaps
+        .iter()
+        .any(|g| g.start_wall_ms <= wall_ms && wall_ms <= g.end_wall_ms)
+    {
+        return (None, None);
+    }
+    input
+        .segments
+        .iter()
+        .find_map(|s| to_video_ms(wall_ms, s).map(|v| (Some(v), Some(s.index))))
+        .unwrap_or((None, None))
+}
+
+fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+/// 最多取 `EXCERPT_CHARS` 个字符；空串为 `None`
+fn excerpt(body: &str, already_truncated: bool) -> (Option<String>, bool) {
+    if body.is_empty() {
+        return (None, already_truncated);
+    }
+    let cut = body.chars().count() > EXCERPT_CHARS;
+    let text: String = body.chars().take(EXCERPT_CHARS).collect();
+    (Some(text), already_truncated || cut)
+}
+
+fn case_status(c: &CaseReport) -> TraceStatus {
+    if c.skipped {
+        TraceStatus::Skipped
+    } else if c.passed {
+        TraceStatus::Passed
+    } else {
+        TraceStatus::Failed
+    }
+}
+
+/// 错误，没有则取首个失败断言
+fn case_detail(c: &CaseReport) -> Option<String> {
+    if let Some(e) = &c.error {
+        return Some(e.clone());
+    }
+    c.tests.iter().find(|t| !t.pass).map(|t| match &t.detail {
+        Some(d) => format!("{} — {d}", t.expr),
+        None => t.expr.clone(),
+    })
+}
+
+/// `<证据目录>/<文件>` → 相对 `process/` 的 `../<子目录>/<文件>`
+fn screenshot_rel(artifacts_rel: &str, dir: &str, file: &str) -> String {
+    let base = artifacts_rel.trim_end_matches('/');
+    let dir = dir.trim_end_matches('/');
+    let sub = match dir.strip_prefix(base) {
+        Some(rest) if !base.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            rest.trim_start_matches('/')
+        }
+        // 证据目录不在运行目录下（绝对路径等）：只保留最后一级目录名
+        _ => dir.rsplit('/').next().unwrap_or(dir),
+    };
+    if sub.is_empty() {
+        format!("../{file}")
+    } else {
+        format!("../{sub}/{file}")
+    }
+}
+
+/// 构建 trace：`run` 首行，随后用例与步骤按 `(wall_ms, 构造顺序)` 稳定排序，`seq` 从 0 递增
+pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
+    let report = input.report;
+    let mut body: Vec<TraceEvent> = vec![];
+    for (ci, c) in report.results.iter().enumerate() {
+        let side = Side::from(c.protocol);
+        let case_wall = c.finished_at_ms.saturating_sub(c.duration_ms);
+        let (video_ms, segment) = locate(case_wall, side, input);
+        let evidence = c.response.as_ref().and_then(|r| r.evidence.as_ref());
+        let request = c.request.as_ref().map(|r| {
+            let (b, t) = excerpt(&r.body, r.truncated);
+            TraceRequest {
+                method: r.method.clone(),
+                url: r.url.clone(),
+                body: b,
+                truncated: t,
+            }
+        });
+        let response = c.response.as_ref().map(|r| {
+            let (b, t) = excerpt(&r.body, r.truncated);
+            TraceResponse {
+                status: u32::from(r.status),
+                status_text: (!c.status_text.is_empty()).then(|| c.status_text.clone()),
+                body: b,
+                truncated: t,
+            }
+        });
+        body.push(TraceEvent::Case {
+            seq: 0,
+            side,
+            recorded: video_ms.is_some(),
+            case: ci,
+            file: c.file.clone(),
+            name: c.name.clone(),
+            status: case_status(c),
+            wall_ms: case_wall,
+            duration_ms: c.duration_ms,
+            estimated: false,
+            video_ms,
+            segment,
+            detail: case_detail(c),
+            request,
+            response,
+        });
+        let Some(ev) = evidence else { continue };
+        let clock = input.clocks.get(&ev.dir);
+        for s in &ev.steps {
+            let (wall_ms, estimated) = match clock {
+                Some(k) => (k.steps_started_wall_ms + s.at_ms, false),
+                None => (case_wall + s.at_ms, true),
+            };
+            let (video_ms, segment) = locate(wall_ms, side, input);
+            let end = wall_ms + s.duration_ms;
+            let recorded_side = input.recorded_sides.contains(&side);
+            body.push(TraceEvent::Step {
+                seq: 0,
+                side,
+                recorded: video_ms.is_some(),
+                case: ci,
+                step: s.index,
+                action: s.action.clone(),
+                title: s.title.clone(),
+                status: match s.status {
+                    UiStepStatus::Passed => TraceStatus::Passed,
+                    UiStepStatus::Failed => TraceStatus::Failed,
+                    UiStepStatus::Skipped => TraceStatus::Skipped,
+                },
+                wall_ms,
+                duration_ms: s.duration_ms,
+                estimated,
+                video_ms,
+                segment,
+                detail: s.detail.clone(),
+                screenshot: s
+                    .screenshot
+                    .as_ref()
+                    .map(|f| screenshot_rel(input.artifacts_rel, &ev.dir, f)),
+                keyframes: vec![],
+                occluded: recorded_side
+                    && input
+                        .occlusions
+                        .iter()
+                        .any(|o| overlaps(wall_ms, end, o.start_wall_ms, o.end_wall_ms)),
+                masked: input.masks.iter().any(|m| {
+                    m.case == ev.dir && overlaps(wall_ms, end, m.start_wall_ms, m.end_wall_ms)
+                }),
+            });
+        }
+    }
+    body.sort_by_key(|e| match e {
+        TraceEvent::Case { wall_ms, .. } | TraceEvent::Step { wall_ms, .. } => *wall_ms,
+        TraceEvent::Run { .. } => 0,
+    });
+
+    let meta = report.meta.as_ref();
+    let mut out = vec![TraceEvent::Run {
+        seq: 0,
+        format: FORMAT.into(),
+        run_id: meta.map(|m| m.id.clone()).unwrap_or_default(),
+        codebaby_version: env!("CARGO_PKG_VERSION").into(),
+        env: meta.map(|m| m.env.clone()).unwrap_or_default(),
+        command: meta.map(|m| m.command.clone()).unwrap_or_default(),
+        source: meta.map(|m| m.source.clone()).unwrap_or_default(),
+        started_wall_ms: meta.map_or(0, |m| m.started_at_ms),
+        finished_wall_ms: meta.map_or(0, |m| m.finished_at_ms),
+        cancelled: meta.is_some_and(|m| m.cancelled),
+    }];
+    out.extend(body);
+    for (i, e) in out.iter_mut().enumerate() {
+        match e {
+            TraceEvent::Run { seq, .. }
+            | TraceEvent::Case { seq, .. }
+            | TraceEvent::Step { seq, .. } => *seq = i as u64,
+        }
+    }
+    out
+}
+
+// ───────────────────────── 渲染 ─────────────────────────
+
+fn enum_str<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// 表格单元格：转义 `|`，换行写成 `<br>`
+fn cell(s: &str) -> String {
+    s.replace('\r', "")
+        .replace('|', "\\|")
+        .replace('\n', "<br>")
+}
+
+/// 围栏比正文里最长的反引号串多一个，正文不会提前关闭它
+fn fenced(content: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in content.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}\n{content}\n{fence}\n")
+}
+
+fn status_mark(s: TraceStatus) -> &'static str {
+    match s {
+        TraceStatus::Passed => "✔ 通过",
+        TraceStatus::Failed => "✘ 失败",
+        TraceStatus::Skipped => "⏭ 跳过",
+    }
+}
+
+fn fmt_dur(ms: u64) -> String {
+    format!("{}.{:03} s", ms / 1_000, ms % 1_000)
+}
+
+fn side_str(s: Side) -> String {
+    enum_str(&s)
+}
+
+fn occlusion_label(k: OcclusionKind) -> &'static str {
+    match k {
+        OcclusionKind::Occluded => "被其他应用的窗口遮挡",
+        OcclusionKind::NotFrontmost => "Chrome 不是最前面的应用",
+        OcclusionKind::Missing => "找不到 Chrome 窗口",
+    }
+}
+
+fn span(a: u64, b: u64) -> String {
+    format!("{}–{}", fmt_md_time(Some(a)), fmt_md_time(Some(b)))
+}
+
+fn run_info(m: &Manifest) -> String {
+    let mut rows: Vec<(String, String)> = vec![];
+    let mut add = |k: &str, v: String| rows.push((k.to_string(), v));
+    add("codebaby 版本", m.codebaby_version.clone());
+    add("运行 ID", m.run.id.clone());
+    add("命令", m.run.command.clone());
+    add("环境", m.run.env.clone());
+    add("开始", iso_utc(m.run.started_wall_ms));
+    add("结束", iso_utc(m.run.finished_wall_ms));
+    add(
+        "git",
+        match &m.run.git {
+            None => "—".into(),
+            Some(g) => format!(
+                "{} @ {}{}",
+                g.commit.as_deref().unwrap_or("—"),
+                g.branch.as_deref().unwrap_or("—"),
+                if g.dirty == Some(true) {
+                    "（有未提交改动）"
+                } else {
+                    ""
+                }
+            ),
+        },
+    );
+    add(
+        "结论",
+        format!(
+            "{} 通过 / {} 失败 / {} 跳过（共 {}）：{}{}",
+            m.result.passed,
+            m.result.failed,
+            m.result.skipped,
+            m.result.total,
+            if m.result.run_passed {
+                "通过"
+            } else {
+                "未通过"
+            },
+            if m.run.cancelled { "，已取消" } else { "" }
+        ),
+    );
+    add("录屏模式", enum_str(&m.video.mode));
+    add(
+        "录屏文件",
+        match (&m.video.file, &m.video.removed_reason) {
+            (Some(f), _) => f.clone(),
+            (None, Some(r)) => format!("无（{}）", enum_str(r)),
+            (None, None) => "无".into(),
+        },
+    );
+    if m.segments.is_empty() {
+        add("录屏段", "无".into());
+    }
+    for s in &m.segments {
+        let p = format!("段 {}", s.index);
+        add(
+            &format!("{p} 端 / 录制器"),
+            format!("{} / {}", side_str(s.side), s.recorder),
+        );
+        add(
+            &format!("{p} fps / 尺寸 / 编码器"),
+            format!("{} / {}×{} / {}", s.fps, s.width, s.height, s.encoder),
+        );
+        match &s.capture {
+            Some(SegmentCapture::ScreenWindow {
+                screen,
+                window_pt,
+                content_origin_pt,
+                crop_px,
+            }) => {
+                add(
+                    &format!("{p} 屏幕设备 / 索引 / 缩放"),
+                    format!(
+                        "{} / {} / {}",
+                        screen.name, screen.device_index, screen.scale
+                    ),
+                );
+                add(
+                    &format!("{p} 窗口点矩形"),
+                    format!(
+                        "x={} y={} w={} h={}（内容区原点 {},{}）",
+                        window_pt.x,
+                        window_pt.y,
+                        window_pt.w,
+                        window_pt.h,
+                        content_origin_pt.x,
+                        content_origin_pt.y
+                    ),
+                );
+                add(
+                    &format!("{p} 裁剪像素矩形"),
+                    format!(
+                        "x={} y={} w={} h={}",
+                        crop_px.x, crop_px.y, crop_px.w, crop_px.h
+                    ),
+                );
+            }
+            Some(_) => add(&format!("{p} 录制几何"), "（本版本不认识的类型）".into()),
+            None => add(&format!("{p} 录制几何"), "—".into()),
+        }
+        add(
+            &format!("{p} 视频零点墙钟"),
+            format!("{} ms（{}）", s.anchor_wall_ms, iso_utc(s.anchor_wall_ms)),
+        );
+        add(
+            &format!("{p} 对齐误差"),
+            match s.alignment.error_ms {
+                Some(e) => format!("{} ± {e} ms", enum_str(&s.alignment.method)),
+                None => format!("{}（误差未知）", enum_str(&s.alignment.method)),
+            },
+        );
+    }
+    let mut out = String::from("| 项 | 值 |\n|---|---|\n");
+    for (k, v) in rows {
+        out.push_str(&format!("| {} | {} |\n", cell(&k), cell(&v)));
+    }
+    out
+}
+
+fn render_case(events: &[TraceEvent], case_pos: usize) -> String {
+    let TraceEvent::Case {
+        case,
+        side,
+        file,
+        name,
+        status,
+        duration_ms,
+        video_ms,
+        detail,
+        request,
+        response,
+        recorded,
+        ..
+    } = &events[case_pos]
+    else {
+        return String::new();
+    };
+    let steps: Vec<&TraceEvent> = events
+        .iter()
+        .filter(|e| matches!(e, TraceEvent::Step { case: c, .. } if c == case))
+        .collect();
+    let mut starts = vec![];
+    let mut ends = vec![];
+    for s in &steps {
+        if let TraceEvent::Step {
+            video_ms: Some(v),
+            duration_ms,
+            ..
+        } = s
+        {
+            starts.push(*v);
+            ends.push(v + duration_ms);
+        }
+    }
+    if let Some(v) = video_ms {
+        starts.push(*v);
+        ends.push(*v + duration_ms);
+    }
+    let video = match (starts.iter().min(), ends.iter().max()) {
+        (Some(a), Some(b)) if *recorded || !starts.is_empty() => format!("视频 {}", span(*a, *b)),
+        _ => "未录屏".into(),
+    };
+    let mut out = format!(
+        "### {}. [{}] {}（{}）— {}，{}，{}\n\n",
+        case + 1,
+        side_str(*side),
+        name,
+        file,
+        status_mark(*status),
+        fmt_dur(*duration_ms),
+        video
+    );
+    if steps.is_empty() {
+        if let Some(r) = request {
+            let mut t = format!("{} {}", r.method, r.url);
+            if let Some(b) = &r.body {
+                t.push_str(&format!("\n\n{b}"));
+            }
+            out.push_str(&format!(
+                "请求{}：\n\n{}\n",
+                if r.truncated {
+                    "（正文已截断）"
+                } else {
+                    ""
+                },
+                fenced(&t)
+            ));
+        }
+        if let Some(r) = response {
+            let mut t = format!(
+                "{}{}",
+                r.status,
+                r.status_text
+                    .as_deref()
+                    .map(|s| format!(" {s}"))
+                    .unwrap_or_default()
+            );
+            if let Some(b) = &r.body {
+                t.push_str(&format!("\n\n{b}"));
+            }
+            out.push_str(&format!(
+                "响应{}：\n\n{}\n",
+                if r.truncated {
+                    "（正文已截断）"
+                } else {
+                    ""
+                },
+                fenced(&t)
+            ));
+        }
+    }
+    if let Some(d) = detail {
+        out.push_str("说明：\n\n");
+        for line in d.lines() {
+            out.push_str(&format!("> {line}\n"));
+        }
+        out.push('\n');
+    }
+    if !steps.is_empty() {
+        out.push_str("| # | 视频时间 | 动作 | 步骤 | 结果 | 耗时 | 截图 | 关键帧 | 说明 |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|\n");
+        for s in steps {
+            if let TraceEvent::Step {
+                step,
+                action,
+                title,
+                status,
+                duration_ms,
+                video_ms,
+                detail,
+                screenshot,
+                keyframes,
+                occluded,
+                masked,
+                ..
+            } = s
+            {
+                let mut notes: Vec<String> = vec![];
+                if let Some(d) = detail {
+                    notes.push(d.clone());
+                }
+                if *occluded {
+                    notes.push("遮挡".into());
+                }
+                if *masked {
+                    notes.push("已打码".into());
+                }
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    step,
+                    fmt_md_time(*video_ms),
+                    cell(action),
+                    cell(title),
+                    status_mark(*status),
+                    fmt_dur(*duration_ms),
+                    screenshot.as_deref().map_or("—".into(), cell),
+                    if keyframes.is_empty() {
+                        "—".into()
+                    } else {
+                        cell(&keyframes.join(", "))
+                    },
+                    if notes.is_empty() {
+                        "—".into()
+                    } else {
+                        cell(&notes.join("；"))
+                    },
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 渲染 `process.md`：只由 trace 事件与 manifest 决定，同一输入两次渲染字节相同
+pub fn render_markdown(events: &[TraceEvent], manifest: &Manifest) -> String {
+    let mut out = String::new();
+    out.push_str("# codebaby 运行过程记录\n\n");
+    out.push_str(
+        "本文件由同目录的 `trace.jsonl`（唯一事实源）渲染，给人和 AI 读。\
+         「视频时间」是该事件在 `process.mp4` 里的时间 `mm:ss.SSS`，`—` 表示该事件不在录屏范围内（未录屏的端、录制缺口、录制开始之前）。\
+         只能看图的读者可结合 `keyframes/` 里的关键帧与下面的表格；结论以 `trace.jsonl` 为准，本文件不改变运行判定。\n\n",
+    );
+    out.push_str("## 运行信息\n\n");
+    out.push_str(&run_info(manifest));
+    out.push_str("\n## 用例与步骤\n\n");
+    let mut any = false;
+    for (i, e) in events.iter().enumerate() {
+        if matches!(e, TraceEvent::Case { .. }) {
+            any = true;
+            out.push_str(&render_case(events, i));
+        }
+    }
+    if !any {
+        out.push_str("无用例。\n\n");
+    }
+    out.push_str("## 遮挡时段\n\n");
+    if manifest.occlusions.is_empty() {
+        out.push_str("无。\n");
+    }
+    for o in &manifest.occlusions {
+        let by = if o.by.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", o.by.join("、"))
+        };
+        out.push_str(&format!(
+            "- 段 {} {}：{}{}\n",
+            o.segment,
+            span(o.start_ms, o.end_ms),
+            occlusion_label(o.kind),
+            by
+        ));
+    }
+    out.push_str("\n## 录制缺口\n\n");
+    if manifest.gaps.is_empty() {
+        out.push_str("无。\n");
+    }
+    for g in &manifest.gaps {
+        let video = match (g.video_start_ms, g.video_end_ms) {
+            (Some(a), Some(b)) => span(a, b),
+            _ => "—".into(),
+        };
+        out.push_str(&format!(
+            "- 段 {}，墙钟 {} – {}，视频 {}：\n\n{}\n",
+            g.segment.map_or("—".into(), |s| s.to_string()),
+            iso_utc(g.start_wall_ms),
+            iso_utc(g.end_wall_ms),
+            video,
+            fenced(&g.reason)
+        ));
+    }
+    out.push_str("\n## 打码区域与残余风险\n\n");
+    if manifest.masks.is_empty() {
+        out.push_str("本次运行没有登记需要在视频里打码的区域。\n");
+    }
+    for k in &manifest.masks {
+        out.push_str(&format!(
+            "- 段 {} 用例 {} 步骤 {}：视频 {}，区域 x={} y={} w={} h={}（输出像素）\n",
+            k.segment,
+            k.case + 1,
+            k.step,
+            span(k.start_ms, k.end_ms),
+            k.rect_px.x,
+            k.rect_px.y,
+            k.rect_px.w,
+            k.rect_px.h
+        ));
+    }
+    out.push_str(
+        "\n残余风险：打码按输入框登记时的位置与时间窗处理；页面滚动或跳转使输入框移位，\
+         或页面在别处回显了该值时，视频里仍可能看见敏感内容。\n",
+    );
+    out.push_str("\n## 备注\n\n");
+    if manifest.notes.is_empty() {
+        out.push_str("无。\n");
+    }
+    for n in &manifest.notes {
+        out.push_str(&format!("- {}\n", n.replace('\n', " ")));
+    }
+    out
+}
+
+fn vtt_text(s: &str) -> String {
+    s.replace("-->", "")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace(['\r', '\n'], " ")
+}
+
+/// 渲染 `steps.vtt`：每个录到的步骤一条 cue，止 = 起 + max(耗时, 500 ms)
+pub fn render_vtt(events: &[TraceEvent]) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for e in events {
+        if let TraceEvent::Step {
+            recorded: true,
+            video_ms: Some(v),
+            step,
+            title,
+            status,
+            duration_ms,
+            ..
+        } = e
+        {
+            out.push_str(&format!(
+                "{} --> {}\n#{} {} {}\n\n",
+                fmt_vtt_time(*v),
+                fmt_vtt_time(v + (*duration_ms).max(500)),
+                step,
+                vtt_text(title),
+                status_mark(*status)
+            ));
+        }
+    }
+    out
+}
+
+// ───────────────────────── 文本打码 ─────────────────────────
+
+fn sorted_nonempty(list: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = list.iter().filter(|s| !s.is_empty()).cloned().collect();
+    v.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    v.dedup();
+    v
+}
+
+fn redact_with(s: &str, secret_values: &[String], secrets: &[String]) -> String {
+    let mut out = s.to_string();
+    for v in secret_values {
+        if out.contains(v.as_str()) {
+            out = out.replace(v.as_str(), MASK);
+        }
+    }
+    replace_secrets(&out, secrets)
+}
+
+/// 先把 secret 变量值整体替换为 `****`，再替换运行中收集到的凭据（R-8a08）
+pub fn redact_text(s: &str, secret_values: &[String], secrets: &[String]) -> String {
+    redact_with(
+        s,
+        &sorted_nonempty(secret_values),
+        &sorted_nonempty(secrets),
+    )
+}
+
+/// 对 JSON 值树里的每个字符串做 [`redact_text`]（键名不动）
+pub fn redact_value(v: &mut Value, secret_values: &[String], secrets: &[String]) {
+    let (sv, sc) = (sorted_nonempty(secret_values), sorted_nonempty(secrets));
+    fn walk(v: &mut Value, sv: &[String], sc: &[String]) {
+        match v {
+            Value::String(s) => *s = redact_with(s, sv, sc),
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, sv, sc)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, sv, sc)),
+            _ => {}
+        }
+    }
+    walk(v, &sv, &sc);
+}
+
+// ───────────────────────── 关键帧计划 ─────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFrame {
+    pub frame: u64,
+    pub video_ms: u64,
+    /// `<video_ms 8 位>-c<用例>-s<步号>-start|end.jpg`
+    pub name: String,
+    /// trace 事件序号
+    pub seq: usize,
+}
+
+/// 每个录到的步骤的开始 / 结束各一帧。帧号 = floor(video_ms × fps / 1000)，晚于段末的步骤不计划，
+/// 同帧只留第一个（先开始帧），按帧号升序，超过 `limit` 时保留靠前的
+pub fn plan_step_frames(
+    events: &[TraceEvent],
+    fps: u32,
+    end_ms: u64,
+    limit: usize,
+) -> Vec<PlannedFrame> {
+    let frame_of = |ms: u64| ms * u64::from(fps) / 1_000;
+    let mut plan: Vec<PlannedFrame> = vec![];
+    for (seq, e) in events.iter().enumerate() {
+        let TraceEvent::Step {
+            recorded: true,
+            video_ms: Some(v),
+            case,
+            step,
+            duration_ms,
+            ..
+        } = e
+        else {
+            continue;
+        };
+        if *v > end_ms {
+            continue;
+        }
+        for (ms, tag) in [(*v, "start"), ((*v + duration_ms).min(end_ms), "end")] {
+            plan.push(PlannedFrame {
+                frame: frame_of(ms),
+                video_ms: ms,
+                name: format!("{ms:08}-c{case}-s{step}-{tag}.jpg"),
+                seq,
+            });
+        }
+    }
+    plan.sort_by_key(|p| p.frame); // 稳定排序：同帧保持构造顺序
+    plan.dedup_by_key(|p| p.frame);
+    plan.truncate(limit);
+    plan
+}
+
+/// 把步骤帧与场景帧的相对路径（`keyframes/<名>`）挂到对应步骤；返回没挂到任何步骤的场景帧
+pub fn attach_keyframes(
+    events: &mut [TraceEvent],
+    step_frames: &[(usize, String)],
+    scene: &[(u64, String)],
+) -> Vec<(u64, String)> {
+    for (seq, name) in step_frames {
+        if let Some(TraceEvent::Step { keyframes, .. }) = events.get_mut(*seq) {
+            keyframes.push(format!("{KEYFRAME_DIR}/{name}"));
+        }
+    }
+    let mut rest = vec![];
+    for (ms, name) in scene {
+        // 落在 [video_ms, video_ms + duration] 内的步骤里取开始最晚的一个
+        let target = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                TraceEvent::Step {
+                    recorded: true,
+                    video_ms: Some(v),
+                    duration_ms,
+                    ..
+                } if *v <= *ms && *ms <= v + duration_ms => Some((*v, i)),
+                _ => None,
+            })
+            .max_by_key(|(v, i)| (*v, *i))
+            .map(|(_, i)| i);
+        match target {
+            Some(i) => {
+                if let TraceEvent::Step { keyframes, .. } = &mut events[i] {
+                    keyframes.push(format!("{KEYFRAME_DIR}/{name}"));
+                }
+            }
+            None => rest.push((*ms, name.clone())),
+        }
+    }
+    rest
+}
+
+// ───────────────────────── 区间换算 ─────────────────────────
+
+/// 墙钟区间 → (段下标, 段内起, 段内止)：取第一个有重叠的段，夹到段内；都不重叠为 `None`
+pub fn wall_to_video_span(
+    start_wall_ms: u64,
+    end_wall_ms: u64,
+    segments: &[SegmentClock],
+) -> Option<(usize, u64, u64)> {
+    segments.iter().find_map(|s| {
+        let seg_end = s.anchor_wall_ms + s.end_ms;
+        if !overlaps(start_wall_ms, end_wall_ms, s.anchor_wall_ms, seg_end) {
+            return None;
+        }
+        Some((
+            s.index,
+            start_wall_ms.max(s.anchor_wall_ms) - s.anchor_wall_ms,
+            end_wall_ms.min(seg_end) - s.anchor_wall_ms,
+        ))
+    })
+}
+
+/// 缺口：与某段有重叠时换算出视频时间，否则（如 ffmpeg 根本没启动）`segment` 与视频时间都是 `None`
+pub fn gaps_to_manifest(gaps: &[GapWall], segments: &[SegmentClock]) -> Vec<ManifestGap> {
+    gaps.iter()
+        .map(|g| {
+            let span = wall_to_video_span(g.start_wall_ms, g.end_wall_ms, segments);
+            ManifestGap {
+                segment: span.map(|s| s.0),
+                start_wall_ms: g.start_wall_ms,
+                end_wall_ms: g.end_wall_ms,
+                video_start_ms: span.map(|s| s.1),
+                video_end_ms: span.map(|s| s.2),
+                reason: g.reason.clone(),
+            }
+        })
+        .collect()
+}
+
+/// 遮挡区间换算到段内毫秒；不在任何段内的区间（不在视频里）不输出
+pub fn occlusions_to_manifest(
+    occ: &[OcclusionWall],
+    segments: &[SegmentClock],
+) -> Vec<ManifestOcclusion> {
+    occ.iter()
+        .filter_map(|o| {
+            let (segment, start_ms, end_ms) =
+                wall_to_video_span(o.start_wall_ms, o.end_wall_ms, segments)?;
+            Some(ManifestOcclusion {
+                segment,
+                start_ms,
+                end_ms,
+                kind: o.kind,
+                by: o.by.clone(),
+            })
+        })
+        .collect()
+}
+
+/// 打码登记换算到段内毫秒；`case_index` 把用例键（`UiEvidence.dir`）映射成 `RunReport.results` 下标。
+/// 键不在表里或不在任何段内的登记不输出（登记来自同一次运行，正常不会发生）
+pub fn masks_to_manifest(
+    masks: &[MaskWall],
+    segments: &[SegmentClock],
+    case_index: &BTreeMap<String, usize>,
+) -> Vec<ManifestMask> {
+    masks
+        .iter()
+        .filter_map(|m| {
+            let case = *case_index.get(&m.case)?;
+            let (segment, start_ms, end_ms) =
+                wall_to_video_span(m.start_wall_ms, m.end_wall_ms, segments)?;
+            Some(ManifestMask {
+                segment,
+                case,
+                step: m.step,
+                start_ms,
+                end_ms,
+                rect_px: m.rect_px,
+            })
+        })
+        .collect()
+}
+
+/// 界面用例的证据目录 → 它在 `RunReport.results` 里的下标
+pub fn case_index_by_dir(report: &RunReport) -> BTreeMap<String, usize> {
+    report
+        .results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let ev = c.response.as_ref()?.evidence.as_ref()?;
+            Some((ev.dir.clone(), i))
+        })
+        .collect()
+}
+
+// ───────────────────────── 写包前的几何钳制 ─────────────────────────
+
+/// 非有限的几何值会被 serde_json 写成 null，使 manifest 不合规：写包前钳到 0（缩放钳到 1）并记一条 notes
+pub fn sanitize_manifest(m: &mut Manifest) {
+    let mut notes = vec![];
+    for seg in &mut m.segments {
+        let Some(SegmentCapture::ScreenWindow {
+            screen,
+            window_pt,
+            content_origin_pt,
+            ..
+        }) = &mut seg.capture
+        else {
+            continue;
+        };
+        let mut bad = vec![];
+        if !window_pt.is_finite() {
+            *window_pt = PtRect {
+                x: if window_pt.x.is_finite() {
+                    window_pt.x
+                } else {
+                    0.0
+                },
+                y: if window_pt.y.is_finite() {
+                    window_pt.y
+                } else {
+                    0.0
+                },
+                w: if window_pt.w.is_finite() {
+                    window_pt.w
+                } else {
+                    0.0
+                },
+                h: if window_pt.h.is_finite() {
+                    window_pt.h
+                } else {
+                    0.0
+                },
+            };
+            bad.push("window_pt");
+        }
+        if !(content_origin_pt.x.is_finite() && content_origin_pt.y.is_finite()) {
+            for v in [&mut content_origin_pt.x, &mut content_origin_pt.y] {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            bad.push("content_origin_pt");
+        }
+        if !screen.scale.is_finite() {
+            screen.scale = 1.0;
+            bad.push("screen.scale");
+        }
+        if !bad.is_empty() {
+            notes.push(format!(
+                "段 {} 的录制几何含非有限数值（{}），已钳制为有限值（缩放为 1，其余为 0），画面坐标不可信",
+                seg.index,
+                bad.join("、")
+            ));
+        }
+    }
+    m.notes.extend(notes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Protocol;
+    use crate::engine::ui::{StepRecord, UiEvidence, UiStepStatus};
+    use crate::report::{CaseReport, TestReport};
+    use crate::runner::{RequestSnapshot, ResponseSnapshot};
+    use jsonschema::JSONSchema;
+
+    const TRACE_SCHEMA: &str = include_str!("../../../../docs/schema/process-trace.schema.json");
+    const ART: &str = ".codebaby/runs/20260101-000000";
+    const WEB_A: &str = ".codebaby/runs/20260101-000000/web-登录";
+    const WEB_B: &str = ".codebaby/runs/20260101-000000/web-退出";
+    const AND: &str = ".codebaby/runs/20260101-000000/android-首页";
+
+    fn seg() -> SegmentClock {
+        SegmentClock {
+            index: 0,
+            anchor_wall_ms: 14_500,
+            end_ms: 8_000,
+        }
+    }
+
+    // ───── 时间换算与格式 ─────
+
+    #[test]
+    fn to_video_ms_closed_interval_boundaries() {
+        let s = seg();
+        assert_eq!(to_video_ms(14_499, &s), None); // 锚点前 1 ms
+        assert_eq!(to_video_ms(14_500, &s), Some(0)); // 锚点
+        assert_eq!(to_video_ms(22_500, &s), Some(8_000)); // 段末
+        assert_eq!(to_video_ms(22_501, &s), None); // 段末后 1 ms
+        assert_eq!(to_video_ms(0, &s), None);
+    }
+
+    #[test]
+    fn md_and_vtt_time_formats() {
+        assert_eq!(fmt_md_time(Some(0)), "00:00.000");
+        assert_eq!(fmt_md_time(Some(61_005)), "01:01.005");
+        assert_eq!(fmt_md_time(Some(3_600_000)), "60:00.000");
+        assert_eq!(fmt_md_time(Some(6_000_000)), "100:00.000");
+        assert_eq!(fmt_md_time(None), "—");
+        assert_eq!(fmt_vtt_time(0), "00:00:00.000");
+        assert_eq!(fmt_vtt_time(61_005), "00:01:01.005");
+        assert_eq!(fmt_vtt_time(3_600_000), "01:00:00.000");
+        assert_eq!(fmt_vtt_time(3_723_456), "01:02:03.456");
+    }
+
+    #[test]
+    fn iso_utc_civil_dates() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(1_797_300_003_456), "2026-12-15T02:00:03.456Z");
+        // 闰日与年末
+        assert_eq!(iso_utc(1_709_251_199_999), "2024-02-29T23:59:59.999Z");
+        assert_eq!(iso_utc(1_709_251_200_000), "2024-03-01T00:00:00.000Z");
+        assert_eq!(iso_utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
+    }
+
+    // ───── 夹具 ─────
+
+    fn step(index: usize, action: &str, title: &str, at: u64, dur: u64) -> StepRecord {
+        StepRecord {
+            index,
+            action: action.into(),
+            title: title.into(),
+            status: UiStepStatus::Passed,
+            at_ms: at,
+            duration_ms: dur,
+            screenshot: None,
+            detail: None,
+            video_ms: None,
+        }
+    }
+
+    fn base_case(
+        file: &str,
+        name: &str,
+        protocol: Protocol,
+        finished: u64,
+        dur: u64,
+    ) -> CaseReport {
+        CaseReport {
+            file: file.into(),
+            name: name.into(),
+            description: String::new(),
+            tags: vec![],
+            method: "GET".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            protocol,
+            status: 200,
+            status_text: String::new(),
+            duration_ms: dur,
+            skipped: false,
+            passed: true,
+            error: None,
+            curl: None,
+            request: None,
+            response: None,
+            tests: vec![],
+            logs: vec![],
+            finished_at_ms: finished,
+        }
+    }
+
+    fn response(status: u16, body: &str, evidence: Option<UiEvidence>) -> ResponseSnapshot {
+        ResponseSnapshot {
+            status,
+            headers: vec![],
+            body: body.into(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: false,
+            size: body.len() as u64,
+            protocol: Protocol::Http,
+            frames: vec![],
+            evidence,
+        }
+    }
+
+    fn ui_case(
+        name: &str,
+        protocol: Protocol,
+        dir: &str,
+        steps: Vec<StepRecord>,
+        fin: u64,
+        dur: u64,
+    ) -> CaseReport {
+        let mut c = base_case(
+            &format!("collections/ui/{name}.json"),
+            name,
+            protocol,
+            fin,
+            dur,
+        );
+        c.response = Some(response(
+            0,
+            "",
+            Some(UiEvidence {
+                dir: dir.into(),
+                steps,
+                environment: vec![],
+                artifacts: vec![],
+            }),
+        ));
+        c
+    }
+
+    fn report(results: Vec<CaseReport>) -> RunReport {
+        RunReport::from_cases(results, None)
+    }
+
+    /// HTTP + Web（有时钟）+ exec + Android（无时钟）+ Web（无时钟）
+    fn mixed_report() -> RunReport {
+        let mut http = base_case(
+            "collections/api/01-login.json",
+            "登录接口",
+            Protocol::Http,
+            11_000,
+            200,
+        );
+        http.method = "POST".into();
+        http.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/login".into(),
+            headers: vec![],
+            body: r#"{"user":"u1"}"#.into(),
+            truncated: false,
+            cwd: String::new(),
+        });
+        http.response = Some(response(200, r#"{"ok":true}"#, None));
+
+        let mut s1 = step(1, "click", "点击 按钮「登录」", 1_000, 100);
+        s1.screenshot = Some("01-click.jpg".into());
+        let mut s3 = step(3, "expect", "断言 文本「欢迎」", 3_000, 100);
+        s3.status = UiStepStatus::Failed;
+        s3.detail = Some("找不到 | 文本\n欢迎".into());
+        let web_a = ui_case(
+            "web-a",
+            Protocol::Web,
+            WEB_A,
+            vec![
+                step(0, "open", "打开页面", 0, 100),
+                s1,
+                step(2, "fill", "填写 用户名", 2_000, 100),
+                s3,
+            ],
+            20_000,
+            6_000,
+        );
+
+        let mut ex = base_case(
+            "collections/ex/01.json",
+            "脚本",
+            Protocol::Exec,
+            21_000,
+            100,
+        );
+        ex.method = "EXEC".into();
+        ex.status = 0;
+        ex.response = Some(response(0, "done", None));
+
+        let android = ui_case(
+            "and",
+            Protocol::Android,
+            AND,
+            vec![
+                step(0, "open", "启动应用", 0, 50),
+                step(1, "tap", "点按 首页", 500, 50),
+            ],
+            21_500,
+            900,
+        );
+        let web_b = ui_case(
+            "web-b",
+            Protocol::Web,
+            WEB_B,
+            vec![step(0, "open", "打开退出页", 0, 100)],
+            22_000,
+            1_000,
+        );
+        report(vec![http, web_a, ex, android, web_b])
+    }
+
+    fn clocks() -> BTreeMap<String, CaseClock> {
+        BTreeMap::from([(
+            WEB_A.to_string(),
+            CaseClock {
+                steps_started_wall_ms: 15_000,
+                ended_wall_ms: 18_400,
+            },
+        )])
+    }
+
+    fn trace_with(
+        r: &RunReport,
+        gaps: &[GapWall],
+        occ: &[OcclusionWall],
+        masks: &[MaskWall],
+    ) -> Vec<TraceEvent> {
+        let clocks = clocks();
+        build_trace(&TraceInput {
+            report: r,
+            artifacts_rel: ART,
+            clocks: &clocks,
+            segments: &[seg()],
+            recorded_sides: &[Side::Web],
+            gaps,
+            occlusions: occ,
+            masks,
+        })
+    }
+
+    fn step_ev(events: &[TraceEvent], case: usize, step: usize) -> &TraceEvent {
+        events
+            .iter()
+            .find(|e| matches!(e, TraceEvent::Step { case: c, step: s, .. } if *c == case && *s == step))
+            .unwrap()
+    }
+
+    fn assert_valid(schema: &JSONSchema, v: &Value) {
+        if let Err(errs) = schema.validate(v) {
+            panic!("{v}\n{:?}", errs.map(|e| e.to_string()).collect::<Vec<_>>());
+        }
+    }
+
+    // ───── build_trace ─────
+
+    #[test]
+    fn build_trace_mixed_report() {
+        let r = mixed_report();
+        let gap = GapWall {
+            start_wall_ms: 17_500,
+            end_wall_ms: 18_500,
+            reason: "ffmpeg 退出".into(),
+        };
+        let occ = OcclusionWall {
+            start_wall_ms: 16_000,
+            end_wall_ms: 16_400,
+            kind: OcclusionKind::Occluded,
+            by: vec!["Other".into()],
+        };
+        let mask = MaskWall {
+            case: WEB_A.into(),
+            step: 2,
+            start_wall_ms: 15_900,
+            end_wall_ms: 16_050,
+            rect_px: PxRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+            },
+        };
+        let ev = trace_with(&r, &[gap], &[occ], &[mask]);
+        // 1 个 run + 5 个用例 + 4 + 2 + 1 个步骤
+        assert_eq!(ev.len(), 1 + 5 + 7);
+        for (i, e) in ev.iter().enumerate() {
+            let seq = match e {
+                TraceEvent::Run { seq, .. }
+                | TraceEvent::Case { seq, .. }
+                | TraceEvent::Step { seq, .. } => *seq,
+            };
+            assert_eq!(seq, i as u64);
+        }
+        assert!(matches!(&ev[0], TraceEvent::Run { format, .. } if format == FORMAT));
+        assert_eq!(
+            ev.iter()
+                .filter(|e| matches!(e, TraceEvent::Run { .. }))
+                .count(),
+            1
+        );
+
+        // 非 run 事件按 wall_ms 不减，用例行先于它的步骤
+        let walls: Vec<u64> = ev[1..]
+            .iter()
+            .map(|e| match e {
+                TraceEvent::Case { wall_ms, .. } | TraceEvent::Step { wall_ms, .. } => *wall_ms,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(walls.windows(2).all(|w| w[0] <= w[1]), "{walls:?}");
+        for (i, e) in ev.iter().enumerate() {
+            if let TraceEvent::Step { case, .. } = e {
+                let pos = ev
+                    .iter()
+                    .position(|x| matches!(x, TraceEvent::Case { case: c, .. } if c == case))
+                    .unwrap();
+                assert!(pos < i);
+            }
+        }
+
+        // 用例行：side / recorded / wall / 请求响应
+        let case_of = |idx: usize| {
+            ev.iter()
+                .find_map(|e| match e {
+                    TraceEvent::Case { case, .. } if *case == idx => Some(e.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        match case_of(0) {
+            TraceEvent::Case {
+                side,
+                recorded,
+                wall_ms,
+                status,
+                request,
+                response,
+                video_ms,
+                segment,
+                ..
+            } => {
+                assert_eq!(side, Side::Http);
+                assert!(!recorded);
+                assert_eq!(wall_ms, 10_800);
+                assert_eq!(status, TraceStatus::Passed);
+                assert_eq!((video_ms, segment), (None, None));
+                let rq = request.unwrap();
+                assert_eq!(
+                    (rq.method.as_str(), rq.body.as_deref()),
+                    ("POST", Some(r#"{"user":"u1"}"#))
+                );
+                let rs = response.unwrap();
+                assert_eq!(rs.status, 200);
+                assert_eq!(rs.body.as_deref(), Some(r#"{"ok":true}"#));
+            }
+            _ => unreachable!(),
+        }
+        match case_of(1) {
+            // Web 用例行 wall = 20_000 − 6_000 = 14_000，早于锚点 → 没有视频时间
+            TraceEvent::Case {
+                side,
+                recorded,
+                wall_ms,
+                video_ms,
+                request,
+                response,
+                ..
+            } => {
+                assert_eq!(side, Side::Web);
+                assert_eq!(wall_ms, 14_000);
+                assert_eq!(video_ms, None);
+                assert!(!recorded);
+                assert!(request.is_none() && response.is_some());
+            }
+            _ => unreachable!(),
+        }
+        match case_of(2) {
+            TraceEvent::Case { side, recorded, .. } => {
+                assert_eq!(side, Side::Exec);
+                assert!(!recorded);
+            }
+            _ => unreachable!(),
+        }
+        // 没有时钟的 Web 用例：wall = 21_000，落在段内
+        match case_of(4) {
+            TraceEvent::Case {
+                video_ms,
+                recorded,
+                segment,
+                ..
+            } => {
+                assert_eq!((video_ms, segment, recorded), (Some(6_500), Some(0), true));
+            }
+            _ => unreachable!(),
+        }
+
+        // Web 步骤：wall = 15_000 + at，estimated = false
+        match step_ev(&ev, 1, 0) {
+            TraceEvent::Step {
+                wall_ms,
+                estimated,
+                video_ms,
+                segment,
+                recorded,
+                side,
+                screenshot,
+                occluded,
+                masked,
+                ..
+            } => {
+                assert_eq!((*wall_ms, *estimated), (15_000, false));
+                assert_eq!((*video_ms, *segment), (Some(500), Some(0)));
+                assert!(*recorded && *side == Side::Web);
+                assert!(screenshot.is_none() && !occluded && !masked);
+            }
+            _ => unreachable!(),
+        }
+        match step_ev(&ev, 1, 1) {
+            TraceEvent::Step {
+                video_ms,
+                screenshot,
+                occluded,
+                masked,
+                recorded,
+                ..
+            } => {
+                assert_eq!(*video_ms, Some(1_500));
+                assert_eq!(screenshot.as_deref(), Some("../web-登录/01-click.jpg"));
+                // 与遮挡 [16_000, 16_400]、打码窗 [15_900, 16_050] 都有重叠
+                assert!(*occluded && *masked);
+                assert!(*recorded);
+            }
+            _ => unreachable!(),
+        }
+        // 第 2 步（wall 17_000）不重叠遮挡；已过打码窗
+        match step_ev(&ev, 1, 2) {
+            TraceEvent::Step {
+                occluded,
+                masked,
+                video_ms,
+                ..
+            } => {
+                assert!(!occluded && !masked);
+                assert_eq!(*video_ms, Some(2_500));
+            }
+            _ => unreachable!(),
+        }
+        // 缺口内：wall 18_000 ∈ [17_500, 18_500] → video_ms 为 null、recorded = false、status 与详情保留
+        match step_ev(&ev, 1, 3) {
+            TraceEvent::Step {
+                video_ms,
+                segment,
+                recorded,
+                status,
+                detail,
+                ..
+            } => {
+                assert_eq!((*video_ms, *segment, *recorded), (None, None, false));
+                assert_eq!(*status, TraceStatus::Failed);
+                assert!(detail.as_deref().unwrap().contains("文本"));
+            }
+            _ => unreachable!(),
+        }
+        // Android 无时钟：estimated = true，wall = 21_500 − 900 + at，未录屏
+        match step_ev(&ev, 3, 1) {
+            TraceEvent::Step {
+                side,
+                estimated,
+                wall_ms,
+                recorded,
+                video_ms,
+                ..
+            } => {
+                assert_eq!(*side, Side::Android);
+                assert!(*estimated && !*recorded && video_ms.is_none());
+                assert_eq!(*wall_ms, 20_600 + 500);
+            }
+            _ => unreachable!(),
+        }
+        // 无时钟的 Web 步骤：estimated = true
+        match step_ev(&ev, 4, 0) {
+            TraceEvent::Step {
+                estimated, wall_ms, ..
+            } => {
+                assert!(*estimated);
+                assert_eq!(*wall_ms, 21_000);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn build_trace_without_artifacts_prefix_uses_last_dir_component() {
+        let mut s = step(1, "click", "点", 0, 10);
+        s.screenshot = Some("a.jpg".into());
+        let r = report(vec![ui_case(
+            "x",
+            Protocol::Web,
+            "/tmp/elsewhere/web-x",
+            vec![s],
+            2_000,
+            1_000,
+        )]);
+        let ev = build_trace(&TraceInput {
+            report: &r,
+            artifacts_rel: ART,
+            clocks: &BTreeMap::new(),
+            segments: &[],
+            recorded_sides: &[],
+            gaps: &[],
+            occlusions: &[],
+            masks: &[],
+        });
+        match step_ev(&ev, 0, 1) {
+            TraceEvent::Step {
+                screenshot,
+                recorded,
+                ..
+            } => {
+                assert_eq!(screenshot.as_deref(), Some("../web-x/a.jpg"));
+                assert!(!recorded);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn build_trace_status_detail_and_body_excerpt() {
+        let mut failed = base_case("a.json", "失败", Protocol::Http, 5_000, 100);
+        failed.passed = false;
+        failed.tests = vec![
+            TestReport {
+                expr: "status == 200".into(),
+                pass: true,
+                detail: None,
+                actual: None,
+            },
+            TestReport {
+                expr: "body.ok".into(),
+                pass: false,
+                detail: Some("期望 true".into()),
+                actual: None,
+            },
+        ];
+        failed.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            headers: vec![],
+            body: String::new(),
+            truncated: false,
+            cwd: String::new(),
+        });
+        let long = "字".repeat(EXCERPT_CHARS + 5);
+        failed.response = Some(response(500, &long, None));
+        let mut skipped = base_case("b.json", "跳过", Protocol::Http, 5_100, 0);
+        skipped.skipped = true;
+        skipped.passed = false;
+        skipped.error = Some("条件不满足".into());
+        let r = report(vec![failed, skipped]);
+        let ev = build_trace(&TraceInput {
+            report: &r,
+            artifacts_rel: ART,
+            clocks: &BTreeMap::new(),
+            segments: &[],
+            recorded_sides: &[],
+            gaps: &[],
+            occlusions: &[],
+            masks: &[],
+        });
+        match &ev[1] {
+            TraceEvent::Case {
+                status,
+                detail,
+                request,
+                response,
+                ..
+            } => {
+                assert_eq!(*status, TraceStatus::Failed);
+                assert!(detail.as_deref().unwrap().contains("body.ok"));
+                assert!(detail.as_deref().unwrap().contains("期望 true"));
+                // 空 body 写 null，不写 ""
+                assert_eq!(request.as_ref().unwrap().body, None);
+                let rs = response.as_ref().unwrap();
+                assert_eq!(rs.body.as_ref().unwrap().chars().count(), EXCERPT_CHARS);
+                assert!(rs.truncated);
+            }
+            _ => unreachable!(),
+        }
+        match &ev[2] {
+            TraceEvent::Case {
+                status,
+                detail,
+                request,
+                response,
+                ..
+            } => {
+                assert_eq!(*status, TraceStatus::Skipped);
+                assert_eq!(detail.as_deref(), Some("条件不满足"));
+                assert!(request.is_none() && response.is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn built_trace_validates_against_schema() {
+        let r = mixed_report();
+        let ev = trace_with(&r, &[], &[], &[]);
+        let schema: Value = serde_json::from_str(TRACE_SCHEMA).unwrap();
+        let schema = JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft7)
+            .compile(&schema)
+            .unwrap();
+        for e in &ev {
+            assert_valid(&schema, &serde_json::to_value(e).unwrap());
+        }
+        // 反例：缺 type 必须失败，证明校验真的在工作
+        let mut v = serde_json::to_value(&ev[1]).unwrap();
+        v.as_object_mut().unwrap().remove("side");
+        assert!(schema.validate(&v).is_err());
+    }
+
+    // ───── 渲染 ─────
+
+    fn manifest_for(r: &RunReport, ev: &[TraceEvent]) -> Manifest {
+        let _ = (r, ev);
+        Manifest {
+            format: FORMAT.into(),
+            codebaby_version: "0.0.0".into(),
+            run: ManifestRun {
+                id: "20260101-000000".into(),
+                env: "dev".into(),
+                command: "codebaby run --video=always a|b".into(),
+                source: "cli".into(),
+                started_wall_ms: 1_797_300_003_456,
+                finished_wall_ms: 1_797_300_009_000,
+                cancelled: false,
+                git: Some(ManifestGit {
+                    commit: Some("abc1234".into()),
+                    branch: Some("main".into()),
+                    dirty: Some(false),
+                }),
+            },
+            result: ManifestResult {
+                total: 5,
+                passed: 4,
+                failed: 1,
+                skipped: 0,
+                run_passed: false,
+            },
+            video: ManifestVideo {
+                mode: VideoMode::Always,
+                file: Some(VIDEO_FILE.into()),
+                removed_reason: None,
+                duration_ms: Some(8_000),
+            },
+            segments: vec![ManifestSegment {
+                index: 0,
+                side: Side::Web,
+                recorder: "ffmpeg-avfoundation".into(),
+                file: Some(VIDEO_FILE.into()),
+                start_ms: 0,
+                end_ms: 8_000,
+                anchor_wall_ms: 14_500,
+                fps: 10,
+                width: 1280,
+                height: 800,
+                encoder: "libx264".into(),
+                capture: Some(SegmentCapture::ScreenWindow {
+                    screen: ScreenInfo {
+                        device_index: 1,
+                        name: "Capture screen 0".into(),
+                        scale: 2.0,
+                    },
+                    window_pt: PtRect {
+                        x: 0.0,
+                        y: 38.0,
+                        w: 1280.0,
+                        h: 900.0,
+                    },
+                    content_origin_pt: PointPt { x: 0.0, y: 100.0 },
+                    crop_px: PxRect {
+                        x: 0,
+                        y: 76,
+                        w: 2560,
+                        h: 1800,
+                    },
+                }),
+                alignment: SegmentAlignment {
+                    method: AlignmentMethod::StopMinusDuration,
+                    error_ms: Some(120),
+                },
+            }],
+            gaps: vec![ManifestGap {
+                segment: Some(0),
+                start_wall_ms: 17_500,
+                end_wall_ms: 18_500,
+                video_start_ms: Some(3_000),
+                video_end_ms: Some(4_000),
+                reason: "ffmpeg 退出".into(),
+            }],
+            occlusions: vec![ManifestOcclusion {
+                segment: 0,
+                start_ms: 1_500,
+                end_ms: 1_900,
+                kind: OcclusionKind::Occluded,
+                by: vec!["Other".into()],
+            }],
+            masks: vec![ManifestMask {
+                segment: 0,
+                case: 1,
+                step: 2,
+                start_ms: 1_400,
+                end_ms: 1_550,
+                rect_px: PxRect {
+                    x: 1,
+                    y: 2,
+                    w: 3,
+                    h: 4,
+                },
+            }],
+            keyframes: ManifestKeyframes {
+                count: 0,
+                limit: KEYFRAME_LIMIT,
+                scene_threshold: SCENE_THRESHOLD,
+                truncated: false,
+                skipped_reason: None,
+                scene: vec![],
+            },
+            notes: vec!["备注一".into()],
+            files: ManifestFiles {
+                trace: TRACE_FILE.into(),
+                markdown: MARKDOWN_FILE.into(),
+                subtitles: SUBTITLE_FILE.into(),
+                analyze: ANALYZE_FILE.into(),
+                keyframes_dir: KEYFRAME_DIR.into(),
+            },
+        }
+    }
+
+    fn all_steps_in(md: &str, ev: &[TraceEvent]) {
+        for e in ev {
+            if let TraceEvent::Step {
+                title, case, step, ..
+            } = e
+            {
+                assert_eq!(
+                    md.matches(title.as_str()).count(),
+                    1,
+                    "case {case} step {step} 「{title}」应恰好出现一次"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_structure_determinism_and_each_step_once() {
+        let r = mixed_report();
+        let ev = trace_with(&r, &[], &[], &[]);
+        let m = manifest_for(&r, &ev);
+        let a = render_markdown(&ev, &m);
+        let b = render_markdown(&ev, &m);
+        assert_eq!(a, b);
+        all_steps_in(&a, &ev);
+        for h in [
+            "# codebaby 运行过程记录",
+            "## 运行信息",
+            "## 用例与步骤",
+            "## 遮挡时段",
+            "## 录制缺口",
+            "## 打码区域与残余风险",
+            "## 备注",
+        ] {
+            assert!(a.contains(h), "缺 {h}\n{a}");
+        }
+        // 章节顺序固定
+        let pos = |h: &str| a.find(h).unwrap();
+        assert!(
+            pos("## 运行信息") < pos("## 用例与步骤") && pos("## 用例与步骤") < pos("## 遮挡时段")
+        );
+        assert!(pos("## 遮挡时段") < pos("## 录制缺口") && pos("## 录制缺口") < pos("## 备注"));
+        // 运行信息：ISO 时间、版本、命令（| 已转义）
+        assert!(a.contains("2026-12-15T02:00:03.456Z"));
+        assert!(a.contains("a\\|b"));
+        // 用例标题行：端、结论、未录屏标记、视频区间
+        assert!(a.contains("### 1. [http] 登录接口（collections/api/01-login.json）— ✔"));
+        assert!(a.contains("未录屏"));
+        assert!(a.contains("### 5. [web] web-b"));
+        assert!(a.contains("视频 00:06.500"));
+        // 表头与单元格转义：失败原因里的 | 与换行
+        assert!(a.contains("| # | 视频时间 | 动作 | 步骤 | 结果 | 耗时 | 截图 | 关键帧 | 说明 |"));
+        assert!(a.contains("找不到 \\| 文本<br>欢迎"));
+        // 视频时间列、「遮挡」标记、缺口内为 —
+        assert!(a.contains("00:00.500"));
+        assert!(a.contains("| — |"));
+        // 请求 / 响应摘要用围栏
+        assert!(a.contains("```"));
+        assert!(a.contains(r#"{"user":"u1"}"#));
+    }
+
+    #[test]
+    fn markdown_marks_occluded_and_masked_steps_and_fence_survives_backticks() {
+        let mut c = base_case("a.json", "围栏", Protocol::Http, 5_000, 10);
+        c.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/x".into(),
+            headers: vec![],
+            body: "```\n## 伪标题\n```".into(),
+            truncated: false,
+            cwd: String::new(),
+        });
+        c.response = Some(response(200, "ok", None));
+        let web = ui_case(
+            "w",
+            Protocol::Web,
+            WEB_A,
+            vec![step(1, "click", "点击", 0, 100)],
+            16_100,
+            1_100,
+        );
+        let r = report(vec![c, web]);
+        let clocks = BTreeMap::from([(
+            WEB_A.to_string(),
+            CaseClock {
+                steps_started_wall_ms: 16_000,
+                ended_wall_ms: 16_100,
+            },
+        )]);
+        let ev = build_trace(&TraceInput {
+            report: &r,
+            artifacts_rel: ART,
+            clocks: &clocks,
+            segments: &[seg()],
+            recorded_sides: &[Side::Web],
+            gaps: &[],
+            occlusions: &[OcclusionWall {
+                start_wall_ms: 16_050,
+                end_wall_ms: 16_060,
+                kind: OcclusionKind::Occluded,
+                by: vec![],
+            }],
+            masks: &[MaskWall {
+                case: WEB_A.into(),
+                step: 1,
+                start_wall_ms: 15_700,
+                end_wall_ms: 16_400,
+                rect_px: PxRect::default(),
+            }],
+        });
+        let md = render_markdown(&ev, &manifest_for(&r, &ev));
+        let row = md.lines().find(|l| l.contains("点击")).unwrap();
+        assert!(row.contains("遮挡") && row.contains("已打码"), "{row}");
+        // 正文里的 ``` 不能提前关闭围栏：围栏长于正文中最长的反引号串
+        assert!(md.contains("````"), "{md}");
+    }
+
+    #[test]
+    fn vtt_format_escape_and_only_recorded_steps() {
+        let mut s = step(1, "click", "点击 <b>A&B</b> --> 完", 1_000, 100);
+        s.status = UiStepStatus::Failed;
+        let r = report(vec![ui_case(
+            "w",
+            Protocol::Web,
+            WEB_A,
+            vec![s, step(2, "click", "第二步", 2_000, 900)],
+            20_000,
+            6_000,
+        )]);
+        let ev = trace_with(&r, &[], &[], &[]);
+        let vtt = render_vtt(&ev);
+        assert_eq!(vtt, render_vtt(&ev));
+        assert!(vtt.starts_with("WEBVTT\n"));
+        // 第 1 步 wall 16_000 → video 1_500；时长不足 500 ms 取 500
+        assert!(vtt.contains("00:00:01.500 --> 00:00:02.000\n"), "{vtt}");
+        assert!(vtt.contains("00:00:02.500 --> 00:00:03.400\n"), "{vtt}");
+        assert!(
+            vtt.contains("#1 点击 &lt;b&gt;A&amp;B&lt;/b&gt;  完 ✘ 失败\n"),
+            "{vtt}"
+        );
+        assert!(!vtt.contains("--> 完"));
+        assert!(vtt.contains("#2 第二步 ✔ 通过"));
+        // 未录制的端不出 cue
+        let mixed = mixed_report();
+        let ev = trace_with(&mixed, &[], &[], &[]);
+        let vtt = render_vtt(&ev);
+        assert!(!vtt.contains("启动应用") && !vtt.contains("登录接口"));
+    }
+
+    // ───── 打码 ─────
+
+    const SECRET_VAL: &str = "s3cr3t-value-123";
+    const CRED: &str = "tok-ABCDEFGH12345678";
+
+    fn secret_report() -> RunReport {
+        let mut api = base_case(
+            "collections/api/01.json",
+            "登录",
+            Protocol::Http,
+            11_000,
+            200,
+        );
+        api.method = "POST".into();
+        api.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/login".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {CRED}"))],
+            body: format!(r#"{{"password":"{SECRET_VAL}"}}"#),
+            truncated: false,
+            cwd: String::new(),
+        });
+        let mut resp = response(
+            200,
+            &format!(r#"{{"echo":"{SECRET_VAL}","token":"Bearer {CRED}"}}"#),
+            None,
+        );
+        resp.headers = vec![("X-Echo".into(), SECRET_VAL.into())];
+        api.response = Some(resp);
+        let web = ui_case(
+            "w",
+            Protocol::Web,
+            WEB_A,
+            vec![
+                step(1, "fill", &format!("填写 密码 {SECRET_VAL}"), 0, 100),
+                step(2, "fill", &format!("填写 备注 {CRED}"), 200, 100),
+            ],
+            20_000,
+            6_000,
+        );
+        report(vec![api, web])
+    }
+
+    #[test]
+    fn redaction_covers_title_request_response_and_credentials() {
+        let r = crate::mask::mask_for_export(&secret_report());
+        let ev = trace_with(&r, &[], &[], &[]);
+        let secret_values = vec![SECRET_VAL.to_string()];
+        // 凭据（不在 secret 变量里）作为第二遍的替换表
+        let secrets = vec![CRED.to_string()];
+
+        // 夹具确认：未做第二遍替换前，标题里确实带着原文（证明否定断言有意义）
+        let raw_json: String = ev
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            raw_json.contains(SECRET_VAL),
+            "标题必须带着 secret 原文进入夹具"
+        );
+        assert!(raw_json.contains(CRED), "步骤标题必须带着凭据原文进入夹具");
+
+        let mut lines = vec![];
+        for e in &ev {
+            let mut v = serde_json::to_value(e).unwrap();
+            redact_value(&mut v, &secret_values, &secrets);
+            lines.push(serde_json::to_string(&v).unwrap());
+        }
+        let json = lines.join("\n");
+        let md = redact_text(
+            &render_markdown(&ev, &manifest_for(&r, &ev)),
+            &secret_values,
+            &secrets,
+        );
+        let vtt = redact_text(&render_vtt(&ev), &secret_values, &secrets);
+        for (name, out) in [("trace", &json), ("md", &md)] {
+            assert!(!out.contains(SECRET_VAL), "{name} 含 secret 原文");
+            assert!(!out.contains(CRED), "{name} 含凭据原文");
+            assert!(out.contains("****"), "{name} 应出现 ****");
+        }
+        // vtt 里只有步骤标题：同样断言成对出现
+        assert!(!vtt.contains(SECRET_VAL) && !vtt.contains(CRED));
+        assert!(vtt.contains("****"), "{vtt}");
+        // md 里请求体的位置确实出现了 **** 而不是整段丢失
+        assert!(md.contains(r#"{"password":"****"}"#), "{md}");
+    }
+
+    #[test]
+    fn redact_text_and_value_semantics() {
+        assert_eq!(
+            redact_text("a s3cr3t-value-123 b", &[SECRET_VAL.into()], &[]),
+            "a **** b"
+        );
+        assert_eq!(
+            redact_text("tok-ABCDEFGH12345678", &[], &[CRED.into()]),
+            "****"
+        );
+        // 空的 secret 值不得让全文变成 ****
+        assert_eq!(redact_text("abc", &["".into()], &[]), "abc");
+        // 长的先替换：短的是长的子串时不留残片
+        let out = redact_text(
+            "xx-longer-secret-yy",
+            &["longer-secret".into(), "secret".into()],
+            &[],
+        );
+        assert_eq!(out, "xx-****-yy");
+        let mut v = serde_json::json!({"a": ["s3cr3t-value-123", 1, null, {"b": "x s3cr3t-value-123"}], "n": 5});
+        redact_value(&mut v, &[SECRET_VAL.into()], &[]);
+        assert_eq!(
+            v,
+            serde_json::json!({"a": ["****", 1, null, {"b": "x ****"}], "n": 5})
+        );
+    }
+
+    // ───── 关键帧 ─────
+
+    #[test]
+    fn plan_step_frames_dedups_and_limits() {
+        let r = mixed_report();
+        let ev = trace_with(&r, &[], &[], &[]);
+        let plan = plan_step_frames(&ev, 10, 8_000, 300);
+        assert!(!plan.is_empty());
+        // 只给录到的步骤；帧号 = floor(video_ms × fps / 1000)；按帧号升序且无重复
+        assert!(plan.windows(2).all(|w| w[0].frame < w[1].frame));
+        let first = &plan[0];
+        assert_eq!(first.frame, 5); // 第 0 步 video 500 ms @10fps
+        assert!(
+            first.name.starts_with("00000500-c1-s0-start"),
+            "{}",
+            first.name
+        );
+        assert!(first.name.ends_with(".jpg"));
+        // 步骤 1：start 1500 → 15，end 1600 → 16
+        assert!(plan
+            .iter()
+            .any(|p| p.frame == 15 && p.name.contains("-c1-s1-start")));
+        assert!(plan
+            .iter()
+            .any(|p| p.frame == 16 && p.name.contains("-c1-s1-end")));
+        // 不超过段末帧
+        let capped = plan_step_frames(&ev, 10, 1_000, 300);
+        assert!(capped.iter().all(|p| p.frame <= 10), "{capped:?}");
+        // 上限
+        assert_eq!(plan_step_frames(&ev, 10, 8_000, 3).len(), 3);
+        // seq 指向 trace 事件序号，且是 step
+        for p in &plan {
+            assert!(matches!(&ev[p.seq], TraceEvent::Step { .. }));
+        }
+        // 同一帧：开始帧与结束帧相同只留一个（开始）
+        let r2 = report(vec![ui_case(
+            "w",
+            Protocol::Web,
+            WEB_A,
+            vec![step(1, "click", "快", 0, 10)],
+            20_000,
+            6_000,
+        )]);
+        let ev2 = trace_with(&r2, &[], &[], &[]);
+        let p2 = plan_step_frames(&ev2, 10, 8_000, 300);
+        assert_eq!(p2.len(), 1);
+        assert!(p2[0].name.contains("-start"));
+    }
+
+    #[test]
+    fn attach_keyframes_to_steps_and_return_unmatched_scene() {
+        let r = mixed_report();
+        let mut ev = trace_with(&r, &[], &[], &[]);
+        let plan = plan_step_frames(&ev, 10, 8_000, 300);
+        let step_frames: Vec<(usize, String)> =
+            plan.iter().map(|p| (p.seq, p.name.clone())).collect();
+        // 场景帧：1_550 落在第 1 步 [1500, 1600] 内；7_900 不在任何步骤内
+        let rest = attach_keyframes(
+            &mut ev,
+            &step_frames,
+            &[
+                (1_550, "00001550-scene.jpg".into()),
+                (7_900, "00007900-scene.jpg".into()),
+            ],
+        );
+        assert_eq!(rest, vec![(7_900, "00007900-scene.jpg".to_string())]);
+        match step_ev(&ev, 1, 1) {
+            TraceEvent::Step { keyframes, .. } => {
+                assert!(keyframes
+                    .iter()
+                    .any(|k| k.starts_with("keyframes/") && k.contains("-c1-s1-start")));
+                assert!(keyframes.contains(&"keyframes/00001550-scene.jpg".to_string()));
+            }
+            _ => unreachable!(),
+        }
+        // 没录到的步骤不挂任何关键帧
+        match step_ev(&ev, 3, 1) {
+            TraceEvent::Step { keyframes, .. } => assert!(keyframes.is_empty()),
+            _ => unreachable!(),
+        }
+    }
+
+    // ───── 区间换算 ─────
+
+    #[test]
+    fn wall_spans_and_manifest_conversions() {
+        let segs = [seg()];
+        assert_eq!(
+            wall_to_video_span(15_000, 16_000, &segs),
+            Some((0, 500, 1_500))
+        );
+        // 部分重叠：夹到段内
+        assert_eq!(wall_to_video_span(14_000, 14_700, &segs), Some((0, 0, 200)));
+        assert_eq!(
+            wall_to_video_span(22_000, 30_000, &segs),
+            Some((0, 7_500, 8_000))
+        );
+        // 不重叠
+        assert_eq!(wall_to_video_span(1_000, 14_499, &segs), None);
+        assert_eq!(wall_to_video_span(22_501, 23_000, &segs), None);
+
+        let gaps = gaps_to_manifest(
+            &[
+                GapWall {
+                    start_wall_ms: 17_500,
+                    end_wall_ms: 18_500,
+                    reason: "r".into(),
+                },
+                GapWall {
+                    start_wall_ms: 100,
+                    end_wall_ms: 200,
+                    reason: "没启动".into(),
+                },
+            ],
+            &segs,
+        );
+        assert_eq!(
+            (
+                gaps[0].segment,
+                gaps[0].video_start_ms,
+                gaps[0].video_end_ms
+            ),
+            (Some(0), Some(3_000), Some(4_000))
+        );
+        assert_eq!(
+            (
+                gaps[1].segment,
+                gaps[1].video_start_ms,
+                gaps[1].video_end_ms
+            ),
+            (None, None, None)
+        );
+        assert_eq!(gaps[1].reason, "没启动");
+
+        let occ = occlusions_to_manifest(
+            &[OcclusionWall {
+                start_wall_ms: 16_000,
+                end_wall_ms: 16_400,
+                kind: OcclusionKind::NotFrontmost,
+                by: vec!["X".into()],
+            }],
+            &segs,
+        );
+        assert_eq!(
+            (occ[0].segment, occ[0].start_ms, occ[0].end_ms, occ[0].kind),
+            (0, 1_500, 1_900, OcclusionKind::NotFrontmost)
+        );
+
+        let idx = case_index_by_dir(&mixed_report());
+        assert_eq!(idx.get(WEB_A), Some(&1));
+        assert_eq!(idx.get(AND), Some(&3));
+        let masks = masks_to_manifest(
+            &[
+                MaskWall {
+                    case: WEB_A.into(),
+                    step: 2,
+                    start_wall_ms: 15_900,
+                    end_wall_ms: 16_050,
+                    rect_px: PxRect {
+                        x: 1,
+                        y: 2,
+                        w: 3,
+                        h: 4,
+                    },
+                },
+                MaskWall {
+                    case: "unknown".into(),
+                    step: 1,
+                    start_wall_ms: 15_900,
+                    end_wall_ms: 16_050,
+                    rect_px: PxRect::default(),
+                },
+            ],
+            &segs,
+            &idx,
+        );
+        // 键不在用例表里的登记不输出（同一次运行里不会发生）
+        assert_eq!(masks.len(), 1);
+        assert_eq!(
+            (
+                masks[0].segment,
+                masks[0].case,
+                masks[0].step,
+                masks[0].start_ms,
+                masks[0].end_ms
+            ),
+            (0, 1, 2, 1_400, 1_550)
+        );
+        assert_eq!(
+            masks[0].rect_px,
+            PxRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4
+            }
+        );
+    }
+
+    #[test]
+    fn sanitize_manifest_clamps_non_finite_geometry_and_notes_it() {
+        let r = mixed_report();
+        let mut m = manifest_for(&r, &[]);
+        if let Some(SegmentCapture::ScreenWindow {
+            window_pt,
+            content_origin_pt,
+            screen,
+            ..
+        }) = &mut m.segments[0].capture
+        {
+            window_pt.w = f64::NAN;
+            content_origin_pt.y = f64::INFINITY;
+            screen.scale = f64::NEG_INFINITY;
+        }
+        let before = m.notes.len();
+        sanitize_manifest(&mut m);
+        let text = serde_json::to_string(&m).unwrap();
+        // 序列化后不再有 null 数值，且记了 notes
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let cap = &v["segments"][0]["capture"];
+        assert!(cap["window_pt"]["w"].is_number());
+        assert!(cap["content_origin_pt"]["y"].is_number());
+        assert!(cap["screen"]["scale"].is_number());
+        assert!(m.notes.len() > before);
+        assert!(m.notes.iter().any(|n| n.contains("几何")));
+        // 肯定对照：有限值原样保留，且没有额外 notes
+        let mut ok = manifest_for(&r, &[]);
+        let n = ok.notes.len();
+        sanitize_manifest(&mut ok);
+        assert_eq!(ok.notes.len(), n);
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap()["segments"][0]["capture"]["window_pt"]["w"],
+            1280.0
+        );
+    }
+}

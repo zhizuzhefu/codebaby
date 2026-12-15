@@ -496,6 +496,17 @@ fn replace_in_case(c: &mut CaseReport, secrets: &[String]) {
     }
 }
 
+/// 收集一次运行里出现过的凭据原文（头、地址参数、命令等按名字识别出的密值），长的在前。
+/// 过程包落盘前用它对整段文本再做一遍替换（R-8a08：先整体脱敏再做凭据替换）
+pub fn report_secrets(results: &[crate::runner::CaseResult]) -> Vec<String> {
+    let mut found = vec![];
+    for r in results {
+        let mut case = CaseReport::unmasked(r, true);
+        mask_structure(&mut case, &mut found);
+    }
+    prepare(found)
+}
+
 /// 基础层：单个用例（头 / 参数 / curl / 本用例的密值）
 pub fn mask_case(case: &mut CaseReport) {
     let mut found = vec![];
@@ -1646,6 +1657,32 @@ mod tests {
         );
         // 短值、无关文本不动
         assert_eq!(m.text("期望 43，实际 42"), "期望 43，实际 42");
+    }
+
+    #[test]
+    fn report_secrets_collects_credentials_across_cases() {
+        use crate::runner::CaseResult;
+        let mut a = CaseResult::placeholder("collections/api/01.json", "a", None);
+        a.request = Some(RequestSnapshot {
+            method: "GET".into(),
+            url: "http://127.0.0.1:9/me?access_token=qry-0123456789".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
+            body: String::new(),
+            truncated: false,
+            cwd: String::new(),
+        });
+        a.url = "http://127.0.0.1:9/me?access_token=qry-0123456789".into();
+        let b = CaseResult::placeholder("collections/api/02.json", "b", None);
+        let found = report_secrets(&[a, b]);
+        // 肯定：头与地址参数里的凭据原文都被收集
+        assert!(found.iter().any(|s| s == TOKEN), "{found:?}");
+        assert!(found.iter().any(|s| s == "qry-0123456789"), "{found:?}");
+        // 已排好序：长的在前，可直接交给 replace_secrets
+        assert!(found.windows(2).all(|w| w[0].len() >= w[1].len()));
+        let out = replace_secrets(&format!("x {TOKEN} y qry-0123456789"), &found);
+        assert_eq!(out, "x **** y ****");
+        // 否定：没有凭据的运行不收集任何东西
+        assert!(report_secrets(&[CaseResult::placeholder("c.json", "c", None)]).is_empty());
     }
 
     #[test]
