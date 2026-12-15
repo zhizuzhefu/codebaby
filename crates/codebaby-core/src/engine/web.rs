@@ -3040,7 +3040,8 @@ mod tests {
                     "crop={}:{}:{}:{},scale={W}:{H},format=gray",
                     crop.w, crop.h, crop.x, crop.y
                 ))
-                .args(["-f", "rawvideo", "-"])
+                // 输出必须定帧率并限时：rawvideo 没有时间戳，不定 -r 时按输入时间基（微秒）补帧，帧数暴增
+                .args(["-r", "30", "-t", "20", "-f", "rawvideo", "-"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
