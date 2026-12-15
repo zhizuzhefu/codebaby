@@ -251,16 +251,8 @@ pub(crate) enum Cmd {
         /// 不运行依赖的流程（needs）：只跑本流程自己的步骤
         #[arg(long)]
         no_needs: bool,
-        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
-        #[arg(
-            long,
-            value_name = "MODE",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "always",
-            value_parser = ["off", "always", "failed"]
-        )]
-        video: Option<String>,
+        #[command(flatten)]
+        video: VideoOpt,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local", requires = "name")]
         remote: Option<String>,
@@ -311,16 +303,8 @@ pub(crate) enum Cmd {
         /// 不写入运行历史
         #[arg(long)]
         no_history: bool,
-        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
-        #[arg(
-            long,
-            value_name = "MODE",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "always",
-            value_parser = ["off", "always", "failed"]
-        )]
-        video: Option<String>,
+        #[command(flatten)]
+        video: VideoOpt,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local")]
         remote: Option<String>,
@@ -384,16 +368,8 @@ pub(crate) enum Cmd {
         /// Web 用例显示浏览器窗口（缺省无界面运行；也可设 CODEBABY_HEADED=1）
         #[arg(long)]
         headed: bool,
-        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
-        #[arg(
-            long,
-            value_name = "MODE",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "always",
-            value_parser = ["off", "always", "failed"]
-        )]
-        video: Option<String>,
+        #[command(flatten)]
+        video: VideoOpt,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local")]
         remote: Option<String>,
@@ -457,6 +433,26 @@ pub(crate) enum HistoryCmd {
         #[arg(long, value_name = "DURATION")]
         older_than: Option<String>,
     },
+}
+
+/// 录屏开关（run / workflow / verify 共用）
+#[derive(clap::Args, Debug, Clone, Copy)]
+pub(crate) struct VideoOpt {
+    /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
+    #[arg(
+        long = "video",
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "always",
+        value_parser = parse_video_mode
+    )]
+    pub(crate) video: Option<codebaby_core::video::VideoMode>,
+}
+
+fn parse_video_mode(s: &str) -> Result<codebaby_core::video::VideoMode, String> {
+    s.parse()
+        .map_err(|_| format!("录屏模式 {s} 无效（可选值: always, failed, off）"))
 }
 
 #[derive(Subcommand)]

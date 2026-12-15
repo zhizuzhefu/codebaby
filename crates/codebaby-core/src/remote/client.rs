@@ -844,6 +844,7 @@ fn local_command_line(spec: &RemoteExecSpec, deps: &CollectedDeps) -> String {
             spec.env.as_deref(),
             spec.dry_run,
             spec.no_needs,
+            None,
         ),
         JobKind::Verify => {
             let mut s = String::from("codebaby verify");

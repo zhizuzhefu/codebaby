@@ -154,10 +154,15 @@ impl VerifyOutcome {
 
 /// 等价 CLI 命令
 pub fn command_line(env: Option<&str>, output: Option<&str>) -> String {
-    command_line_with(env, output, &Selection::default())
+    command_line_with(env, output, &Selection::default(), None)
 }
 
-fn command_line_with(env: Option<&str>, output: Option<&str>, selection: &Selection) -> String {
+fn command_line_with(
+    env: Option<&str>,
+    output: Option<&str>,
+    selection: &Selection,
+    video: Option<crate::video::VideoMode>,
+) -> String {
     let mut s = "codebaby verify".to_string();
     if let Some(e) = env {
         s.push_str(&format!(" -e {}", quote(e)));
@@ -170,6 +175,9 @@ fn command_line_with(env: Option<&str>, output: Option<&str>, selection: &Select
     }
     for file in &selection.required_cases {
         s.push_str(&format!(" --require-case {}", quote(file)));
+    }
+    if let Some(v) = video {
+        s.push_str(&format!(" --video={}", v.as_str()));
     }
     s
 }
@@ -633,7 +641,12 @@ pub fn run(
     let meta = RunMeta {
         id,
         source: spec.source.clone(),
-        command: command_line_with(Some(&env), spec.output.as_deref(), &spec.selection),
+        command: command_line_with(
+            Some(&env),
+            spec.output.as_deref(),
+            &spec.selection,
+            spec.video,
+        ),
         env: env.clone(),
         started_at_ms,
         finished_at_ms: history::now_ms(),
@@ -785,5 +798,28 @@ fn step_report(stage: &Stage, results: &[CaseResult], status: StepStatus) -> Ste
         passed: results.iter().filter(|r| r.passed()).count(),
         failed: results.iter().filter(|r| !r.passed() && !r.skipped).count(),
         skipped: results.iter().filter(|r| r.skipped).count(),
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::*;
+    use crate::video::VideoMode;
+
+    #[test]
+    fn command_line_appends_video_mode_last() {
+        let sel = Selection {
+            workflow: Some("e2e".into()),
+            required_cases: vec!["collections/a.json".into()],
+        };
+        assert_eq!(
+            command_line_with(Some("dev"), Some("out"), &sel, Some(VideoMode::Failed)),
+            "codebaby verify -e dev -o out --workflow e2e --require-case collections/a.json --video=failed"
+        );
+        assert_eq!(
+            command_line_with(Some("dev"), None, &Selection::default(), None),
+            "codebaby verify -e dev"
+        );
+        assert_eq!(command_line(Some("dev"), None), "codebaby verify -e dev");
     }
 }

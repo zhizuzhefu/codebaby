@@ -42,7 +42,7 @@ impl RunJob {
                 session::send_spec(path.clone(), rel, Some(env.clone()), "desktop", None).command
             }
             RunJob::Workflow { name, env, dry_run } => {
-                workflow::command_line(name, Some(env), *dry_run, false)
+                workflow::command_line(name, Some(env), *dry_run, false, None)
             }
             RunJob::Verify { env } => verify::command_line(Some(env), None),
         }

@@ -112,7 +112,13 @@ pub fn load(root: &Path, name: &str) -> Result<(Project, Workflow)> {
 }
 
 /// 等价 CLI 命令
-pub fn command_line(name: &str, env: Option<&str>, dry_run: bool, skip_needs: bool) -> String {
+pub fn command_line(
+    name: &str,
+    env: Option<&str>,
+    dry_run: bool,
+    skip_needs: bool,
+    video: Option<crate::video::VideoMode>,
+) -> String {
     let mut s = format!("codebaby workflow {}", quote(name));
     if let Some(e) = env {
         s.push_str(&format!(" -e {}", quote(e)));
@@ -122,6 +128,9 @@ pub fn command_line(name: &str, env: Option<&str>, dry_run: bool, skip_needs: bo
     }
     if skip_needs {
         s.push_str(" --no-needs");
+    }
+    if let Some(v) = video {
+        s.push_str(&format!(" --video={}", v.as_str()));
     }
     s
 }
@@ -451,6 +460,7 @@ pub fn run(
             wf.env.is_none().then_some(env.as_str()),
             spec.dry_run,
             spec.skip_needs,
+            spec.video,
         ),
         env: env.clone(),
         started_at_ms,
@@ -1015,5 +1025,18 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn command_line_appends_video_mode_last() {
+        use crate::video::VideoMode;
+        assert_eq!(
+            command_line("smoke", Some("dev"), true, true, Some(VideoMode::Failed)),
+            "codebaby workflow smoke -e dev --dry-run --no-needs --video=failed"
+        );
+        assert_eq!(
+            command_line("smoke", None, false, false, None),
+            "codebaby workflow smoke"
+        );
     }
 }

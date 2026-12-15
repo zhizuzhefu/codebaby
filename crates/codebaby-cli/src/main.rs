@@ -205,13 +205,13 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             no_needs,
-            video,
+            video: VideoOpt { video },
             remote,
             local,
             remote_token_env,
         } => cmd_workflow(
             WorkflowArgs {
-                video: parse_video(video.as_deref()),
+                video,
                 no_needs,
                 name,
                 env,
@@ -237,12 +237,11 @@ fn main() -> ExitCode {
             output,
             json_stream,
             no_history,
-            video,
+            video: VideoOpt { video },
             remote,
             local,
             remote_token_env,
         } => {
-            let video = parse_video(video.as_deref());
             let selection = verify::Selection {
                 workflow,
                 required_cases,
@@ -295,7 +294,7 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             headed,
-            video,
+            video: VideoOpt { video },
             remote,
             local,
             remote_token_env,
@@ -312,7 +311,7 @@ fn main() -> ExitCode {
                 parallel,
                 output,
                 headed,
-                video: parse_video(video.as_deref()),
+                video,
             };
             cmd_run(
                 req,
@@ -366,11 +365,6 @@ struct RemoteCliOpts {
     remote: Option<String>,
     local: bool,
     remote_token_env: Option<String>,
-}
-
-/// `--video[=MODE]` 的值（clap 已限定为 off / always / failed）→ 模式
-fn parse_video(v: Option<&str>) -> Option<VideoMode> {
-    v.and_then(|s| s.parse().ok())
 }
 
 /// 有效录屏模式：命令行 `--video` → 项目 `codebaby.json` 的 `video.mode`（宽松读取，读不到当 off）

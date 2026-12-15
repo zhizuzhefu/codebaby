@@ -80,14 +80,20 @@ fn assert_ran_only(f: &Fixture, ran: &[&str], not_ran: &[&str]) {
 fn video_flag_rejects_unknown_mode() {
     let f = Fixture::new(r#"{"version":1}"#);
     f.case("x");
-    let out = f.cli(&["run", "--video=foo", "collections/x.json"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    for args in [
+        vec!["run", "--video=foo", "collections/x.json"],
+        vec!["workflow", "k", "--video=foo"],
+        vec!["verify", "--video=foo"],
+    ] {
+        let out = f.cli(&args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        // 报错点名取值与可选值，而不是泛泛的「未知参数」
+        assert!(err.contains("--video"), "{args:?}: {err}");
+        assert!(err.contains("always, failed, off"), "{args:?}: {err}");
+        assert!(!err.contains("unexpected argument"), "{args:?}: {err}");
+    }
     assert!(!f.marker("x").exists());
-    // 不带等号的取值写法被拒绝（require_equals）：`--video failed` 里 failed 当作位置参数
-    let out = f.cli(&["workflow", "k", "--video=foo"]);
-    assert_eq!(out.status.code(), Some(2));
-    let out = f.cli(&["verify", "--video=foo"]);
-    assert_eq!(out.status.code(), Some(2));
 }
 
 #[cfg(unix)]
@@ -97,12 +103,17 @@ fn video_flag_does_not_swallow_paths() {
     for args in [
         ["run", "--video=off", "collections/x.json"],
         ["run", "collections/x.json", "--video=off"],
+        // 裸 --video 后面的路径不被当作取值（本任务不录屏，只验证路径解析）
+        ["run", "--video", "collections/x.json"],
+        ["run", "collections/x.json", "--video"],
+        ["run", "--video=failed", "collections/x.json"],
     ] {
         let f = Fixture::new(r#"{"version":1}"#);
         f.case("x");
         f.case("y");
         let out = f.cli(&args);
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert!(!stderr(&out).contains("unexpected argument"));
         assert_ran_only(&f, &["x"], &["y"]);
     }
 }
@@ -135,6 +146,25 @@ fn remote_with_configured_video_is_rejected_unless_overridden_off() {
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains("录屏"), "{err}");
+
+    // workflow / verify 的配置路径同样拒绝
+    for args in [
+        vec!["workflow", "k", "--remote", addr.as_str()],
+        vec!["verify", "--remote", addr.as_str()],
+    ] {
+        let out = f.cli(&args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("录屏"), "{args:?}: {err}");
+        assert!(!err.contains("连接"), "{args:?}: {err}");
+    }
+    for args in [
+        vec!["workflow", "k", "--remote", addr.as_str(), "--video=off"],
+        vec!["verify", "--remote", addr.as_str(), "--video=off"],
+    ] {
+        let out = f.cli(&args);
+        assert!(!stderr(&out).contains("录屏"), "{args:?}: {}", stderr(&out));
+    }
 
     // --video=off 覆盖配置：不再被录屏检查拦下，走到远端路径（连不上，错误里不再是录屏拒绝）
     let out = f.cli(&["run", "--remote", &addr, "--video=off"]);
