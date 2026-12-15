@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,7 +92,18 @@ pub fn probe(ffmpeg: &Path) -> Result<FfmpegCaps> {
 /// 运行命令并返回 stdout + stderr 合并文本；不看退出码；超时强杀并报错。
 fn run_capture(ffmpeg: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    run_bounded(ffmpeg, &args, timeout, true).map(|(_, text)| text)
+    run_bounded(ffmpeg, &args, timeout, true, None).map(|(_, text)| text)
+}
+
+/// 子进程运行期间把 pid 登记在槽里，返回时（已回收）清零：中断收尾据此杀掉后处理子进程
+struct PidSlot<'a>(Option<&'a AtomicI32>);
+
+impl Drop for PidSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.0 {
+            s.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// 带超时的一次性运行：轮询到结束，超时强杀并 `wait` 回收；返回退出状态与输出文本
@@ -101,6 +113,7 @@ fn run_bounded(
     args: &[String],
     timeout: Duration,
     with_stdout: bool,
+    pid_slot: Option<&AtomicI32>,
 ) -> Result<(std::process::ExitStatus, String)> {
     let mut child = Command::new(ffmpeg)
         .args(args)
@@ -113,6 +126,11 @@ fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("无法运行 ffmpeg：{}", ffmpeg.display()))?;
+    // 声明在 child 之后：先于 child 析构，但所有返回路径在此之前都已 wait 回收
+    let _slot = PidSlot(pid_slot);
+    if let Some(s) = pid_slot {
+        s.store(child.id() as i32, Ordering::SeqCst);
+    }
     let mut readers = Vec::new();
     if with_stdout {
         readers.push(drain(child.stdout.take().expect("piped")));
@@ -483,9 +501,23 @@ pub fn run_to_completion(ffmpeg: &Path, args: &[String], timeout: Duration) -> R
     run_to_completion_log(ffmpeg, args, timeout).map(|_| ())
 }
 
+/// 同 [`run_to_completion_log`]，运行期间把子进程 pid 登记在 `pid_slot`（结束、回收后清零）
+pub fn run_to_completion_log_tracked(
+    ffmpeg: &Path,
+    args: &[String],
+    timeout: Duration,
+    pid_slot: &AtomicI32,
+) -> Result<String> {
+    let (status, log) = run_bounded(ffmpeg, args, timeout, false, Some(pid_slot))?;
+    if !status.success() {
+        bail!("ffmpeg 失败（{status}）：{}", tail_text(&log));
+    }
+    Ok(log)
+}
+
 /// 同 [`run_to_completion`]，成功时返回 stderr 全文（关键帧抽取要读 showinfo）。
 pub fn run_to_completion_log(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<String> {
-    let (status, log) = run_bounded(ffmpeg, args, timeout, false)?;
+    let (status, log) = run_bounded(ffmpeg, args, timeout, false, None)?;
     if !status.success() {
         bail!("ffmpeg 失败（{status}）：{}", tail_text(&log));
     }

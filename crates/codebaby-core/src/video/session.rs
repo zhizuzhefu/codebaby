@@ -345,11 +345,14 @@ struct Parts {
     video: PathBuf,
     /// 中断收尾停下的那一段：主线程随后写包时接着用（成片已被改名或删除）
     stopped: Mutex<Option<RecordedSegment>>,
+    /// 正在运行的后处理（打码 / 抽帧）ffmpeg 的 pid；没有为 0（审查 Minor 11）
+    post_pid: std::sync::atomic::AtomicI32,
 }
 
 impl Parts {
     /// 停止并按 D14 处理原始录像：登记过打码区域就删除（来不及打码），否则改名为成片。不写其他文件
     fn shutdown(&self) {
+        self.kill_post();
         let mut rec = lock(&self.recorder);
         match self.phase.load(Ordering::SeqCst) {
             PHASE_RECORDING => {
@@ -370,6 +373,24 @@ impl Parts {
             _ => return,
         }
         self.phase.store(PHASE_DONE, Ordering::SeqCst);
+    }
+
+    /// 杀掉正在运行的后处理 ffmpeg，并等持有它的线程回收（槽清零，至多 2 s）；
+    /// 否则进程退出后它会作为孤儿继续跑到输入结束
+    fn kill_post(&self) {
+        let pid = self.post_pid.load(Ordering::SeqCst);
+        if pid <= 0 {
+            return;
+        }
+        #[cfg(unix)]
+        // SAFETY: kill(2) 只读整数参数；pid 来自仍未被回收的子进程（回收后槽才清零）
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.post_pid.load(Ordering::SeqCst) == pid && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn finish_raw(&self, raw: &Path) {
@@ -509,6 +530,19 @@ pub struct VideoSession {
     /// 测试注入：渲染阶段 panic，验证写包故障不改变结论
     #[cfg(test)]
     inject_render_panic: bool,
+    /// 测试注入：在写包的某个时刻插入一段动作（复现与中断收尾的竞态）
+    #[cfg(test)]
+    race: Option<(Race, Box<dyn Fn() + Send>)>,
+}
+
+/// 写包过程中可插入竞态动作的时刻（测试用）
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Race {
+    /// 打码之前（原始录像还在）
+    BeforeMask,
+    /// 成片处理完、manifest 写出之前
+    AfterVideo,
 }
 
 impl Drop for VideoSession {
@@ -517,6 +551,17 @@ impl Drop for VideoSession {
         self.parts.shutdown();
         unregister(&self.parts);
     }
+}
+
+/// 测试注入：替代真实前置检查与录制器的会话工厂（入参即 `prepare` 收到的模式、证据目录与 secret 清单）
+#[cfg(test)]
+type PrepareOverride =
+    std::rc::Rc<dyn Fn(VideoMode, Option<&ArtifactsDir>, &[String]) -> VideoHandle>;
+
+#[cfg(test)]
+thread_local! {
+    static PREPARE_OVERRIDE: std::cell::RefCell<Option<PrepareOverride>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// 一次运行的录屏会话句柄（可克隆，跨工作线程共享）
@@ -540,6 +585,10 @@ impl VideoHandle {
     ) -> Result<Option<VideoHandle>> {
         if mode == VideoMode::Off {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(f) = PREPARE_OVERRIDE.with(|o| o.borrow().clone()) {
+            return Ok(Some(f(mode, artifacts, secret_values)));
         }
         let facts = preflight::gather(project, root);
         let config = project.map(|p| p.video).unwrap_or_default();
@@ -589,6 +638,7 @@ impl VideoHandle {
             raw: dir.join(RAW_FILE),
             video: dir.join(VIDEO_FILE),
             stopped: Mutex::new(None),
+            post_pid: std::sync::atomic::AtomicI32::new(0),
         });
         register(&parts);
         VideoHandle(Arc::new(Mutex::new(VideoSession {
@@ -616,6 +666,8 @@ impl VideoHandle {
             stop_error: None,
             #[cfg(test)]
             inject_render_panic: false,
+            #[cfg(test)]
+            race: None,
         })))
     }
 
@@ -960,6 +1012,39 @@ impl VideoSession {
         s.replace(&format!("{root}/"), "").replace(&root, ".")
     }
 
+    #[cfg(test)]
+    fn race(&self, at: Race) {
+        if let Some((p, f)) = &self.race {
+            if *p == at {
+                f();
+            }
+        }
+    }
+
+    /// manifest 登记的成片必须在磁盘上（审查 M4 / M5）：写包期间被中断收尾删掉了就按没有成片登记。
+    /// 返回是否改动
+    fn reconcile_video(&self, m: &mut Manifest, dir: &Path, cancelled: bool) -> bool {
+        let Some(file) = m.video.file.clone() else {
+            return false;
+        };
+        if dir.join(&file).is_file() {
+            return false;
+        }
+        m.video.file = None;
+        m.video.duration_ms = None;
+        m.video.removed_reason = Some(if cancelled {
+            RemovedReason::Interrupted
+        } else {
+            RemovedReason::Incomplete
+        });
+        for seg in &mut m.segments {
+            seg.file = None;
+        }
+        m.notes
+            .push("成片在写包期间被删除（中断收尾），manifest 按磁盘实际登记为没有成片".into());
+        true
+    }
+
     /// 对 JSON 值树每个字符串做 [`Self::scrub`]（在打码之后调用）
     fn scrub_value(&self, v: &mut serde_json::Value) {
         match v {
@@ -1222,6 +1307,8 @@ impl VideoSession {
         }
         // 被取消时只在中断宽限内尝试打码，来不及就删除（interrupted）
         let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
+        #[cfg(test)]
+        self.race(Race::BeforeMask);
         let masked = self.mask_video(&raw, &video, timeout);
         let _ = std::fs::remove_file(&raw);
         unmasked::set_pending(false);
@@ -1279,7 +1366,7 @@ impl VideoSession {
         let args = ffmpeg::mask_args(raw, video, &boxes, encoder, seg.params.fps);
         let timeout = timeout
             .unwrap_or_else(|| std::time::Duration::from_millis(60_000 + seg.duration_ms * 3));
-        ffmpeg::run_to_completion(&ffmpeg_path, &args, timeout)?;
+        ffmpeg::run_to_completion_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
         mp4::duration_ms(video)?;
         Ok(())
     }
@@ -1316,7 +1403,12 @@ impl VideoSession {
             let frames: Vec<u64> = plan.iter().map(|p| p.frame).collect();
             let pattern = kdir.join(".step-%04d.jpg");
             let args = ffmpeg::step_frame_args(video, &frames, size, &pattern);
-            ffmpeg::run_to_completion_log(&ffmpeg_path, &args, timeout)?;
+            ffmpeg::run_to_completion_log_tracked(
+                &ffmpeg_path,
+                &args,
+                timeout,
+                &self.parts.post_pid,
+            )?;
             let files = outputs("step");
             for (i, f) in files.iter().enumerate() {
                 match plan.get(i) {
@@ -1347,7 +1439,12 @@ impl VideoSession {
                 size,
                 &pattern,
             );
-            let log = ffmpeg::run_to_completion_log(&ffmpeg_path, &args, timeout)?;
+            let log = ffmpeg::run_to_completion_log_tracked(
+                &ffmpeg_path,
+                &args,
+                timeout,
+                &self.parts.post_pid,
+            )?;
             let times = ffmpeg::parse_showinfo_times(&log);
             let mut files = outputs("scene");
             if files.len() > max {
@@ -1413,6 +1510,8 @@ impl VideoSession {
         // 1. 视频：打码 → mode=failed
         let (video_present, removed_reason) =
             self.finish_video(run_passed, cancelled, &mut notices);
+        #[cfg(test)]
+        self.race(Race::AfterVideo);
 
         // 2. trace（数据源为导出层打码后的报告；所有字符串先打码再截断）
         let masked = crate::mask::mask_for_export(report);
@@ -1498,6 +1597,7 @@ impl VideoSession {
             keyframes,
         );
         package::sanitize_manifest(&mut manifest);
+        self.reconcile_video(&mut manifest, &dir, cancelled);
 
         // 5. trace / md / vtt / ANALYZE（先打码后渲染；内部不变式被破坏时 panic 只让对应文件缺失）
         let sv = self.secret_values.clone();
@@ -1547,6 +1647,14 @@ impl VideoSession {
             notices.push(format!("过程包不完整：{f}"));
         }
         manifest.notes.extend(failures);
+        // 渲染之后到写 manifest 之前成片又被删：按磁盘实际改登记，并重渲染 md 保持一致
+        if self.reconcile_video(&mut manifest, &dir, cancelled) {
+            if let Some(md) = guarded(MARKDOWN_FILE, &|| {
+                self.scrub(&package::render_markdown(&events, &manifest, &sv, &secrets))
+            }) {
+                let _ = std::fs::write(dir.join(MARKDOWN_FILE), md);
+            }
+        }
 
         // 6. manifest.json 最后原子写入（完整性标记）
         let mut value = serde_json::to_value(&manifest).expect("Manifest 可序列化");
@@ -1558,13 +1666,17 @@ impl VideoSession {
         }
 
         // 7. 结束提示（D22）
-        let video_line = if video_present {
-            format!("视频 {VIDEO_FILE}")
-        } else {
-            format!(
+        // 以写出的 manifest 为准（写包期间成片可能被中断收尾删掉）
+        let video_line = match &manifest.video.file {
+            Some(f) => format!("视频 {f}"),
+            None => format!(
                 "没有视频：{}",
-                removed_reason.map(removed_text).unwrap_or("未知原因")
-            )
+                manifest
+                    .video
+                    .removed_reason
+                    .map(removed_text)
+                    .unwrap_or("未知原因")
+            ),
         };
         let mut out = vec![format!("过程包：{rel}/（{video_line}）")];
         out.extend(notices);
@@ -2650,6 +2762,420 @@ mod tests {
                 .any(|n| n.contains("来不及打码") && n.contains("超过 1.5 秒")),
             "{notices:?}"
         );
+    }
+
+    /// 写一个 bash 假 ffmpeg（`body` 是脚本正文）
+    #[cfg(unix)]
+    fn script_ffmpeg(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/bash\n{body}")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// 打码模式（参数含 drawbox）：把 -i 的输入复制到最后一个参数
+    #[cfg(unix)]
+    const MASK_COPY: &str = r#"args=("$@"); last="${args[$((${#args[@]}-1))]}"
+case " $* " in *drawbox*)
+  prev=""; for a in "$@"; do [ "$prev" = "-i" ] && inp="$a"; prev="$a"; done
+  cp "$inp" "$last"; exit $? ;;
+esac
+"#;
+
+    #[cfg(unix)]
+    fn pid_gone(pid: i32) -> bool {
+        // SAFETY: 信号 0 只探测进程是否存在（僵尸仍返回 0，所以 ESRCH 证明已回收）
+        let r = unsafe { libc::kill(pid, 0) };
+        r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    const SIGTERM_POST_ENV: &str = "CODEBABY_TEST_SIGTERM_POST_DIR";
+
+    /// 子进程入口（只在父测试设了环境变量时运行）：登记打码区域后写包，打码用的假 ffmpeg 很慢；
+    /// 打码进行中对本进程发 SIGTERM，中断回调与 CLI 相同：shutdown_active() 后 exit
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_during_post_processing_child() {
+        let Ok(dir) = std::env::var(SIGTERM_POST_ENV) else {
+            return;
+        };
+        let root = PathBuf::from(dir);
+        let pid_file = root.join("post.pid");
+        let bin = script_ffmpeg(
+            &root,
+            "slow-ffmpeg",
+            &format!("echo $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        );
+        let artifacts = ArtifactsDir {
+            root: root.clone(),
+            dir: root.join(RUN),
+        };
+        let st = Arc::new(Mutex::new(FakeState {
+            duration_ms: 60_000,
+            error_ms: Some(120),
+            ..Default::default()
+        }));
+        let h = VideoHandle::with_recorder(
+            VideoMode::Always,
+            VideoConfig::default(),
+            artifacts.clone(),
+            Box::new(FakeRecorder {
+                st,
+                raw: artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE),
+                occlusions: vec![],
+            }),
+            Some((bin, Encoder::X264)),
+            display,
+            vec![],
+        );
+        record_web_a(&h);
+        crate::interrupt::install(|code| {
+            shutdown_active();
+            std::process::exit(i32::from(code));
+        });
+        std::thread::spawn(move || {
+            while !pid_file.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // SAFETY: 向本进程发 SIGTERM（模拟外部单独 kill codebaby）
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        });
+        let mut results = mixed_results();
+        h.stop_and_annotate(&mut results);
+        h.write_package(&report_of(&results), &results, false, false);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        panic!("SIGTERM 之后进程应已退出");
+    }
+
+    /// 审查 Minor 11：后处理（打码）进行中 codebaby 被外部 SIGTERM：退出 143，不残留后处理 ffmpeg，
+    /// 登记过打码区域的原始录像已删除
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_during_post_processing_leaves_no_ffmpeg_behind() {
+        if !fake_ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "video::session::tests::sigterm_during_post_processing_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SIGTERM_POST_ENV, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(143),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pid: i32 = std::fs::read_to_string(dir.path().join("post.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let t = std::time::Instant::now();
+        while !pid_gone(pid) {
+            if t.elapsed() > std::time::Duration::from_secs(3) {
+                // 不留下测试自己造成的孤儿
+                // SAFETY: 向残留的假 ffmpeg 发 SIGKILL
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("后处理 ffmpeg {pid} 在 codebaby 退出后仍在运行");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pkg = dir.path().join(RUN).join(PACKAGE_DIR);
+        assert!(!pkg.join(RAW_FILE).exists(), "未打码的原始录像必须已删除");
+    }
+
+    /// 审查 M3（D15 顺序）：缺口原因与 notes 先打码、再去项目根路径前缀。
+    /// secret 横跨项目根的末级目录与其后的路径时，先去前缀会把它切开、留下后半截原文
+    #[test]
+    fn gap_reasons_and_notes_are_redacted_before_path_scrub() {
+        let f = fixture(VideoMode::Always, None);
+        let root = f.dir.path().display().to_string();
+        let last = f
+            .dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let tail = "leak-suffix-0123";
+        f.h.inner().secret_values.push(format!("{last}/{tail}"));
+        let reason = format!("打开 {root}/{tail}/x 失败");
+        lock(&f.st).gaps.push(GapWall {
+            start_wall_ms: T0 + 50_000,
+            end_wall_ms: T0 + 51_000,
+            reason: reason.clone(),
+        });
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        // 录制中窗口摆放失败 → 记一条 notes（原因同样带路径与 secret）
+        assert_eq!(f.h.window_failed(&reason), None);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        let notices = finish(&f, &mut results, false, false);
+        let m = f.manifest();
+        let outputs = [
+            ("manifest.gaps", m["gaps"].to_string()),
+            ("manifest.notes", m["notes"].to_string()),
+            ("process.md", f.read(MARKDOWN_FILE)),
+            ("notices", notices.join("\n")),
+        ];
+        for (what, text) in outputs {
+            assert!(
+                !text.contains(tail),
+                "{what} 留下了 secret 的后半截：{text}"
+            );
+            assert!(text.contains("****"), "{what} 没有打码标记：{text}");
+        }
+    }
+
+    /// 审查 M4：打好码之后、写 manifest 之前中断收尾到来：已打码的 process.mp4 不能被删，manifest 与磁盘一致
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_after_masking_keeps_masked_video() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        record_web_a(&f.h);
+        let parts = f.h.parts();
+        f.h.inner().race = Some((Race::AfterVideo, Box::new(move || parts.shutdown())));
+        let mut results = mixed_results();
+        finish(&f, &mut results, false, true);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE, "{m:#}");
+        assert!(mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok());
+    }
+
+    /// 打码之前中断收尾到来（删掉原始录像）：没有成片，原因 interrupted，manifest 不登记不存在的文件
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_before_masking_leaves_no_video_and_says_interrupted() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        record_web_a(&f.h);
+        let parts = f.h.parts();
+        f.h.inner().race = Some((Race::BeforeMask, Box::new(move || parts.shutdown())));
+        let mut results = mixed_results();
+        finish(&f, &mut results, false, true);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "interrupted");
+        assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
+    }
+
+    /// 审查 M5：成片在写包期间消失（中断收尾删了它）：manifest 按磁盘实际登记为没有成片
+    #[cfg(unix)]
+    #[test]
+    fn video_vanishing_during_packaging_is_not_listed() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let video = f.pkg().join(VIDEO_FILE);
+        f.h.inner().race = Some((
+            Race::AfterVideo,
+            Box::new(move || {
+                let _ = std::fs::remove_file(&video);
+            }),
+        ));
+        let mut results = mixed_results();
+        let notices = finish(&f, &mut results, false, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert!(m["video"]["file"].is_null(), "{m:#}");
+        assert_eq!(m["video"]["removed_reason"], "incomplete");
+        assert!(m["segments"][0]["file"].is_null());
+        assert!(m["notes"].to_string().contains("写包期间被删除"));
+        assert!(notices[0].contains("没有视频"), "{notices:?}");
+    }
+
+    /// 审查 M2：关键帧抽取失败的原因（ffmpeg stderr 带绝对路径）写进 skipped_reason 前去掉项目根前缀
+    #[cfg(unix)]
+    #[test]
+    fn keyframe_failure_reason_has_no_absolute_path() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, None);
+        let bin = script_ffmpeg(
+            f.dir.path(),
+            "broken-frames-ffmpeg",
+            r#"prev=""; for a in "$@"; do [ "$prev" = "-i" ] && inp="$a"; prev="$a"; done
+echo "Error opening input file $inp: Invalid data" >&2
+exit 1
+"#,
+        );
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, false, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        let reason = m["keyframes"]["skipped_reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let root = f.dir.path().display().to_string();
+        assert!(reason.contains("关键帧抽取失败"), "{reason}");
+        assert!(
+            reason.contains(&format!("{RUN}/process/process.mp4")),
+            "原因仍应可读：{reason}"
+        );
+        assert!(!reason.contains(&root), "{reason}");
+        assert!(!m["notes"].to_string().contains(&root));
+        assert!(!f.read(MARKDOWN_FILE).contains(&root));
+    }
+
+    /// 审查 M10：场景帧恰好等于上限不算截断；超过上限才截断，且只保留上限内的帧
+    #[cfg(unix)]
+    #[test]
+    fn scene_frames_truncated_only_beyond_limit() {
+        if !fake_ready() {
+            return;
+        }
+        for (made, truncated) in [(SCENE_FRAME_LIMIT, false), (SCENE_FRAME_LIMIT + 50, true)] {
+            let f = fixture(VideoMode::Always, None);
+            // 抽帧：写 min(-frames:v, made) 帧（步骤帧那一遍没有 -frames:v，写 0 帧）
+            let body = format!(
+                r#"{MASK_COPY}args=("$@"); last="${{args[$((${{#args[@]}}-1))]}}"
+max=0; prev=""; for a in "$@"; do [ "$prev" = "-frames:v" ] && max="$a"; prev="$a"; done
+n=$max; [ $n -gt {made} ] && n={made}
+i=0; while [ $i -lt $n ]; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:$((i + 100)) duration: 1" >&2; i=$((i + 1)); done
+exit 0
+"#
+            );
+            let bin = script_ffmpeg(f.dir.path(), "frames-ffmpeg", &body);
+            f.h.inner().tools = Some((bin, Encoder::X264));
+            assert_eq!(
+                f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let mut results = mixed_results();
+            finish(&f, &mut results, false, false);
+            assert_invariants(&f, &[0]);
+            let m = f.manifest();
+            assert_eq!(m["keyframes"]["truncated"], truncated, "made={made}");
+            assert_eq!(m["keyframes"]["count"], SCENE_FRAME_LIMIT, "made={made}");
+            assert_eq!(
+                m["keyframes"]["scene"].as_array().unwrap().len(),
+                SCENE_FRAME_LIMIT
+            );
+        }
+    }
+
+    /// 审查 M12：verify 把项目上下文里的 secret 交给录屏会话（打码生效）；上下文读不到时报错，
+    /// 不以空 secret 清单继续
+    #[test]
+    fn verify_hands_project_secrets_to_the_video_session() {
+        const VERIFY_SECRET: &str = "verify-secret-value-0123";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("codebaby.json"),
+            serde_json::json!({
+                "vars": {"pw": {"value": VERIFY_SECRET, "secret": true}},
+                "video": {"mode": "always"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("collections")).unwrap();
+        std::fs::write(
+            root.join("collections/a.json"),
+            r#"{"name":"脚本","exec":{"run":"true"}}"#,
+        )
+        .unwrap();
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
+        let log = seen.clone();
+        PREPARE_OVERRIDE.with(|o| {
+            *o.borrow_mut() = Some(std::rc::Rc::new(
+                move |mode: VideoMode, artifacts: Option<&ArtifactsDir>, sv: &[String]| {
+                    log.borrow_mut().push(sv.to_vec());
+                    let artifacts = artifacts.cloned().unwrap();
+                    let h = VideoHandle::with_recorder(
+                        mode,
+                        VideoConfig::default(),
+                        artifacts.clone(),
+                        Box::new(FakeRecorder {
+                            st: Default::default(),
+                            raw: artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE),
+                            occlusions: vec![],
+                        }),
+                        None,
+                        display,
+                        sv.to_vec(),
+                    );
+                    // 只有会话自己的 secret 清单才会打到的出口：缺口原因
+                    h.web_case_unopened(&format!("浏览器参数含 {VERIFY_SECRET}"));
+                    h
+                },
+            ));
+        });
+        let spec = |root: &Path| crate::verify::VerifySpec {
+            root: root.to_path_buf(),
+            env: None,
+            selection: Default::default(),
+            output: None,
+            send_mode: false,
+            source: "cli".into(),
+            record_history: true,
+            cancel: None,
+            video: None,
+        };
+        let out = crate::verify::run(&spec(root), None, |_| {});
+        let out = out.unwrap_or_else(|e| panic!("{e:#}"));
+        let id = out.report.meta.as_ref().unwrap().id.clone();
+        assert_eq!(seen.borrow().len(), 1, "外层只建一个会话");
+        assert!(seen.borrow()[0].contains(&VERIFY_SECRET.to_string()));
+        let pkg = crate::history::runs_dir(root).join(&id).join(PACKAGE_DIR);
+        let manifest = std::fs::read_to_string(pkg.join(MANIFEST_FILE)).unwrap();
+        assert!(!manifest.contains(VERIFY_SECRET), "{manifest}");
+        assert!(manifest.contains("浏览器参数含 ****"), "{manifest}");
+        let md = std::fs::read_to_string(pkg.join(MARKDOWN_FILE)).unwrap();
+        assert!(!md.contains(VERIFY_SECRET) && md.contains("****"));
+        let all = out.notices.join("\n");
+        assert!(
+            !all.contains(VERIFY_SECRET) && all.contains("浏览器参数含 ****"),
+            "{all}"
+        );
+
+        // 环境文件坏了：上下文读不到 → verify 报错，不以空 secret 清单建会话
+        std::fs::create_dir_all(root.join("envs")).unwrap();
+        std::fs::write(root.join("envs/dev.json"), "{ 坏的 json").unwrap();
+        seen.borrow_mut().clear();
+        let r = crate::verify::run(&spec(root), None, |_| {});
+        PREPARE_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        assert!(r.is_err(), "上下文读不到必须报错");
+        assert!(seen.borrow().is_empty(), "不得以空 secret 清单建会话");
     }
 
     /// 审查 I6：对齐误差未知（first_progress）时按 1000 ms 计入打码时间窗
