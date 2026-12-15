@@ -71,15 +71,21 @@ impl Fixture {
     }
 
     fn cli(&self, args: &[&str], ffmpeg: &Path) -> Output {
-        Command::new(BIN)
-            .args(args)
+        self.cli_with(args, ffmpeg, &[])
+    }
+
+    fn cli_with(&self, args: &[&str], ffmpeg: &Path, envs: &[(&str, &Path)]) -> Output {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
             .current_dir(self.root.path())
             .env("CODEBABY_HOME", self.home.path())
             .env("CODEBABY_FFMPEG", ffmpeg)
             .env_remove("CODEBABY_BROWSER_URL")
-            .env_remove("NO_COLOR")
-            .output()
-            .expect("启动 codebaby 失败")
+            .env_remove("NO_COLOR");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("启动 codebaby 失败")
     }
 
     fn runs_dir(&self) -> PathBuf {
@@ -1001,7 +1007,20 @@ fn real_web_recording_package() {
     });
     std::fs::write(root.join("collections/rec.json"), case.to_string()).unwrap();
 
-    let out = f.cli(&["run", "--video", "--report", "json"], &tools.ffmpeg);
+    // 诊断（批次运行时设 CODEBABY_E2E_LOG_DIR）：codebaby 把几何事件写进批次目录，检出泄漏时保留，否则删掉
+    let log_dir = std::env::var_os("CODEBABY_E2E_LOG_DIR").map(PathBuf::from);
+    let geo_log = log_dir
+        .as_ref()
+        .map(|d| d.join(format!("geometry-{}.jsonl", std::process::id())));
+    let envs: Vec<(&str, &Path)> = geo_log
+        .iter()
+        .map(|p| ("CODEBABY_VIDEO_GEOMETRY_LOG", p.as_path()))
+        .collect();
+    let out = f.cli_with(
+        &["run", "--video", "--report", "json"],
+        &tools.ffmpeg,
+        &envs,
+    );
     let report_text = stdout(&out);
     let err_text = stderr(&out);
     let report: Value = serde_json::from_str(&report_text)
@@ -1063,12 +1082,14 @@ fn real_web_recording_package() {
     let mut worst_mask = (0.0f64, 0.0f64);
     let (mut max_orange, mut max_yellow, mut masked_frames) = (0usize, 0usize, 0u64);
     let mut leaks: Vec<String> = vec![];
+    let mut leak_frames: Vec<u64> = vec![];
     let frames = scan_frames(&tools, &video, size, |n, px| {
         let t = n * frame_ms;
         let orange = count(px, is_orange);
         max_orange = max_orange.max(orange);
         if orange > 10 {
             leaks.push(format!("第 {n} 帧橙色明文像素 {orange}"));
+            leak_frames.push(n);
         }
         for m in &masks {
             if t >= ms_of(m, "start_ms") && t <= ms_of(m, "end_ms") {
@@ -1077,6 +1098,7 @@ fn real_web_recording_package() {
                 masked_frames += 1;
                 if mean >= 20.0 || sd >= 10.0 {
                     leaks.push(format!("第 {n} 帧打码区域 均值 {mean:.1} 标准差 {sd:.1}"));
+                    leak_frames.push(n);
                 }
             }
         }
@@ -1085,6 +1107,7 @@ fn real_web_recording_package() {
             max_yellow = max_yellow.max(yellow);
             if yellow > 50 {
                 leaks.push(format!("第 {n} 帧露出黄色输入框 {yellow}"));
+                leak_frames.push(n);
             }
         }
     });
@@ -1110,6 +1133,36 @@ fn real_web_recording_package() {
         worst_mask.1,
         leaks.len()
     );
+    match (leak_frames.iter().min(), &log_dir) {
+        // 检出泄漏：首个泄漏帧与其前一帧存为 PNG（只有测试页与测试用 PIN），几何日志保留
+        (Some(&first), Some(dir)) => {
+            for n in [first.saturating_sub(1), first] {
+                let png = dir.join(format!("leak-{}-frame-{n:04}.png", std::process::id()));
+                let _ = Command::new(&tools.ffmpeg)
+                    .args(["-v", "error", "-i"])
+                    .arg(&video)
+                    .args([
+                        "-vf",
+                        &format!("select=eq(n\\,{n})"),
+                        "-frames:v",
+                        "1",
+                        "-y",
+                    ])
+                    .arg(&png)
+                    .status();
+                println!("LEAK-FRAME saved {}", png.display());
+            }
+            if let Some(g) = &geo_log {
+                println!("GEOMETRY-LOG {}", g.display());
+            }
+        }
+        // 没有泄漏：不落图，几何日志删掉
+        _ => {
+            if let Some(g) = &geo_log {
+                let _ = std::fs::remove_file(g);
+            }
+        }
+    }
     assert!(leaks.is_empty(), "成片露出 secret：{leaks:?}");
     assert!(masked_frames > 0, "打码时间窗内没有帧");
     assert!(
