@@ -547,6 +547,40 @@ mod tests {
         assert!(parse_duration_ms("7w").is_err());
     }
 
+    /// AC16：过程包在运行证据目录里，沿用既有清理（超出最近 30 次的已通过运行、history rm）一并删除
+    #[test]
+    fn pruning_and_rm_remove_process_package_with_run_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = now_ms();
+        let mut ids = vec![];
+        for i in 0..31u64 {
+            let started = now - (31 - i) * 60_000;
+            let id = format!("{}-{i:02}", new_run_id("cli", started));
+            let pkg = runs_dir(root).join(&id).join(crate::video::PACKAGE_DIR);
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join(crate::video::VIDEO_FILE), b"mp4").unwrap();
+            let meta = RunMeta {
+                id: id.clone(),
+                started_at_ms: started,
+                ..Default::default()
+            };
+            save(root, &RunReport::from_cases(vec![], Some(meta))).unwrap();
+            ids.push(id);
+        }
+        let oldest = runs_dir(root).join(&ids[0]);
+        assert!(!oldest.exists(), "最旧且通过的运行连同 process/ 被清理");
+        assert!(runs_dir(root)
+            .join(&ids[1])
+            .join("process/process.mp4")
+            .is_file());
+        delete(root, &ids[30]).unwrap();
+        assert!(
+            !runs_dir(root).join(&ids[30]).exists(),
+            "history rm 一并删除 process/"
+        );
+    }
+
     fn case_report(file: &str, passed: bool) -> crate::report::CaseReport {
         crate::report::CaseReport {
             file: file.into(),
