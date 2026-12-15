@@ -81,6 +81,7 @@ pub fn run(start: &Path, env: Option<&str>) -> DoctorReport {
                             ),
                         );
                     }
+                    check_video(&p, root, &mut checks);
                 }
                 Some(Err(e)) => push(
                     &mut checks,
@@ -198,6 +199,52 @@ pub fn run(start: &Path, env: Option<&str>) -> DoctorReport {
         }
     }
     DoctorReport { root, checks }
+}
+
+/// 录屏（`video.mode` 不是 off）时做与运行前相同的前置检查；off 时不检查、不加任何项（AC15）
+fn check_video(project: &Project, root: &Path, checks: &mut Vec<Check>) {
+    if project.video.mode == crate::video::VideoMode::Off {
+        return;
+    }
+    let facts = crate::video::preflight::gather(Some(project), Some(root));
+    checks.extend(video_checks(&facts));
+}
+
+/// 前置检查结果 → 检查项：每个问题一条 error；全部满足时一条 ok（ffmpeg 版本、编码器、屏幕设备、权限）
+fn video_checks(f: &crate::video::preflight::PreflightFacts) -> Vec<Check> {
+    use crate::video::ffmpeg::{pick_encoder, pick_screen, Encoder};
+    let problems = crate::video::preflight::problems(f);
+    if !problems.is_empty() {
+        return problems
+            .into_iter()
+            .map(|p| Check {
+                level: CheckLevel::Error,
+                message: format!("录屏：{p}"),
+            })
+            .collect();
+    }
+    let ready = f.caps.as_ref().and_then(|caps| {
+        let encoder = match pick_encoder(caps)? {
+            Encoder::VideoToolbox => "h264_videotoolbox",
+            Encoder::X264 => "libx264",
+        };
+        let (index, name) = pick_screen(caps)?;
+        Some(format!(
+            "录屏就绪：{}，编码器 {encoder}，屏幕 {name}（索引 {index}），已授权屏幕录制",
+            caps.version
+        ))
+    });
+    vec![match ready {
+        Some(message) => Check {
+            level: CheckLevel::Ok,
+            message,
+        },
+        // problems 为空时 macOS 上一定探测过 ffmpeg；走到这里说明探测结果缺失，不能报「就绪」
+        None => Check {
+            level: CheckLevel::Error,
+            message: "录屏：没有取得 ffmpeg 能力信息，无法确认能否录屏".into(),
+        },
+    }]
 }
 
 /// 目录总大小（字节）
@@ -602,4 +649,95 @@ fn check_base_url(
         _ => (CheckLevel::Warn, format!("baseUrl {base} 不可达（环境 {env}）：被测服务没启动，或地址不对（改地址：codebaby vars set baseUrl http://主机:端口 -e {env}）")),
     };
     checks.push(Check { level, message });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::ffmpeg::FfmpegCaps;
+    use crate::video::preflight::PreflightFacts;
+
+    fn ready_facts() -> PreflightFacts {
+        PreflightFacts {
+            is_macos: true,
+            remote_browser: false,
+            headed_config: None,
+            in_project: true,
+            fps: 10,
+            max_width: 1280,
+            ffmpeg: Ok(PathBuf::from("ffmpeg")),
+            caps: Some(FfmpegCaps {
+                version: "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers"
+                    .into(),
+                encoders: vec!["libx264".into(), "h264_videotoolbox".into()],
+                screens: vec![
+                    (0, "FaceTime HD Camera".into()),
+                    (2, "Capture screen 0".into()),
+                ],
+            }),
+            permission: Some(true),
+        }
+    }
+
+    #[test]
+    fn video_checks_ready_is_one_ok_with_details() {
+        let checks = video_checks(&ready_facts());
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].level, CheckLevel::Ok);
+        assert_eq!(
+            checks[0].message,
+            "录屏就绪：ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers，编码器 h264_videotoolbox，屏幕 Capture screen 0（索引 2），已授权屏幕录制"
+        );
+        // 只有 libx264 时报 libx264
+        let mut f = ready_facts();
+        f.caps.as_mut().unwrap().encoders = vec!["libx264".into()];
+        assert!(video_checks(&f)[0].message.contains("编码器 libx264，"));
+    }
+
+    #[test]
+    fn video_checks_one_error_per_problem() {
+        let mut f = ready_facts();
+        f.headed_config = Some(false);
+        f.remote_browser = true;
+        f.ffmpeg = Err("找不到 ffmpeg（CODEBABY_FFMPEG=/nonexistent）".into());
+        f.caps = None;
+        f.permission = Some(false);
+        let expected = crate::video::preflight::problems(&f);
+        assert_eq!(expected.len(), 4, "{expected:?}");
+        let checks = video_checks(&f);
+        assert_eq!(checks.len(), expected.len(), "{checks:?}");
+        for (c, p) in checks.iter().zip(&expected) {
+            assert_eq!(c.level, CheckLevel::Error);
+            assert!(c.message.starts_with("录屏"), "{}", c.message);
+            assert!(c.message.ends_with(p.as_str()), "{} / {p}", c.message);
+        }
+        assert!(checks.iter().any(|c| c.message.contains("ffmpeg")));
+        assert!(checks.iter().all(|c| !c.message.contains("录屏就绪")));
+    }
+
+    #[test]
+    fn video_off_adds_no_video_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("codebaby.json"), r#"{"version":1}"#).unwrap();
+        let off = run(dir.path(), None);
+        assert!(
+            off.checks.iter().all(|c| !c.message.contains("录屏")),
+            "{:?}",
+            off.checks
+        );
+        // 对照：配置不合法（fps 越界）时按开启处理并给出 error（不依赖本机 ffmpeg）
+        std::fs::write(
+            dir.path().join("codebaby.json"),
+            r#"{"version":1,"video":{"mode":"always","fps":61}}"#,
+        )
+        .unwrap();
+        let on = run(dir.path(), None);
+        assert!(
+            on.checks
+                .iter()
+                .any(|c| c.level == CheckLevel::Error && c.message.contains("video.fps")),
+            "{:?}",
+            on.checks
+        );
+    }
 }
