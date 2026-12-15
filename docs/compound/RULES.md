@@ -5,6 +5,10 @@
 
 - R-da23 提交后的源文件必须自己能编译：括号和 match 要在这次 diff 的结果里闭合、穷尽，不能靠工作区里没进提交的半截来补。来源：docs/compound/solutions/verify/2026-12-02-clean-tree-check.md · 2026-12-02
 
+## 命令行
+
+- R-7eaf 新增命令行选项时，所有生成等价命令行的地方（各入口各有一份，以全仓搜索为准）都要同步改并加断言，不能只改请求对象上的那一处。来源：08a6daa · 2026-12-15
+
 ## 验证
 
 - R-0a56 并行任务、干净树验证和审查各用独立的 CARGO_TARGET_DIR，不要多个 worktree 共用一个，否则集成测试会跑到别的分支的二进制。来源：docs/compound/solutions/verify/2026-12-02-clean-tree-check.md · 2026-12-06
@@ -14,6 +18,14 @@
 
 - R-8a08 新增或改动报告、导出、终端、`-o` 落盘、history 的输出字段时，每个会带出请求、响应或变量内容的出口都要经过 mask.rs 的打码，不能只改已知的那一处；落盘前先对内容整体脱敏，再做凭据替换。来源：docs/compound/solutions/report/2026-12-06-redaction-exits.md · 2026-12-06
 - R-9112 不要把整段错误文本直接传给单 URL 脱敏函数；须按 UTF-8 字符边界逐个抽取 URL 片段后再脱敏，避免吞掉正文或漏脱敏，也不要用字节下标切分含多字节标点的文本。来源：docs/compound/solutions/report/2026-12-11-proxy-url-redaction.md · 2026-12-11
+- R-acec 打码必须发生在截断、转义、换行折叠等任何字符串变换之前，变换之后的文本整串匹配不到 secret。来源：d843bf1 · 2026-12-15
+- R-cfd3 对外发布、需向前兼容的过程包契约 schema 必须对读方开放（允许未知字段、枚举可扩展），严格性由「schema 键集合等于序列化键集合」的测试保证，不照搬项目配置 schema 的封闭写法。来源：948e5ea · 2026-12-15
+
+## 录屏与视频
+
+- R-9a30 录屏模式下有头 Chrome 的截图参数必须与非录屏逐字一致，不得加 clip、scale 或设备像素比模拟；录屏中的页内保护（隐藏明文）不得靠文档级注入样式，须在页面内容所在的根（含 Shadow DOM）生效且不依赖脚本插入的 style。来源：docs/compound/solutions/video/2026-12-15-headed-chrome-recording.md · 2026-12-15
+- R-6e9f 录像成片改名或发布前必须先判定打码与跟踪是否失败，不能先改名再判；任何会让未打码录像保留下来的路径都要有对应测试。来源：docs/compound/solutions/video/2026-12-15-headed-chrome-recording.md · 2026-12-15
+- R-4ba4 录像与事件的时间对齐以停止时刻减成片时长为锚点，不用启动时刻；判断录像是否完整以 mp4 头能否解析为准，不以 ffmpeg 是否退出为准。来源：docs/compound/solutions/video/2026-12-15-ffmpeg-avfoundation-quirks.md · 2026-12-15
 
 ## 协议
 
