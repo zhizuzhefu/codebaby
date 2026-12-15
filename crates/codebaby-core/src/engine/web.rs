@@ -76,12 +76,38 @@ fn metrics_override(viewport: (u32, u32), native: bool) -> Option<Value> {
     })
 }
 
-/// 截图像素 / CSS 像素：非录屏模式模拟了设备像素比 1；录屏模式为屏幕的设备像素比（读不到按 1）
-fn shot_scale(native: bool, dpr: Option<f64>) -> f64 {
-    match dpr {
-        Some(d) if native && d > 0.0 => d,
-        _ => 1.0,
+/// `Page.captureScreenshot` 的参数：非录屏模式与此前逐字相同；录屏模式带 `clip`（见 [`native_clip`]）
+fn screenshot_params(clip: Option<Value>) -> Value {
+    match clip {
+        None => json!({ "format": "png" }),
+        Some(clip) => json!({ "format": "png", "clip": clip }),
     }
+}
+
+/// 录屏模式的截图区域：当前可见视口（`Page.getLayoutMetrics` 的 `cssVisualViewport`，CSS 像素），
+/// `scale` = 1 / 设备像素比，得到与视口 CSS 尺寸相同的 1 倍图（不模拟设备像素比，也不放大处理开销）
+fn native_clip(layout: &Value, dpr: f64) -> Option<Value> {
+    let v = &layout["cssVisualViewport"];
+    let n = |k: &str| v[k].as_f64();
+    let dpr = if dpr > 0.0 { dpr } else { 1.0 };
+    Some(json!({
+        "x": n("pageX")?,
+        "y": n("pageY")?,
+        "width": n("clientWidth")?,
+        "height": n("clientHeight")?,
+        "scale": 1.0 / dpr,
+    }))
+}
+
+/// PNG 宽度（IHDR）；不是 PNG 为 None
+fn png_width(bytes: &[u8]) -> Option<u32> {
+    const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || !bytes.starts_with(SIG) || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19],
+    ]))
 }
 
 /// 内容区左上角在屏幕上的位置：左右边框相等，其余的高度差都在顶部（标签栏 / 地址栏）
@@ -130,7 +156,7 @@ pub struct WebPage<'b> {
     pub viewport: (u32, u32),
     /// 录屏模式：不做视口 / 设备像素比模拟，窗口真实内容区即视口（见 [`WebPage::use_native_metrics`]）
     native_metrics: bool,
-    /// 设备像素比（录屏模式下截图的 `Shot.scale`；第一次截图时读取）
+    /// 设备像素比（录屏模式下截图 clip 的缩放用；第一次截图时读取）
     dpr: Option<f64>,
     /// 打开页面的超时（项目 timeoutMs）
     nav_timeout: Duration,
@@ -328,7 +354,7 @@ impl<'b> WebPage<'b> {
     }
 
     /// 录屏模式：清除视口模拟，此后本页（含之后打开的标签页）都不再模拟视口与设备像素比，
-    /// 页面按窗口真实内容区与屏幕的设备像素比渲染，截图的 `Shot.scale` 为设备像素比。
+    /// 页面按窗口真实内容区与屏幕的设备像素比渲染；截图用 `clip.scale = 1 / 设备像素比` 缩回 1 倍（[`native_clip`]）。
     ///
     /// 原因（真机实验，Retina 屏）：`deviceScaleFactor: 1` 的模拟下，`Page.captureScreenshot` 会让有头窗口
     /// 显示一帧按 1 倍渲染的画面（整页缩到左上一半），录进视频后输入框跑出打码框；不模拟设备像素比时不再出现。
@@ -2295,18 +2321,28 @@ impl UiDriver for WebPage<'_> {
     }
 
     fn screenshot(&mut self) -> Result<Shot> {
-        if self.native_metrics && self.dpr.is_none() {
-            self.dpr = self.eval("window.devicePixelRatio")?.as_f64();
-        }
-        let r = self.call("Page.captureScreenshot", json!({ "format": "png" }))?;
+        // 录屏模式：不模拟设备像素比（见 use_native_metrics），截图用 clip 缩回 1 倍，
+        // 尺寸与处理开销同非录屏模式；Shot.scale 按实际图宽 / 区域 CSS 宽给出
+        let clip = if self.native_metrics {
+            if self.dpr.is_none() {
+                self.dpr = self.eval("window.devicePixelRatio")?.as_f64();
+            }
+            let layout = self.call("Page.getLayoutMetrics", json!({}))?;
+            native_clip(&layout, self.dpr.unwrap_or(1.0))
+        } else {
+            None
+        };
+        let css_width = clip.as_ref().and_then(|c| c["width"].as_f64());
+        let r = self.call("Page.captureScreenshot", screenshot_params(clip))?;
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(r["data"].as_str().unwrap_or_default())
             .context("截图数据无效")?;
-        Ok(Shot {
-            bytes,
-            scale: shot_scale(self.native_metrics, self.dpr),
-        })
+        let scale = match (css_width, png_width(&bytes)) {
+            (Some(css), Some(px)) if css > 0.0 => px as f64 / css,
+            _ => 1.0,
+        };
+        Ok(Shot { bytes, scale })
     }
 
     fn attr(&mut self, el: &Element, name: &str) -> Result<Option<String>> {
@@ -2894,15 +2930,40 @@ mod tests {
         assert_eq!(metrics_override((1280, 800), true), None);
     }
 
-    /// 截图坐标倍数：非录屏恒为 1（模拟了设备像素比 1）；录屏为设备像素比，读不到或非正按 1
+    /// 非录屏模式的截图参数与此前逐字相同；录屏模式带上 clip
     #[test]
-    fn shot_scale_follows_device_pixel_ratio_only_when_native() {
-        assert_eq!(shot_scale(false, None), 1.0);
-        assert_eq!(shot_scale(false, Some(2.0)), 1.0);
-        assert_eq!(shot_scale(true, Some(2.0)), 2.0);
-        assert_eq!(shot_scale(true, Some(1.5)), 1.5);
-        assert_eq!(shot_scale(true, None), 1.0);
-        assert_eq!(shot_scale(true, Some(0.0)), 1.0);
+    fn screenshot_params_only_add_clip_when_recording() {
+        assert_eq!(screenshot_params(None), json!({ "format": "png" }));
+        let clip = json!({ "x": 0.0, "y": 120.0, "width": 1280.0, "height": 800.0, "scale": 0.5 });
+        assert_eq!(
+            screenshot_params(Some(clip.clone())),
+            json!({ "format": "png", "clip": clip })
+        );
+    }
+
+    /// 录屏模式的截图区域取当前可见视口（含滚动偏移），按 1 / 设备像素比缩放；设备像素比非正按 1
+    #[test]
+    fn native_clip_covers_visible_viewport_at_one_x() {
+        let layout = json!({ "cssVisualViewport": {
+            "pageX": 0.0, "pageY": 640.5, "clientWidth": 1280.0, "clientHeight": 800.0, "scale": 1.0
+        }});
+        assert_eq!(
+            native_clip(&layout, 2.0),
+            Some(json!({ "x": 0.0, "y": 640.5, "width": 1280.0, "height": 800.0, "scale": 0.5 }))
+        );
+        assert_eq!(native_clip(&layout, 0.0).unwrap()["scale"], json!(1.0));
+        assert_eq!(native_clip(&json!({}), 2.0), None);
+    }
+
+    #[test]
+    fn png_width_reads_ihdr() {
+        let mut png = Vec::new();
+        image::RgbImage::new(37, 5)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(png_width(&png), Some(37));
+        assert_eq!(png_width(b"not a png at all, definitely"), None);
+        assert_eq!(png_width(&png[..10]), None);
     }
 
     #[test]
