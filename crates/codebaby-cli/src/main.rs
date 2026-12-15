@@ -682,6 +682,7 @@ fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Opt
         skip_needs: a.no_needs,
         base: None,
         video: a.video,
+        video_session: None,
     };
     let is_term = fmt == "term" && !a.json_stream;
     let hook = run_hook(a.json_stream, fmt == "term");

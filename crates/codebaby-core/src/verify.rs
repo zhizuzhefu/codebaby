@@ -15,6 +15,8 @@ use crate::report::{
 use crate::runner::{self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions};
 use crate::session::{self, quote, RunRequest};
 use crate::validate::{self, ValidationIssue};
+use crate::video::session::VideoHandle;
+use crate::video::VideoMode;
 use crate::workflow::{self, SessionBase, WorkflowSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -490,6 +492,26 @@ pub fn run(
     // 对比基准：执行前读取
     let baseline = history::last_status(&spec.root, &env);
     let id = history::new_run_id(&spec.source, started_at_ms);
+    // 录屏：整次验证一个共享会话（D5），各阶段的内层运行直接使用、不检查、不收尾；
+    // 在 runStarted 之前检查，不满足即报错（运行未开始）
+    let mode = spec.video.unwrap_or(project.video.mode);
+    let video = if mode == VideoMode::Off {
+        None
+    } else {
+        VideoHandle::prepare(
+            mode,
+            Some(&project),
+            Some(&spec.root),
+            Some(&history::artifacts_for(
+                &spec.root,
+                &id,
+                spec.record_history,
+            )),
+            &runner::load_project_ctx(&spec.root, &env)
+                .map(|c| c.secret_values)
+                .unwrap_or_default(),
+        )?
+    };
     emit(RunEvent::RunStarted {
         id: id.clone(),
         env: env.clone(),
@@ -568,7 +590,8 @@ pub fn run(
                 let req = RunRequest {
                     env: Some(env.clone()),
                     output: spec.output.clone(),
-                    video: spec.video,
+                    // 外层没有会话时显式关闭，防止内层按配置另建
+                    video: Some(VideoMode::Off),
                     ..Default::default()
                 };
                 let mut s = req.to_spec(
@@ -580,6 +603,7 @@ pub fn run(
                 s.record_history = false;
                 s.opts.artifacts =
                     Some(history::artifacts_for(&spec.root, &id, spec.record_history));
+                s.opts.video = video.clone();
                 match session::run(&s, inner_hook.clone(), |_, _, _| {}) {
                     Ok(o) => {
                         notices.extend(o.notices);
@@ -603,7 +627,8 @@ pub fn run(
                     artifacts: Some(history::artifacts_for(&spec.root, &id, spec.record_history)),
                     skip_needs: false,
                     base,
-                    video: spec.video,
+                    video: Some(VideoMode::Off),
+                    video_session: video.clone(),
                 };
                 match workflow::run(&ws, inner_hook.clone(), |_| {}) {
                     Ok(o) => {
@@ -638,6 +663,9 @@ pub fn run(
         results.extend(ran);
     }
 
+    if let Some(v) = &video {
+        v.stop_and_annotate(&mut results);
+    }
     let meta = RunMeta {
         id,
         source: spec.source.clone(),
@@ -676,6 +704,14 @@ pub fn run(
             &env,
             &RunReport::new(&results, false, report.meta.clone()),
         );
+    }
+    if let Some(v) = &video {
+        let cancelled = cancelled();
+        let run_passed = report.failed == 0 && report.blocked.is_none() && !cancelled;
+        for n in v.write_package(&report, &results, run_passed, cancelled) {
+            emit(RunEvent::Notice { message: n.clone() });
+            notices.push(n);
+        }
     }
     let history_path = if spec.record_history {
         history::save(&spec.root, &report).ok()

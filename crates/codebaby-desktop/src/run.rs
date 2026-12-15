@@ -422,6 +422,7 @@ impl RunState {
                         skip_needs: false,
                         base: None,
                         video: None,
+                        video_session: None,
                     };
                     workflow::run(&spec, Some(hook), |_| {})
                         .map(|o| (o.results, o.report, Some(o.state)))

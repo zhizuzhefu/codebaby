@@ -736,7 +736,10 @@ impl Runner {
             return None;
         }
         let cfg = self.ctx.project.web.clone();
-        let headed = opts.headed
+        // 录屏只能录有界面的窗口（D7）
+        let video = opts.video.clone();
+        let headed = video.is_some()
+            || opts.headed
             || cfg.headed.unwrap_or(false)
             || std::env::var("CODEBABY_HEADED").is_ok_and(|v| v == "1" || v == "true");
         let viewport = spec.viewport.or(cfg.viewport).unwrap_or_default();
@@ -772,6 +775,11 @@ impl Runner {
             }
         }
         let browser = guard.browser.as_mut().unwrap();
+        // D8：用例之外的空白窗口放到录制区域，用例之间录到的是空白 Chrome 而不是其他应用
+        if let Some(b) = video.as_ref().and_then(|v| v.idle_bounds()) {
+            let _ = browser.place_idle_windows(b, &[]);
+        }
+        let browser_pid = browser.pid();
         let mut page = match crate::engine::web::WebPage::open(
             browser,
             (viewport.width, viewport.height),
@@ -790,6 +798,25 @@ impl Runner {
             let _ = page.inject_storage(&self.storage);
         }
         let (dir, display) = self.evidence_dir(dc, &result.name, opts);
+        if let Some(v) = &video {
+            // D7 / D2：固定窗口、带到前台，第一个 Web 用例时启动录制；失败只记缺口与提示
+            let project_viewport = cfg.viewport.unwrap_or_default();
+            let msg = match browser_pid {
+                Some(pid) => v.web_case_open(
+                    pid,
+                    &mut page,
+                    (project_viewport.width, project_viewport.height),
+                    (viewport.width, viewport.height),
+                    &result.name,
+                ),
+                None => v.window_failed("浏览器不是本机启动的进程，无法录屏"),
+            };
+            if let Some(m) = msg {
+                self.notice(m);
+            }
+            v.case_begin(&display, crate::history::now_ms());
+        }
+        let video_key = display.clone();
         let policy = cfg.screenshots.unwrap_or_default();
         let step_timeout = spec.timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS);
         let (outcomes, evidence) = self.ui_steps(
@@ -805,6 +832,9 @@ impl Runner {
             policy,
             opts,
         );
+        if let Some(v) = &video {
+            v.case_end(&video_key, crate::history::now_ms());
+        }
         if self.ctx.project.cookies {
             let now = crate::history::now_ms();
             for c in page.cookies() {
@@ -829,6 +859,12 @@ impl Runner {
             evidence: Some(evidence),
         };
         drop(page);
+        // 用例窗口关掉后，留下的空白窗口仍停在录制区域（D8）
+        if let Some(b) = video.as_ref().and_then(|v| v.idle_bounds()) {
+            if let Some(browser) = guard.browser.as_mut() {
+                let _ = browser.place_idle_windows(b, &[]);
+            }
+        }
         Some(Exchanged { resp, outcomes })
     }
 
@@ -1373,6 +1409,7 @@ impl Runner {
             d.bind_frame(step.frame.as_deref());
             let title = describe_ui_step(&step, kind);
             let at = started.elapsed().as_millis() as u64;
+            let step_wall_ms = crate::history::now_ms();
             let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(default_timeout).max(1));
             let deadline = Instant::now() + timeout;
             let key = step.action().map(|a| a.key(kind)).unwrap_or("step");
@@ -1474,6 +1511,17 @@ impl Runner {
                             Err(e) => return wait_err(e),
                         };
                         let value = step.value.clone().unwrap_or_default();
+                        // D14：密码框或填入值含 secret 变量值时登记视频打码区域（先于填写，填到一半失败也已登记）
+                        if let (UiKind::Web, Some(v)) = (kind, &opts.video) {
+                            let has_secret = self
+                                .ctx
+                                .secret_values
+                                .iter()
+                                .any(|sv| !sv.is_empty() && value.contains(sv.as_str()));
+                            if el.secret || has_secret {
+                                v.secret(&ev.dir, n, el.rect, step_wall_ms);
+                            }
+                        }
                         let mark = Mark {
                             rect: el.rect,
                             kind: MarkKind::Action,

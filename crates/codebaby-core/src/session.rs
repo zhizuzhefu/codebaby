@@ -8,6 +8,7 @@ use crate::report::{RunMeta, RunReport};
 use crate::runner::{
     self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions, Runner, SessionState,
 };
+use crate::video::session::VideoHandle;
 use crate::video::VideoMode;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -129,6 +130,7 @@ impl RunRequest {
                 cancel,
                 artifacts: None,
                 headed: self.headed,
+                video: None,
             },
             source: source.to_string(),
             command: self.command_line(),
@@ -313,6 +315,23 @@ pub fn run(
     if let (None, Some(root), false) = (&opts.artifacts, &root, opts.dry_run) {
         opts.artifacts = Some(history::artifacts_for(root, &id, spec.record_history));
     }
+    // 录屏：外层（verify）传入的会话直接用、不收尾；否则按 --video → codebaby.json 决定，
+    // 非 off 且非 dry-run 时在发出 runStarted 之前做前置检查，不满足即报错（运行未开始）
+    let own_video = match (&opts.video, opts.dry_run) {
+        (Some(_), _) | (None, true) => None,
+        (None, false) => {
+            let mode = spec.video.unwrap_or(ctx.project.video.mode);
+            let h = VideoHandle::prepare(
+                mode,
+                root.as_ref().map(|_| &ctx.project),
+                root.as_deref(),
+                opts.artifacts.as_ref(),
+                &ctx.secret_values,
+            )?;
+            opts.video = h.clone();
+            h
+        }
+    };
 
     on_start(&env, cases.len(), timeout_ms);
     emit(RunEvent::RunStarted {
@@ -332,10 +351,13 @@ pub fn run(
     if let Some(h) = &hook {
         r.set_hook(h.clone());
     }
-    let results = r.run(&cases, &opts, |_| {})?;
+    let mut results = r.run(&cases, &opts, |_| {})?;
     let mut notices = pre_notices;
     notices.extend(r.take_notices());
     let state = r.state();
+    if let Some(v) = &own_video {
+        v.stop_and_annotate(&mut results);
+    }
 
     let meta = RunMeta {
         id,
@@ -362,6 +384,14 @@ pub fn run(
             &env,
             &RunReport::new(&results, false, report.meta.clone()),
         );
+    }
+    if let Some(v) = &own_video {
+        let cancelled = report.meta.as_ref().is_some_and(|m| m.cancelled);
+        let run_passed = report.failed == 0 && report.blocked.is_none() && !cancelled;
+        for n in v.write_package(&report, &results, run_passed, cancelled) {
+            emit(RunEvent::Notice { message: n.clone() });
+            notices.push(n);
+        }
     }
     let history_path = match &root {
         Some(root) if spec.record_history && !spec.opts.dry_run => {
@@ -439,5 +469,87 @@ mod tests {
         assert_eq!(none.video, None);
         let send = send_spec(PathBuf::from("a.json"), "a.json", None, "cli", None);
         assert_eq!(send.video, Some(VideoMode::Off));
+    }
+
+    /// 项目：一个写标记文件的 exec 用例；`web.headed: false` 让录屏前置检查必然不通过
+    fn video_project() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("codebaby.json"), r#"{"web":{"headed":false}}"#).unwrap();
+        std::fs::create_dir_all(root.join("collections")).unwrap();
+        let marker = root.join("ran.txt");
+        let case = serde_json::json!({
+            "name": "标记",
+            "exec": {"run": format!("touch '{}'", marker.display())}
+        });
+        std::fs::write(root.join("collections/a.json"), case.to_string()).unwrap();
+        (dir, marker)
+    }
+
+    fn run_with(
+        root: &Path,
+        video: Option<VideoMode>,
+        dry_run: bool,
+    ) -> (Result<SessionOutcome>, Vec<String>) {
+        let spec = RunRequest {
+            paths: vec!["collections".into()],
+            dry_run,
+            video,
+            ..Default::default()
+        }
+        .to_spec(root, "cli", false, None);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let sink = events.clone();
+        let hook: EventHook = std::sync::Arc::new(move |e: &RunEvent| {
+            let name = serde_json::to_value(e)
+                .ok()
+                .and_then(|v| v["event"].as_str().map(String::from))
+                .unwrap_or_default();
+            sink.lock().unwrap().push(name);
+        });
+        let out = run(&spec, Some(hook), |_, _, _| {});
+        let got = events.lock().unwrap().clone();
+        (out, got)
+    }
+
+    /// AC1：录屏关闭（缺省 / --video=off / dry-run）时不做任何录屏检查，也不建 process/
+    #[test]
+    fn video_off_never_runs_preflight() {
+        let (dir, marker) = video_project();
+        for (video, dry_run) in [
+            (None, false),
+            (Some(VideoMode::Off), false),
+            (Some(VideoMode::Always), true),
+        ] {
+            crate::video::preflight::GATHER_CALLS.with(|c| c.set(0));
+            let (out, _) = run_with(dir.path(), video, dry_run);
+            let out = out.unwrap_or_else(|e| panic!("{video:?} dry_run={dry_run}: {e:#}"));
+            assert_eq!(
+                crate::video::preflight::GATHER_CALLS.with(|c| c.get()),
+                0,
+                "{video:?} dry_run={dry_run} 不应做录屏前置检查"
+            );
+            let id = &out.report.meta.as_ref().unwrap().id;
+            assert!(!history::runs_dir(dir.path())
+                .join(id)
+                .join("process")
+                .exists());
+        }
+        assert!(marker.exists(), "用例照常执行");
+    }
+
+    /// AC4：前置检查在执行任何用例、发出 runStarted、写历史之前失败
+    #[test]
+    fn video_preflight_failure_stops_before_anything_runs() {
+        let (dir, marker) = video_project();
+        crate::video::preflight::GATHER_CALLS.with(|c| c.set(0));
+        let (out, events) = run_with(dir.path(), Some(VideoMode::Always), false);
+        let e = format!("{:#}", out.err().expect("前置检查必须失败"));
+        assert!(e.starts_with("无法录屏，运行未开始："), "{e}");
+        assert!(e.contains("web.headed 为 false"), "{e}");
+        assert_eq!(crate::video::preflight::GATHER_CALLS.with(|c| c.get()), 1);
+        assert!(!marker.exists(), "检查必须先于第一个用例");
+        assert!(events.is_empty(), "不得发出 runStarted：{events:?}");
+        assert!(history::list(dir.path()).is_empty(), "不写历史");
     }
 }

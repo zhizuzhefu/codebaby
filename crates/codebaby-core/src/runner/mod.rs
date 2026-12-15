@@ -40,6 +40,8 @@ pub struct RunOptions {
     pub artifacts: Option<ArtifactsDir>,
     /// Web 用例显示浏览器窗口（--headed）
     pub headed: bool,
+    /// 录屏会话：由 session / workflow / verify 在运行开始前建好；None = 不录屏
+    pub video: Option<crate::video::session::VideoHandle>,
 }
 
 /// 响应快照里响应体的字符上限：用例通过
@@ -618,6 +620,7 @@ impl Runner {
                 cancel: opts.cancel.clone(),
                 artifacts: opts.artifacts.clone(),
                 headed: opts.headed,
+                video: opts.video.clone(),
                 ..Default::default()
             };
             let fail_fast = opts.fail_fast;
