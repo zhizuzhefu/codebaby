@@ -665,12 +665,7 @@ impl Browser {
         headed: bool,
         timeout: Duration,
     ) -> Result<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let user_dir =
-            std::env::temp_dir().join(format!("codebaby-browser-{}-{nanos}", std::process::id()));
+        let user_dir = std::env::temp_dir().join(user_data_dir_name());
         std::fs::create_dir_all(&user_dir)?;
         let mut cmd = Command::new(path);
         cmd.args([
@@ -883,9 +878,52 @@ impl Drop for Browser {
     }
 }
 
+/// 本机浏览器的 user-data-dir 目录名：pid + 进程内计数 + 亚秒时间。
+/// 计数保证同一进程里并行启动不撞名（macOS 的 SystemTime 只有微秒精度，撞名时 Chrome 报
+/// SingletonLock: File exists）；时间部分让 pid 被复用后的新进程也不撞上残留目录
+fn user_data_dir_name() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("codebaby-browser-{}-{seq}-{nanos}", std::process::id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 最终审查 I3：同一进程里并行启动浏览器时 user-data-dir 不能撞名
+    /// （macOS 的 SystemTime 只有微秒精度，撞名时 Chrome 报 SingletonLock: File exists）
+    #[test]
+    fn user_data_dir_names_are_unique_under_concurrent_launches() {
+        let threads = 8;
+        let per_thread = 200;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..per_thread)
+                        .map(|_| user_data_dir_name())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let names: Vec<String> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "目录名撞名");
+        let pid = format!("codebaby-browser-{}-", std::process::id());
+        assert!(names.iter().all(|n| n.starts_with(&pid)), "{names:?}");
+        // 同一线程连续两次也不同
+        assert_ne!(user_data_dir_name(), user_data_dir_name());
+    }
 
     #[test]
     fn remote_ws_address_keeps_endpoint_host_prefix_and_token() {
