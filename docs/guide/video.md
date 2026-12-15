@@ -1,0 +1,98 @@
+# Web 录屏与过程包
+
+> `codebaby guide video` · 过程包的字段与时间语义见 `codebaby guide process`
+
+Web 用例在本机有界面的 Chrome 里跑时，可以用 ffmpeg 把整个过程**真实录屏**（不是截图拼接），运行结束后得到一个**过程包**：视频、统一时间轴、可读日志、字幕、关键帧和清单。
+用途：事后复盘一次失败、把现场交给别人看，或交给 AI 逐步复核、找异常和耗时热点。codebaby 本身不调用任何大模型。
+
+- 缺省关闭，关闭时行为与不装本功能完全一致（不检查 ffmpeg、不建 `process/` 目录）
+- 第一期只录 Web；API / exec / Android / 桌面 / VNC 用例也会写进时间轴，但标「未录屏」
+- 仅本机执行：不支持远程浏览器，也不支持远端 Runner
+
+## 怎么开
+
+`codebaby.json` 的 `video`（三个字段都可省略）：
+
+```json fragment
+"video": { "mode": "failed", "fps": 10, "maxWidth": 1280 }
+```
+
+| 字段 | 缺省 | 说明 |
+|---|---|---|
+| `mode` | `off` | `off` 不录；`always` 总是保留视频；`failed` 运行全部通过时删除视频，有失败 / 阻断 / 取消才保留 |
+| `fps` | `10` | 帧率，1–60 |
+| `maxWidth` | `1280` | 成片最大宽度（像素，320–3840）；窗口更宽时等比缩小 |
+
+命令行开关 `--video` 优先于配置，`run`、`workflow <key>`、`verify` 都支持：
+
+```bash
+codebaby run --video                  # 等同 --video=always
+codebaby run --video=failed           # 只在失败时保留视频
+codebaby run --video=off              # 覆盖配置，不录（CI 上常用）
+```
+
+带值**必须写等号**（`--video=failed`）：`codebaby run --video collections/a.json` 里的路径不会被当成 `--video` 的值。`send` 单发永不录屏。
+
+## 前置条件
+
+录屏开启（且不是 `--dry-run`）时，**运行开始前**统一检查，任一不满足就退出码 2，stderr 以「无法录屏，运行未开始：」开头并逐条列出全部原因，不执行任何用例、不写历史。
+
+- macOS（第一期只支持 macOS）
+- 装了 ffmpeg：`brew install ffmpeg`；也可以用环境变量 `CODEBABY_FFMPEG` 指定路径。ffmpeg 要能列出可录制的屏幕，并带有 `h264_videotoolbox` 或 `libx264` 编码器
+- 屏幕录制权限：系统设置 → 隐私与安全性 → 屏幕录制，给运行 codebaby 的程序（终端 / codebaby.app）打开，然后重启该程序
+- 有界面的 Chrome：不能配 `web.endpoint` / `CODEBABY_BROWSER_URL`（远程浏览器），`web.headed` 不能为 `false`
+- 在项目内运行（找得到 `codebaby.json`），`video.fps` / `video.maxWidth` 在范围内
+
+远端执行（`--remote`，或 `codebaby.json` 的 `remote` 生效）与录屏互斥：客户端在连接远端之前报错，加 `--local` 在本机跑，或加 `--video=off`。
+
+`codebaby doctor` 在 `video.mode` 不是 `off` 时会逐条检查以上条件：问题各一条错误项，全部满足时给一条「录屏就绪」。想先排查环境再跑，先 `codebaby doctor`。
+
+## 运行时的注意事项
+
+- 录屏会话里 Chrome **强制有头**，窗口固定在屏幕左上角、尺寸取项目级视口（`web.viewport`，缺省 1280×800）；用例自己的视口与之不同时，视频里页面可能被裁切或留白，清单 `notes` 里会记一条
+- **录制期间不要遮挡、移动或最小化 Chrome 窗口**，也不要切到别的应用：视频录的是屏幕上看到的内容。codebaby 每个 Web 用例开始时会把窗口带到前台，并持续记录被其他应用遮挡、Chrome 不在最前、找不到窗口的时段（`manifest.occlusions`，只记应用名，不记窗口标题），与之重叠的步骤标 `occluded`
+- 整次运行是**一段连续视频**：Web 用例之间（例如跑 API 用例时）也在录，画面是停在同一位置的空白 Chrome 窗口
+- 没有 Web 用例时不启动 ffmpeg，但其余文件照写
+- ffmpeg 中途意外退出不会改变用例结论：之后不再录，缺口记入 `manifest.gaps`，运行结束提示里会有一条说明
+- Ctrl-C 会先收尾再退出（退出码 128 + 信号号），留下可读的 MP4，不会残留 ffmpeg 进程
+
+## 产物
+
+位置：本次运行证据目录下的 `process/`，写历史的运行为 `.codebaby/runs/<运行ID>/process/`，`--no-history` 时为 `.codebaby/scratch/<运行ID>/process/`。运行结束时终端会提示过程包路径。
+
+| 文件 | 一句话 |
+|---|---|
+| `process.mp4` | 真实屏幕录像，裁剪到 Chrome 窗口，secret 区域已打码 |
+| `trace.jsonl` | 统一时间轴，机器可读，是**唯一事实源**，每一步带墙钟时间与视频时间 |
+| `process.md` | 由 trace 渲染的详细操作日志，人和 AI 先读它 |
+| `steps.vtt` | WebVTT 字幕，每个录到的步骤一条（标题 + 结果），播放器里与视频对齐 |
+| `keyframes/` | 从打码后的成片抽取的关键帧：每步开始 / 结束各一帧，加画面明显变化的场景帧（抓短暂出现的提示）；文件名带视频时间 |
+| `manifest.json` | 格式版本、运行信息、录制参数、对齐误差、缺口、遮挡、打码区域 |
+| `ANALYZE.md` | 给外部 AI 的分析说明与输出格式要求 |
+
+格式是有版本的契约（`codebaby.process/1`）。字段、时间换算与版本演进规则见 [process-package](process-package.md)（`codebaby guide process`），这里不重复。
+
+## 交给 AI 分析
+
+codebaby 不做分析，只产出包。把包交给能读文件的 AI CLI，指令写在包里的 `ANALYZE.md`：
+
+```bash
+builder clink --tier pro "按 <过程包目录>/ANALYZE.md 分析这次运行，读 <过程包目录>/process.md 与 <过程包目录>/process.mp4"
+```
+
+- 能看视频的模型：读 `process.md` 了解全貌，再按其中的视频时间定位 `process.mp4`
+- 只能看图的模型：读 `process.md` + `trace.jsonl`，按步骤引用 `keyframes/` 里的帧
+- 要求模型输出的结论分四类：逐步复核、异常、耗时热点、用例本身的优化，每条带视频时间戳
+
+## 隐私：打码规则与残余风险
+
+- **文本**：trace、`process.md`、`steps.vtt`、`manifest.json` 与运行结束提示里，secret 变量的值和 Authorization、Cookie 等凭据一律是 `****`
+- **视频**：Web 的 `fill` / `select` 步骤，目标是密码框，或填入的值含 secret 变量值，该输入框区域在这一步前后的时间窗内被黑块遮住（打码在成片后处理）。关键帧抽自打码后的成片
+- 打码失败，或运行被中断来不及打码时，**不留视频**（宁可没有视频也不留明文）
+- **残余风险**：页面滚动、跳转使输入框移位，或页面在别处回显了该值，视频里仍可能看到；窗口外的其他应用若遮挡了窗口，录到的是遮挡者。清单 `notes` 里会写明这些提醒
+- 视频与关键帧是**敏感产物**：可能含有页面上的业务数据，不要提交进仓库、不要发到公开渠道；交给外部 AI 前先确认能接受它被看到
+
+## 保留与清理
+
+- `mode=failed`：运行通过时视频与关键帧被删除（`manifest.video.removed_reason` 为 `all_passed`），其余文件保留；有失败、阻断或被取消时视频保留
+- 过程包在证据目录里，随运行历史的清理（自动淘汰旧记录，或 `codebaby history rm` / `history clear`）整目录删除

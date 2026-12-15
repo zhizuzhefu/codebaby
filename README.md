@@ -40,6 +40,7 @@ AI 交付的独立验收层，辅助人对 AI 交付的成果验收。
 - 远程桌面（VNC）：内置 RFB 客户端连 macOS 屏幕共享或常见 VNC 服务端操作键鼠与剪贴板；命令行 `codebaby vnc` 支持 `--json` 结构化输出、动作后读屏与 `vnc session` 常驻会话复用连接
 - 步骤里有重复（按次数 / 时长，满足条件提前结束）、条件分支、随机等待，发现目标或失败时发通知（本机通知、日志、webhook，不运行任何命令）：拿来做定时轮询、盯号源、盯上线状态
 - 每一步自动截图，并框出点了哪里、验证了哪个元素；失败时另存页面、控制台、网络请求（Android 是界面结构和 logcat，Mac 桌面是无障碍树）
+- Web 用例可以真实录屏（`--video`，ffmpeg，仅 macOS 本机）：运行结束产出过程包——视频、统一时间轴、可读日志、字幕与关键帧，secret 输入框在视频里打码，可直接交给 AI 复盘；格式有版本、有 JSON Schema
 - HTML 报告是单个文件，截图已经嵌在里面，发给别人直接打开
 
 **结果与协作**
@@ -231,6 +232,7 @@ AI 写完之后，按 `codebaby fmt --fix` → `codebaby validate --report json`
 | gRPC / WebSocket | [grpc](docs/guide/grpc.md)、[ws](docs/guide/ws.md) |
 | 本机命令（exec） | [exec](docs/guide/exec.md) |
 | Web / Android / Mac 桌面 / 远程桌面验收 | [web](docs/guide/web.md)、[android](docs/guide/android.md)、[desktop](docs/guide/desktop.md)、[vnc](docs/guide/vnc.md) |
+| Web 录屏与过程包 | [video](docs/guide/video.md)、[process-package](docs/guide/process-package.md) |
 | 代理 | [proxy](docs/guide/proxy.md) |
 | 全部命令 | [cli](docs/guide/cli.md)，或 `codebaby --help` |
 

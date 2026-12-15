@@ -56,12 +56,14 @@ codebaby validate -e dev --report json
 codebaby run --dry-run                 # 每个用例编译出的 curl（可直接粘贴执行），不发请求
 codebaby run -e dev --report json -o out/
 codebaby run --failed                  # 只重跑最近失败的，自动带上捕获变量的前置用例
+codebaby run --video                   # Web 用例真实录屏并产出过程包（同 --video=always；带值须写等号：--video=failed / --video=off），见 `codebaby guide video`
 codebaby run --tag smoke --name 登录   # 过滤
 codebaby send collections/orders/01-创建订单.json --suggest   # 单发：完整响应 + 建议的 expect / capture
 ```
 
 - `send` 用到前面用例捕获的变量（如 `token`）时，自动先运行捕获它的用例
 
+- `--video` / `--video=always|failed|off`：`run`、`workflow <key>`、`verify` 共有，覆盖 `codebaby.json` 的 `video.mode`；只支持本机执行（远端 Runner 会拒绝，须加 `--local` 或 `--video=off`），`send` 不录屏。前置条件、产物与隐私提示见 `codebaby guide video`，格式规范见 `codebaby guide process`
 - `results[].tests[]`：`{expr, pass, detail}`，如 `{"expr": "body.code = 0", "pass": false, "detail": "期望 0，实际 4030001"}`
 - `results[].description`：用例的场景描述（用例里写了 `description` 才有）
 - `results[].request`：实际发出的请求 `{method, url, headers, body}`（变量已替换、pre 脚本和自动 Cookie 已生效）

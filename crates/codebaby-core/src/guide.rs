@@ -124,6 +124,18 @@ pub const TOPICS: &[(&str, &[&str], &str, &str)] = &[
         include_str!("../../../docs/guide/ocr.md"),
     ),
     (
+        "video",
+        &["录屏"],
+        "Web 录屏与过程包",
+        include_str!("../../../docs/guide/video.md"),
+    ),
+    (
+        "process",
+        &["过程包"],
+        "过程包规范 codebaby.process/1",
+        include_str!("../../../docs/guide/process-package.md"),
+    ),
+    (
         "control",
         &[
             "循环",
@@ -682,6 +694,18 @@ fn write_agent_entry_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_and_process_topics_are_available() {
+        let video = topic("video").expect("video 主题");
+        assert!(video.contains("--video"), "{video}");
+        assert!(video.contains("CODEBABY_FFMPEG"), "{video}");
+        assert_eq!(topic("录屏"), topic("video"));
+        let process = topic("process").expect("process 主题");
+        assert!(process.contains("codebaby.process/1"));
+        assert!(process.contains("MUST"));
+        assert_eq!(topic("过程包"), topic("process"));
+    }
+
     use super::*;
 
     /// 模板改了就必须把旧哈希记进历史：否则老项目里没人改过的 AGENTS.md 会被当成「自己维护的」，永远不会被提示更新

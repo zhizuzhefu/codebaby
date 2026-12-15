@@ -10,11 +10,11 @@
 | 集合 | 一个目录；公共请求头、标签 | 目录里的 `collection.json`（可选） |
 | 环境 | 一组变量：`baseUrl`、账号 | `envs/<环境>.json`；`baseUrl` 只写到端口，`/api/…` 写在用例 URL |
 | 断言 | 响应应该是什么样 | 用例的 `expect` |
-| 流程 | 按顺序跑几个集合 / 用例；API / Web / Android / Mac 可混在一个流程 | `codebaby.json` 的 `workflows` |
+| 流程 | 按顺序跑几个集合 / 用例；API / Web / Android / Mac 可混跑 | `codebaby.json` 的 `workflows` |
 
 ## 新建项目放哪
 
-`codebaby init --name <项目>` 建到 `~/.codebaby/projects/<项目>`（`CODEBABY_HOME` 可改根目录）。不要在业务仓库里建项目，除非用户要求；要放进仓库，写路径：`codebaby init e2e`。之后 `cd` 进项目目录再写用例。
+`codebaby init --name <项目>` 建到 `~/.codebaby/projects/<项目>`（`CODEBABY_HOME` 可改根目录）。不要在业务仓库里建项目，除非用户要求；要放进仓库写路径：`codebaby init e2e`。之后 `cd` 进项目目录写用例。
 
 ## 一个完整的用例
 
@@ -39,7 +39,7 @@
 }
 ```
 
-后面的用例直接用捕获的变量（URL、请求头、断言里都写 `{{名字}}`）：`"url": "{{baseUrl}}/orders/{{orderId}}"`、`"data.id": "{{orderId}}"`。
+后面的用例直接用捕获的变量（URL、请求头、断言都写 `{{名字}}`）：`"url": "{{baseUrl}}/orders/{{orderId}}"`、`"data.id": "{{orderId}}"`。
 
 token 这类每个用例都要带的请求头，在目录的 `collection.json` 写一次：
 
@@ -70,7 +70,7 @@ token 这类每个用例都要带的请求头，在目录的 `collection.json` �
 ## capture：从响应取值给后面的用例
 
 `"capture": { "变量名": "响应体路径" }`，响应头写 `"header:X-Trace-Id"`。取不到值时本用例失败，并写明缺哪个字段。
-一次运行里按执行顺序传给后面所有用例（跨文件、跨目录，不需要流程）。
+按执行顺序传给后面所有用例（跨文件、跨目录，不需要流程）。
 
 ## 变量：日常只需要两层
 
@@ -81,7 +81,7 @@ token 这类每个用例都要带的请求头，在目录的 `collection.json` �
 
 ## Web / Android / Mac 与多端混合
 
-`web` / `android` / `desktop`（Mac 应用）用例写步骤（点击、填写、断言文字），每步自动截图；先用 `web snapshot <url>` / `android snapshot` / `desktop snapshot <应用>` 看元素与定位（`guide web` / `android` / `desktop`）。各端用例可放进同一个流程，`capture` 的值互通（完整例子 `guide mixed`）。每个场景都要先登录：登录做成一个流程，其他流程 `"needs": ["login"]` 依赖它（登录态沿用，不重复登录）；步骤 `"as": "student"` 切换用户（`guide flow`）。
+`web` / `android` / `desktop`（Mac 应用）用例写步骤（点击、填写、断言文字），每步自动截图；先用 `web snapshot <url>` / `android snapshot` / `desktop snapshot <应用>` 看元素（`guide web` / `android` / `desktop`）。各端用例可放进同一个流程，`capture` 的值互通（完整例子 `guide mixed`）。每个场景都要先登录：登录做成一个流程，其他流程 `"needs": ["login"]` 依赖它（登录态沿用）；步骤 `"as": "student"` 切换用户（`guide flow`）。
 
 ## 本机命令 exec
 
@@ -113,4 +113,4 @@ codebaby verify -e dev            # 0 必验通过 / 1 用例失败 / 2 验收�
 
 ## 主题（`codebaby guide <主题>`）
 
-`expect` 断言 · `capture` 捕获与串联 · `vars` 变量进阶 · `flow` 流程 · `auth` 鉴权登录 · `e2e` 多步 · `mixed` 多端混合 · `data` 数据驱动 · `setup` 造数清数 · `env` 环境 · `grpc` gRPC · `ws` WebSocket · `exec` 命令 · `web` 网页 · `android` 安卓 · `desktop` Mac 桌面 · `vnc` 远程桌面 · `ocr` 文字识别 · `control` 循环通知 · `proxy` 代理 · `scripts` 脚本 · `cli` 协议 · `ref` 全部字段 · `all` 全部
+`expect` 断言 · `capture` 捕获与串联 · `vars` 变量进阶 · `flow` 流程 · `auth` 鉴权登录 · `e2e` 多步 · `mixed` 多端混合 · `data` 数据驱动 · `setup` 造数清数 · `env` 环境 · `grpc` gRPC · `ws` WebSocket · `exec` 命令 · `web` 网页 · `android` 安卓 · `desktop` Mac 桌面 · `vnc` 远程桌面 · `ocr` 文字识别 · `control` 循环通知 · `video` 录屏 · `process` 过程包 · `proxy` 代理 · `scripts` 脚本 · `cli` 协议 · `ref` 全部字段 · `all` 全部
