@@ -1011,6 +1011,7 @@ dependencies = [
  "anyhow",
  "clap",
  "codebaby-core",
+ "jsonschema",
  "notify 6.1.1",
  "rkvm",
  "serde",

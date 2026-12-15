@@ -22,5 +22,7 @@ clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
+# 录屏端到端：校验过程包 manifest / trace 符合发布的 JSON Schema（与 codebaby-core 同版本）
+jsonschema = { version = "0.17", default-features = false }
 # 模拟 VNC 服务端：远程桌面驱动 / 用例的端到端测试
 rkvm = { workspace = true, features = ["mock"] }

@@ -1,0 +1,1368 @@
+//! 录屏端到端：缺省关闭不碰 ffmpeg、前置检查在运行开始前失败、`--video=off` 覆盖配置、doctor，
+//! 以及真机录屏（`#[ignore]`：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe）。
+//!
+//! 真机测试只在本机跑：录到的是屏幕画面，所有产物都在 TempDir 里，测试结束（含失败）即删除。
+mod common;
+use common::*;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+    home: TempDir,
+    scratch: TempDir,
+}
+
+impl Fixture {
+    fn new(project: &str) -> Self {
+        let f = Fixture {
+            root: TempDir::new().unwrap(),
+            home: TempDir::new().unwrap(),
+            scratch: TempDir::new().unwrap(),
+        };
+        let d = f.root.path();
+        std::fs::write(d.join("codebaby.json"), project).unwrap();
+        std::fs::create_dir_all(d.join("collections")).unwrap();
+        std::fs::create_dir_all(d.join("envs")).unwrap();
+        std::fs::write(d.join("envs/dev.json"), r#"{"vars":{}}"#).unwrap();
+        f
+    }
+
+    fn marker(&self, name: &str) -> PathBuf {
+        self.scratch.path().canonicalize().unwrap().join(name)
+    }
+
+    /// exec 用例：跑起来就写同名标记文件
+    fn exec_case(&self, name: &str) {
+        let body = serde_json::json!({
+            "name": name,
+            "exec": {"run": format!("touch '{}'", self.marker(name).display()), "timeout": "10s"},
+            "expect": {"exitCode": 0}
+        });
+        std::fs::write(
+            self.root.path().join(format!("collections/{name}.json")),
+            body.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// 假 ffmpeg：只要被调用（任何参数）就写标记文件 `ffmpeg-called`，然后以 1 退出
+    #[cfg(unix)]
+    fn fake_ffmpeg(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self
+            .scratch
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("fake-ffmpeg");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+                self.marker("ffmpeg-called").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn cli(&self, args: &[&str], ffmpeg: &Path) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(self.root.path())
+            .env("CODEBABY_HOME", self.home.path())
+            .env("CODEBABY_FFMPEG", ffmpeg)
+            .env_remove("CODEBABY_BROWSER_URL")
+            .env_remove("NO_COLOR")
+            .output()
+            .expect("启动 codebaby 失败")
+    }
+
+    fn runs_dir(&self) -> PathBuf {
+        self.root.path().join(".codebaby/runs")
+    }
+
+    /// `.codebaby/runs/*.json`（历史记录文件）
+    fn history_files(&self) -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(self.runs_dir()) else {
+            return vec![];
+        };
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect()
+    }
+
+    /// 所有运行证据目录下的 `process/`
+    fn process_dirs(&self) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for base in [self.runs_dir(), self.root.path().join(".codebaby/scratch")] {
+            if let Ok(rd) = std::fs::read_dir(base) {
+                for e in rd.flatten() {
+                    let p = e.path().join("process");
+                    if p.exists() {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// AC1：没有 video 配置、没有 --video 时不做前置检查、不启动 ffmpeg、不建 process/，输出里没有 videoMs
+#[cfg(unix)]
+#[test]
+fn video_off_by_default_never_touches_ffmpeg() {
+    let f = Fixture::new(r#"{"version":1}"#);
+    f.exec_case("x");
+    let ffmpeg = f.fake_ffmpeg();
+    let called = f.marker("ffmpeg-called");
+
+    let out = f.cli(&["run", "--report", "json"], &ffmpeg);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(f.marker("x").exists(), "用例应该被运行");
+    assert!(!stdout(&out).contains("videoMs"), "{}", stdout(&out));
+    let out = f.cli(&["run", "--json-stream"], &ffmpeg);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("runStarted"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("videoMs"), "{}", stdout(&out));
+
+    assert!(!called.exists(), "录屏关闭时不得调用 ffmpeg");
+    assert!(f.process_dirs().is_empty(), "{:?}", f.process_dirs());
+    let history = f.history_files();
+    assert_eq!(history.len(), 2, "{history:?}");
+    for h in &history {
+        let text = std::fs::read_to_string(h).unwrap();
+        assert!(!text.contains("videoMs"), "{}", h.display());
+    }
+
+    // 对照（防假阳性）：同一个假 ffmpeg 在录屏开启时确实会被前置检查调用，标记文件能抓住它
+    #[cfg(target_os = "macos")]
+    {
+        let out = f.cli(&["run", "--video"], &ffmpeg);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(called.exists(), "开启录屏时前置检查应调用 ffmpeg");
+    }
+}
+
+/// AC4：前置检查失败 → 退出 2、逐条列出原因、没有执行任何用例、没有 runStarted、不写历史；--dry-run 不检查
+#[cfg(unix)]
+#[test]
+fn preflight_failure_exits_2_before_any_case() {
+    let f = Fixture::new(r#"{"version":1,"web":{"headed":false,"endpoint":"http://127.0.0.1:9"}}"#);
+    f.exec_case("ran");
+    let missing = f.scratch.path().join("no-such-ffmpeg");
+
+    for args in [
+        vec!["run", "--video"],
+        vec!["run", "--video", "--json-stream"],
+    ] {
+        let out = f.cli(&args, &missing);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("无法录屏，运行未开始："), "{err}");
+        assert!(err.contains("web.headed 为 false"), "{err}");
+        assert!(
+            err.contains("配置了远程浏览器（web.endpoint / CODEBABY_BROWSER_URL）"),
+            "{err}"
+        );
+        assert!(err.contains("找不到 ffmpeg（CODEBABY_FFMPEG="), "{err}");
+        assert!(err.contains("--video=off"), "{err}");
+        assert!(!stdout(&out).contains("runStarted"), "{}", stdout(&out));
+    }
+    assert!(!f.marker("ran").exists(), "前置检查必须在任何用例之前");
+    assert!(f.history_files().is_empty(), "{:?}", f.history_files());
+    assert!(f.process_dirs().is_empty());
+
+    // --dry-run 不做检查：假 ffmpeg 不被调用
+    let ffmpeg = f.fake_ffmpeg();
+    let out = f.cli(&["run", "--video", "--dry-run"], &ffmpeg);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!f.marker("ffmpeg-called").exists());
+    assert!(!f.marker("ran").exists());
+}
+
+/// AC3 / AC1：codebaby.json 开启录屏，命令行 --video=off 覆盖：不检查、不碰 ffmpeg、照常运行
+#[cfg(unix)]
+#[test]
+fn video_off_flag_overrides_config() {
+    let f = Fixture::new(r#"{"version":1,"video":{"mode":"always"}}"#);
+    f.exec_case("x");
+    let ffmpeg = f.fake_ffmpeg();
+    let called = f.marker("ffmpeg-called");
+
+    let out = f.cli(&["run", "--video=off", "--report", "json"], &ffmpeg);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(f.marker("x").exists());
+    assert!(!called.exists(), "--video=off 时不得调用 ffmpeg");
+    assert!(f.process_dirs().is_empty());
+    assert!(!stdout(&out).contains("videoMs"));
+
+    // 对照：不加 --video=off 时按配置开启，前置检查拦下（假 ffmpeg 无法运行）
+    std::fs::remove_file(f.marker("x")).unwrap();
+    let out = f.cli(&["run"], &ffmpeg);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("无法录屏，运行未开始："));
+    assert!(!f.marker("x").exists());
+    #[cfg(target_os = "macos")]
+    assert!(called.exists());
+}
+
+/// AC15：开启录屏时 doctor 给出录屏相关的 error 项并以非 0 退出；关闭时没有任何录屏项
+#[test]
+fn doctor_reports_video_problems_only_when_enabled() {
+    let parse = |o: &Output| -> Vec<(String, String)> {
+        let v: Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("doctor --json 不是 JSON：{e}\n{}", stdout(o)));
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["level"].as_str().unwrap().to_string(),
+                    c["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let f = Fixture::new(r#"{"version":1,"video":{"mode":"always"}}"#);
+    let missing = f.scratch.path().join("no-such-ffmpeg");
+    let out = f.cli(&["doctor", "--json"], &missing);
+    let checks = parse(&out);
+    assert_ne!(out.status.code(), Some(0), "{checks:?}");
+    assert!(
+        checks
+            .iter()
+            .any(|(l, m)| l == "error" && m.contains("录屏") && m.contains("ffmpeg")),
+        "{checks:?}"
+    );
+    assert!(!checks.iter().any(|(_, m)| m.contains("录屏就绪")));
+
+    for project in [
+        r#"{"version":1}"#,
+        r#"{"version":1,"video":{"mode":"off"}}"#,
+    ] {
+        let f = Fixture::new(project);
+        let out = f.cli(&["doctor", "--json"], &missing);
+        let checks = parse(&out);
+        assert!(!checks.is_empty(), "{project}");
+        assert!(
+            checks.iter().all(|(_, m)| !m.contains("录屏")),
+            "{project}: {checks:?}"
+        );
+    }
+}
+
+// ───────────────────────── 真机（#[ignore]） ─────────────────────────
+
+/// 真机测试要用的外部工具
+struct RealTools {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+/// 真机前提：macOS、ffmpeg / ffprobe、Chrome、屏幕录制权限；缺一项打印原因并返回 None
+fn real_tools() -> Option<RealTools> {
+    let skip = |why: &str| {
+        println!("跳过真机录屏测试：{why}");
+        None
+    };
+    if !cfg!(target_os = "macos") {
+        return skip("录屏只支持 macOS");
+    }
+    let ffmpeg = match codebaby_core::video::ffmpeg::locate() {
+        Ok(p) => p,
+        Err(e) => return skip(&e),
+    };
+    let ffprobe = ffmpeg.with_file_name("ffprobe");
+    if !ffprobe.is_file() {
+        return skip("ffmpeg 旁边没有 ffprobe");
+    }
+    if let Err(e) = codebaby_core::engine::cdp::find_browser(None) {
+        return skip(&format!("找不到 Chrome：{e:#}"));
+    }
+    if codebaby_core::video::screen::screen_capture_allowed() != Some(true) {
+        return skip("没有屏幕录制权限");
+    }
+    Some(RealTools { ffmpeg, ffprobe })
+}
+
+/// 测试结束（含 panic）时结束遗留的录屏 ffmpeg 与 Chrome：ffmpeg 的命令行里是相对项目根的
+/// `./.codebaby/runs/<运行 ID>/process/…`，按运行 ID 匹配；`extra` 是另外要结束的命令行片段
+struct KillGuard {
+    root: PathBuf,
+    extra: Vec<String>,
+}
+
+impl KillGuard {
+    fn new(root: &Path) -> Self {
+        KillGuard {
+            root: root.to_path_buf(),
+            extra: vec![],
+        }
+    }
+}
+
+impl Drop for KillGuard {
+    fn drop(&mut self) {
+        let mut patterns = self.extra.clone();
+        for base in ["runs", "scratch"] {
+            if let Ok(rd) = std::fs::read_dir(self.root.join(".codebaby").join(base)) {
+                for e in rd.flatten().filter(|e| e.path().is_dir()) {
+                    patterns.push(format!("{base}/{}/", e.file_name().to_string_lossy()));
+                }
+            }
+        }
+        for p in patterns {
+            let _ = Command::new("pkill").args(["-9", "-f", &p]).status();
+        }
+    }
+}
+
+/// 命令行匹配 `pattern` 的进程（`pgrep -fl`）
+fn pgrep(pattern: &str) -> String {
+    let out = Command::new("pgrep")
+        .args(["-fl", pattern])
+        .output()
+        .expect("pgrep");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn ffprobe_json(tools: &RealTools, path: &Path) -> Value {
+    let out = Command::new(&tools.ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .arg("stream=codec_name,pix_fmt,avg_frame_rate,width,height:format=duration")
+        .args(["-of", "json"])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    assert!(out.status.success(), "{}", stderr(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn probe_size(tools: &RealTools, path: &Path) -> (usize, usize) {
+    let v = ffprobe_json(tools, path);
+    let s = &v["streams"][0];
+    (
+        s["width"].as_u64().unwrap() as usize,
+        s["height"].as_u64().unwrap() as usize,
+    )
+}
+
+/// 解码成 RGB24；`vf` 为空时原尺寸
+fn decode_rgb(tools: &RealTools, path: &Path, vf: &str) -> Vec<u8> {
+    let mut cmd = Command::new(&tools.ffmpeg);
+    cmd.args(["-v", "error", "-i"]).arg(path);
+    if !vf.is_empty() {
+        cmd.args(["-vf", vf]);
+    }
+    let out = cmd
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("ffmpeg 解码");
+    assert!(out.status.success(), "{}", stderr(&out));
+    out.stdout
+}
+
+/// 成片第 n 帧（帧号 = ⌊video_ms × fps / 1000⌋，与关键帧抽取同一口径），原尺寸 RGB24
+fn frame_at(tools: &RealTools, video: &Path, n: u64, size: (usize, usize)) -> Vec<u8> {
+    let px = decode_rgb(tools, video, &format!("select=eq(n\\,{n})"));
+    let len = size.0 * size.1 * 3;
+    assert!(px.len() >= len, "第 {n} 帧不存在（{} 字节）", px.len());
+    px[..len].to_vec()
+}
+
+type Rgb = (u8, u8, u8);
+
+fn count(px: &[u8], pred: impl Fn(Rgb) -> bool) -> usize {
+    px.as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|[r, g, b]| pred((*r, *g, *b)))
+        .count()
+}
+
+// 颜色判定留出显示器色彩管理的余量（#FF00FF 在屏幕上约为 (232,0,240)）
+fn is_magenta((r, g, b): Rgb) -> bool {
+    r > 180 && g < 80 && b > 180
+}
+fn is_yellow((r, g, b): Rgb) -> bool {
+    r > 200 && g > 200 && b < 80
+}
+fn is_green((r, g, b): Rgb) -> bool {
+    r < 80 && g > 180 && b < 80
+}
+
+/// 计时色块的三种颜色（页面脚本 COLORS 的同序）
+const CLOCK_COLORS: [&str; 3] = ["red", "blue", "cyan"];
+
+fn clock_color(px: &[u8]) -> Option<usize> {
+    let preds: [fn(Rgb) -> bool; 3] = [
+        |(r, g, b)| r > 180 && g < 80 && b < 80,
+        |(r, g, b)| r < 80 && g < 80 && b > 180,
+        |(r, g, b)| r < 80 && g > 180 && b > 180,
+    ];
+    let counts: Vec<usize> = preds.iter().map(|p| count(px, p)).collect();
+    let (i, n) = counts.iter().enumerate().max_by_key(|(_, n)| **n).unwrap();
+    // 320 宽的缩小帧里色块约 2900 像素；没画出来（Chrome 截图瞬间的半帧）时为 None
+    (*n >= 1000 && counts.iter().filter(|c| **c >= 1000).count() == 1).then_some(i)
+}
+
+/// 矩形区域（输出像素）RGB 全通道的均值与标准差
+fn region_stats(px: &[u8], width: usize, r: &Value) -> (f64, f64) {
+    let (x, y, w, h) = (
+        r["x"].as_u64().unwrap() as usize,
+        r["y"].as_u64().unwrap() as usize,
+        r["w"].as_u64().unwrap() as usize,
+        r["h"].as_u64().unwrap() as usize,
+    );
+    let mut vals = vec![];
+    for row in y..y + h {
+        let start = (row * width + x) * 3;
+        vals.extend(px[start..start + w * 3].iter().map(|v| *v as f64));
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+    (mean, var.sqrt())
+}
+
+fn md_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}.{:03}",
+        ms / 60_000,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
+fn vtt_time(ms: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
+/// 关键帧文件名（规范第 8 节）：`<video_ms 至少 8 位>-c<case>-s<step>-start|end[-N].jpg` 或 `<video_ms>-scene[-N].jpg`
+#[derive(Debug, PartialEq)]
+enum FrameName {
+    Step {
+        ms: u64,
+        case: u64,
+        step: u64,
+        end: bool,
+    },
+    Scene {
+        ms: u64,
+    },
+}
+
+fn parse_frame_name(name: &str) -> Option<FrameName> {
+    let stem = name.strip_suffix(".jpg")?;
+    let (digits, rest) = stem.split_once('-')?;
+    if digits.len() < 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms: u64 = digits.parse().ok()?;
+    // 去掉重名后缀 -N
+    let strip_dup = |s: &str| -> Option<String> {
+        match s.rsplit_once('-') {
+            Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(head.to_string())
+            }
+            _ => Some(s.to_string()),
+        }
+    };
+    let rest = strip_dup(rest)?;
+    if rest == "scene" {
+        return Some(FrameName::Scene { ms });
+    }
+    let rest = rest.strip_prefix('c')?;
+    let (case, rest) = rest.split_once("-s")?;
+    let (step, kind) = rest.split_once('-')?;
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    Some(FrameName::Step {
+        ms,
+        case: num(case)?,
+        step: num(step)?,
+        end: match kind {
+            "start" => false,
+            "end" => true,
+            _ => return None,
+        },
+    })
+}
+
+#[test]
+fn keyframe_names_follow_the_contract() {
+    assert_eq!(
+        parse_frame_name("00004689-c0-s1-end.jpg"),
+        Some(FrameName::Step {
+            ms: 4689,
+            case: 0,
+            step: 1,
+            end: true
+        })
+    );
+    assert_eq!(
+        parse_frame_name("123456789-c2-s10-start-2.jpg"),
+        Some(FrameName::Step {
+            ms: 123_456_789,
+            case: 2,
+            step: 10,
+            end: false
+        })
+    );
+    assert_eq!(
+        parse_frame_name("00005400-scene.jpg"),
+        Some(FrameName::Scene { ms: 5400 })
+    );
+    assert_eq!(
+        parse_frame_name("00005400-scene-3.jpg"),
+        Some(FrameName::Scene { ms: 5400 })
+    );
+    for bad in [
+        "5400-scene.jpg",
+        "00005400-scene.png",
+        "00005400-c0-s1-middle.jpg",
+        "0000540a-scene.jpg",
+        "00005400-c-s1-end.jpg",
+    ] {
+        assert_eq!(parse_frame_name(bad), None, "{bad}");
+    }
+}
+
+fn schema(name: &str) -> jsonschema::JSONSchema {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/schema")
+        .join(name);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    jsonschema::JSONSchema::compile(&v).unwrap()
+}
+
+fn assert_valid(s: &jsonschema::JSONSchema, v: &Value, what: &str) {
+    if let Err(errors) = s.validate(v) {
+        let msgs: Vec<String> = errors
+            .map(|e| format!("{} at {}", e, e.instance_path))
+            .collect();
+        panic!("{what} 不符合 schema：{msgs:#?}");
+    }
+}
+
+/// 两段文本逐字节相同；不同时只显示第一处差异附近（不整段打印产物内容）
+fn assert_same(what: &str, rendered: &str, on_disk: &str) {
+    if rendered == on_disk {
+        return;
+    }
+    // 按字符（不按字节）定位第一处差异，避免切到多字节字符中间
+    let at = rendered
+        .chars()
+        .zip(on_disk.chars())
+        .position(|(a, b)| a != b)
+        .unwrap_or(rendered.chars().count().min(on_disk.chars().count()));
+    let near = |s: &str| -> String { s.chars().skip(at.saturating_sub(40)).take(80).collect() };
+    panic!(
+        "{what} 与按 trace + manifest 重新渲染的结果不一致（第 {at} 个字符起）：\n重新渲染：{:?}\n包内文件：{:?}",
+        near(rendered),
+        near(on_disk)
+    );
+}
+
+/// 过程包一致性检查（规范第 10 节 1–9 项）。返回 (manifest, trace 各行)
+fn check_package(dir: &Path, secrets: &[&str]) -> (Value, Vec<Value>) {
+    use codebaby_core::video::{package, Manifest, TraceEvent};
+    let manifest_text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let trace_text = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+    let trace: Vec<Value> = trace_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // 1. schema 与 format
+    assert_valid(
+        &schema("process-manifest.schema.json"),
+        &manifest,
+        "manifest.json",
+    );
+    let trace_schema = schema("process-trace.schema.json");
+    for (i, e) in trace.iter().enumerate() {
+        assert_valid(&trace_schema, e, &format!("trace.jsonl 第 {} 行", i + 1));
+    }
+    assert_eq!(manifest["format"], "codebaby.process/1");
+    assert_eq!(trace[0]["format"], "codebaby.process/1");
+
+    // 2. seq、只有首行是 run、run_id、wall_ms 非递减
+    let mut last_wall = 0;
+    for (i, e) in trace.iter().enumerate() {
+        assert_eq!(e["seq"].as_u64(), Some(i as u64), "{e}");
+        assert_eq!(e["type"] == "run", i == 0, "{e}");
+        if i > 0 {
+            let w = e["wall_ms"].as_u64().unwrap();
+            assert!(w >= last_wall, "wall_ms 递减：{e}");
+            last_wall = w;
+        }
+    }
+    assert_eq!(trace[0]["run_id"], manifest["run"]["id"]);
+
+    // 3. video_ms 与段
+    let segments = manifest["segments"].as_array().unwrap();
+    for e in &trace[1..] {
+        match e["video_ms"].as_u64() {
+            Some(v) => {
+                let seg = &segments[e["segment"].as_u64().expect("segment 非 null") as usize];
+                let anchor = seg["anchor_wall_ms"].as_u64().unwrap();
+                assert_eq!(v, e["wall_ms"].as_u64().unwrap() - anchor, "{e}");
+                assert!(
+                    v >= seg["start_ms"].as_u64().unwrap() && v <= seg["end_ms"].as_u64().unwrap(),
+                    "{e}"
+                );
+            }
+            None => {
+                assert!(e["segment"].is_null(), "{e}");
+                assert_eq!(e["recorded"], false, "{e}");
+            }
+        }
+    }
+
+    // 4. 同一用例内 step 的 video_ms 按 step 升序单调不减
+    let mut by_case: std::collections::BTreeMap<u64, Vec<(u64, u64)>> = Default::default();
+    for e in trace.iter().filter(|e| e["type"] == "step") {
+        if let Some(v) = e["video_ms"].as_u64() {
+            by_case
+                .entry(e["case"].as_u64().unwrap())
+                .or_default()
+                .push((e["step"].as_u64().unwrap(), v));
+        }
+    }
+    for steps in by_case.values_mut() {
+        steps.sort();
+        assert!(steps.windows(2).all(|w| w[0].1 <= w[1].1), "{steps:?}");
+    }
+
+    // 5. 视频文件与删除原因恰有一个为 null；没有 .recording.mp4
+    let video = &manifest["video"];
+    assert_ne!(
+        video["file"].is_null(),
+        video["removed_reason"].is_null(),
+        "{video}"
+    );
+    if let Some(file) = video["file"].as_str() {
+        assert!(dir.join(file).is_file(), "{file}");
+    }
+    assert!(!dir.join(".recording.mp4").exists());
+
+    // 6. 关键帧：文件存在、计数、文件名契约、前缀时间
+    let kf_dir = dir.join("keyframes");
+    let on_disk: Vec<String> = std::fs::read_dir(&kf_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let kf = &manifest["keyframes"];
+    assert_eq!(kf["count"].as_u64(), Some(on_disk.len() as u64));
+    assert!(on_disk.len() as u64 <= kf["limit"].as_u64().unwrap());
+    for name in &on_disk {
+        assert!(
+            parse_frame_name(name).is_some(),
+            "关键帧文件名不合契约：{name}"
+        );
+    }
+    let step_row = |case: u64, step: u64| {
+        trace
+            .iter()
+            .find(|e| e["type"] == "step" && e["case"] == case && e["step"] == step)
+            .unwrap_or_else(|| panic!("没有 c{case}-s{step} 对应的 step 行"))
+    };
+    for e in trace.iter().filter(|e| e["type"] == "step") {
+        for k in e["keyframes"].as_array().unwrap() {
+            let rel = k.as_str().unwrap();
+            assert!(dir.join(rel).is_file(), "{rel}");
+            let name = rel.strip_prefix("keyframes/").unwrap();
+            if let Some(FrameName::Step {
+                ms,
+                case,
+                step,
+                end,
+            }) = parse_frame_name(name)
+            {
+                let row = step_row(case, step);
+                let v = row["video_ms"].as_u64().unwrap();
+                let seg = &segments[row["segment"].as_u64().unwrap() as usize];
+                let want = if end {
+                    (v + row["duration_ms"].as_u64().unwrap()).min(seg["end_ms"].as_u64().unwrap())
+                } else {
+                    v
+                };
+                assert_eq!(ms, want, "{name}");
+            }
+        }
+    }
+    for s in kf["scene"].as_array().unwrap() {
+        let rel = s["file"].as_str().unwrap();
+        assert!(dir.join(rel).is_file(), "{rel}");
+        let name = rel.strip_prefix("keyframes/").unwrap();
+        assert_eq!(
+            parse_frame_name(name),
+            Some(FrameName::Scene {
+                ms: s["video_ms"].as_u64().unwrap()
+            })
+        );
+    }
+
+    // 7. masks 对应的 step 行 masked = true
+    for m in manifest["masks"].as_array().unwrap() {
+        let row = step_row(m["case"].as_u64().unwrap(), m["step"].as_u64().unwrap());
+        assert_eq!(row["masked"], true, "{m}");
+    }
+
+    // 8. 文本产物里没有 secret 原文（否定），且 trace / md / vtt 里有 ****（肯定，证明 secret 确实走到了这些出口）
+    let md = std::fs::read_to_string(dir.join("process.md")).unwrap();
+    let vtt = std::fs::read_to_string(dir.join("steps.vtt")).unwrap();
+    let analyze = std::fs::read_to_string(dir.join("ANALYZE.md")).unwrap();
+    for (name, text) in [
+        ("trace.jsonl", &trace_text),
+        ("process.md", &md),
+        ("steps.vtt", &vtt),
+        ("manifest.json", &manifest_text),
+        ("ANALYZE.md", &analyze),
+    ] {
+        for s in secrets {
+            assert!(!text.contains(s), "{name} 含 secret 原文");
+        }
+    }
+    if !secrets.is_empty() {
+        for (name, text) in [
+            ("trace.jsonl", &trace_text),
+            ("process.md", &md),
+            ("steps.vtt", &vtt),
+        ] {
+            assert!(text.contains("****"), "{name} 没有打码标记 ****");
+        }
+    }
+
+    // 9. ANALYZE.md 与内置模板逐字节相同；process.md / steps.vtt 可由 trace + manifest 逐字节重新渲染
+    assert_eq!(analyze, codebaby_core::video::analyze::TEMPLATE);
+    let events: Vec<TraceEvent> = trace_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let m: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    assert_same(
+        "process.md",
+        &package::render_markdown(&events, &m, &[], &[]),
+        &md,
+    );
+    assert_same("steps.vtt", &package::render_vtt(&events, &[], &[]), &vtt);
+    (manifest, trace)
+}
+
+/// 找到唯一一次运行的 `process/` 目录
+fn only_process_dir(f: &Fixture) -> PathBuf {
+    let dirs = f.process_dirs();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs.into_iter().next().unwrap()
+}
+
+/// 报告 JSON 里第一个 Web 用例的 StepRecord 列表
+fn report_steps(report: &Value) -> Vec<Value> {
+    report["results"][0]["response"]["evidence"]["steps"]
+        .as_array()
+        .expect("报告里没有步骤证据")
+        .clone()
+}
+
+const PIN: &str = "PIN-PLAIN-424242";
+const PWD: &str = "PWD-PLAIN-777777";
+/// 计时色块切换周期（ms）。须大于 2 ×（一帧 + 对齐误差），色块中段的帧才有可断言的颜色
+const CLOCK_PERIOD_MS: u64 = 2000;
+
+/// 测试页（视口 1280×800 内的固定布局，CSS px）：
+/// - 品红大色块 1180×300（AC6）；纯黄背景的 PIN 文本框与密码框（AC10）；
+/// - 按钮「保存」点击后显示 1.5 s 的全宽绿色横幅「已保存」（AC7）；
+/// - 计时色块：按墙钟 `⌊Date.now() / 周期⌋ mod 3` 取红 / 蓝 / 青，切换时刻由页面脚本记下；
+///   PIN 框获得焦点时冻结（之后颜色不变），记下冻结时刻。记录写在 `switch-log` 里：
+///   `<首次切换墙钟>+<距上次的毫秒>…!<冻结距上次的毫秒>`，由最后一步 `capture` 读回
+fn recording_page() -> String {
+    format!(
+        r##"<!doctype html><html><head><meta charset="utf-8"><title>video e2e</title>
+<style>
+html,body{{margin:0;background:#fff;font-family:sans-serif}}
+#banner{{display:none;position:fixed;left:0;top:0;width:100%;height:110px;background:#00ff00;color:#000;font-size:40px;line-height:110px;text-align:center}}
+#clock{{position:absolute;left:420px;top:150px;width:240px;height:200px}}
+.field{{position:absolute;left:30px;width:320px;height:56px;font-size:24px;background:#ffff00;border:0;padding:0 8px}}
+label{{position:absolute;left:30px;font-size:18px}}
+#save{{position:absolute;left:30px;top:370px;width:160px;height:44px;font-size:20px}}
+#block{{position:absolute;left:30px;top:440px;width:1180px;height:300px;background:#ff00ff}}
+#log{{position:absolute;left:30px;top:760px;font-size:12px;color:#888}}
+</style></head><body>
+<div id="banner">已保存</div>
+<label for="pin" style="top:128px">PIN</label><input id="pin" class="field" style="top:155px">
+<label for="pwd" style="top:228px">密码</label><input id="pwd" type="password" class="field" style="top:255px">
+<button id="save">保存</button>
+<div id="clock"></div>
+<div id="block"></div>
+<div id="log" data-testid="switch-log"></div>
+<script>
+var P={CLOCK_PERIOD_MS},COLORS=['#ff0000','#0000ff','#00ffff'],idx=-1,last=0,frozen=false,out='';
+var clock=document.getElementById('clock'),log=document.getElementById('log');
+function tick(){{if(frozen)return;var now=Date.now(),i=Math.floor(now/P)%3;if(i!==idx){{clock.style.background=COLORS[i];if(idx>=0){{out+=out?'+'+(now-last):String(now);last=now;log.textContent=out;}}idx=i;}}requestAnimationFrame(tick);}}
+tick();
+document.getElementById('pin').addEventListener('focus',function(){{if(frozen)return;frozen=true;var now=Date.now();out+='!'+(now-last);log.textContent=out;}});
+document.getElementById('save').addEventListener('click',function(){{var b=document.getElementById('banner');b.style.display='block';setTimeout(function(){{b.style.display='none';}},1500);}});
+</script></body></html>"##
+    )
+}
+
+/// 读回的切换记录 → (各次切换墙钟, 冻结墙钟)
+fn parse_switch_log(detail: &str) -> (Vec<u64>, u64) {
+    let log = detail
+        .split("switchlog = ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("没有读回切换记录：{detail}"))
+        .trim();
+    let (switches, frozen) = log.split_once('!').expect("切换记录缺冻结时刻");
+    let mut parts = switches.split('+');
+    let mut t: u64 = parts.next().unwrap().parse().unwrap();
+    let mut times = vec![t];
+    for d in parts {
+        t += d.parse::<u64>().unwrap();
+        times.push(t);
+    }
+    (times.clone(), t + frozen.parse::<u64>().unwrap())
+}
+
+/// AC6 / AC7 / AC8 / AC10 真机全量断言，外加画面时序验证（Ruling）
+#[test]
+#[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe"]
+fn real_web_recording_package() {
+    let Some(tools) = real_tools() else { return };
+    let f = Fixture::new(r#"{"version":1,"defaultEnv":"dev"}"#);
+    let _guard = KillGuard::new(f.root.path());
+    let root = f.root.path();
+    std::fs::write(
+        root.join("envs/dev.json"),
+        serde_json::json!({"vars": {
+            "pin": {"value": PIN, "secret": true},
+            "pwd": {"value": PWD, "secret": true}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let page = root.join("page.html");
+    std::fs::write(&page, recording_page()).unwrap();
+    let case = serde_json::json!({
+        "name": "录屏端到端",
+        "web": {"url": format!("file://{}", page.display()), "steps": [
+            {"wait": "4s"},
+            {"fill": {"label": "PIN"}, "value": "{{pin}}"},
+            {"fill": {"label": "密码"}, "value": "{{pwd}}"},
+            {"click": {"role": "button", "name": "保存"}},
+            {"waitFor": {"text": "已保存"}},
+            {"expect": {"text": "已保存", "state": "hidden"},
+             "capture": {"switchlog": {"testId": "switch-log"}}}
+        ]}
+    });
+    std::fs::write(root.join("collections/rec.json"), case.to_string()).unwrap();
+
+    let out = f.cli(&["run", "--video", "--report", "json"], &tools.ffmpeg);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report_text = stdout(&out);
+    let report: Value = serde_json::from_str(&report_text).unwrap();
+    let dir = only_process_dir(&f);
+
+    // ── AC8 + 规范第 10 节；AC10(a) 文本出口（含历史与终端报告） ──
+    let (manifest, trace) = check_package(&dir, &[PIN, PWD]);
+    let history = f.history_files();
+    assert_eq!(history.len(), 1);
+    let history_text = std::fs::read_to_string(&history[0]).unwrap();
+    for text in [&report_text, &history_text, &stderr(&out)] {
+        assert!(!text.contains(PIN) && !text.contains(PWD));
+    }
+    assert!(history_text.contains("****"), "历史里的填写步骤应显示 ****");
+
+    let seg = &manifest["segments"][0];
+    let fps = seg["fps"].as_u64().unwrap();
+    let frame_ms = 1000 / fps;
+    let anchor = seg["anchor_wall_ms"].as_u64().unwrap();
+    assert_eq!(seg["alignment"]["method"], "stop_minus_duration", "{seg}");
+    let error_ms = seg["alignment"]["error_ms"].as_u64().unwrap();
+    let tol = frame_ms + error_ms;
+    let steps: Vec<&Value> = trace.iter().filter(|e| e["type"] == "step").collect();
+    let records = report_steps(&report);
+    let span = records.last().unwrap()["atMs"].as_u64().unwrap()
+        + records.last().unwrap()["durationMs"].as_u64().unwrap();
+
+    // ── AC6：可播放、参数、时长、画面是 Chrome 页面 ──
+    let video = dir.join("process.mp4");
+    let mvhd_ms = codebaby_core::video::mp4::duration_ms(&video).expect("moov 完整");
+    let probe = ffprobe_json(&tools, &video);
+    let s = &probe["streams"][0];
+    assert_eq!(s["codec_name"], "h264");
+    assert_eq!(s["pix_fmt"], "yuv420p");
+    assert_eq!(s["avg_frame_rate"], format!("{fps}/1"));
+    assert_eq!(fps, 10, "缺省 fps");
+    let (w, h) = (s["width"].as_u64().unwrap(), s["height"].as_u64().unwrap());
+    assert!(w <= 1280 && w % 2 == 0 && h % 2 == 0, "{w}×{h}");
+    assert_eq!(
+        (w, h),
+        (
+            seg["width"].as_u64().unwrap(),
+            seg["height"].as_u64().unwrap()
+        )
+    );
+    let probe_ms = (probe["format"]["duration"]
+        .as_str()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap()
+        * 1000.0)
+        .round() as u64;
+    let size = (w as usize, h as usize);
+
+    // 计时与色块用缩小帧（320 宽）逐帧解码
+    let (sw, sh) = (320usize, ((h as usize * 320 / w as usize) / 2 * 2));
+    let small = decode_rgb(&tools, &video, &format!("scale={sw}:{sh}"));
+    let fsz = sw * sh * 3;
+    let small_frames: Vec<&[u8]> = small.chunks_exact(fsz).collect();
+    let n_of = |video_ms: u64| video_ms * fps / 1000;
+
+    // ── 画面时序验证（Ruling）：先打印实测数据，再断言 ──
+    let last_step = steps.last().unwrap();
+    let detail = records
+        .iter()
+        .find(|r| r["action"] == "expect")
+        .and_then(|r| r["detail"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let (switches, frozen_at) = parse_switch_log(&detail);
+    for (i, t) in switches.iter().enumerate() {
+        // 页面按墙钟周期切换：记录的时刻应紧跟在周期边界之后（rAF 一帧之内，留 100 ms 余量）
+        assert!(t % CLOCK_PERIOD_MS < 100, "第 {i} 次切换 {t} 不在周期边界");
+    }
+    let color_at = |wall: u64| -> usize {
+        let t = wall.min(frozen_at);
+        ((t / CLOCK_PERIOD_MS) % 3) as usize
+    };
+    // 1) 从颜色切换帧反推真实零点：第 n 帧首次出现新颜色 ⇒ 零点 ∈ (切换 − n·帧, 切换 − (n−1)·帧]
+    let mut lo = 0u64;
+    let mut hi = u64::MAX;
+    let mut measured = vec![];
+    // 每帧计时色块颜色：r / b / c，没画出来为 .
+    let strip: String = small_frames
+        .iter()
+        .map(|fr| match clock_color(fr) {
+            Some(0) => 'r',
+            Some(1) => 'b',
+            Some(2) => 'c',
+            _ => '.',
+        })
+        .collect();
+    for &sw_wall in &switches {
+        // 切换前一个容差处起找；那里必须已经看得到旧颜色（页面还没画出来时的切换无法观测，跳过）
+        let Some(from) = (sw_wall.saturating_sub(tol)).checked_sub(anchor) else {
+            continue;
+        };
+        let n0 = (from / frame_ms) as usize;
+        let period = (sw_wall / CLOCK_PERIOD_MS) as usize;
+        let (old, new) = ((period + 2) % 3, period % 3);
+        if n0 >= small_frames.len() || clock_color(small_frames[n0]) != Some(old) {
+            continue;
+        }
+        let Some(n) = (n0..small_frames.len()).find(|&n| clock_color(small_frames[n]) == Some(new))
+        else {
+            panic!("视频里找不到这次颜色切换（{sw_wall}）：{strip}");
+        };
+        let n = n as u64;
+        let (a, b) = (sw_wall - n * frame_ms, sw_wall - (n - 1) * frame_ms);
+        lo = lo.max(a);
+        hi = hi.min(b);
+        measured.push((sw_wall - anchor, n));
+    }
+    let d = error_ms - frame_ms;
+    // 遮挡区间只打印种类与时段（不打印遮挡者应用名）
+    let occl: Vec<String> = manifest["occlusions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            format!(
+                "{}@{}-{}",
+                o["kind"].as_str().unwrap(),
+                o["start_ms"],
+                o["end_ms"]
+            )
+        })
+        .collect();
+    println!("TIMING frames {strip} occlusions={occl:?}");
+    println!(
+        "TIMING anchor(stop_minus_duration)={anchor} error_ms={error_ms} tol={tol} switches(video_ms by anchor, first new-color frame)={measured:?} true_zero∈({lo}, {hi}] → true−anchor ∈ ({}, {}]；first_progress 锚点 = anchor ± {d}（符号不可从产物得知）",
+        lo as i64 - anchor as i64,
+        hi as i64 - anchor as i64
+    );
+    assert!(!measured.is_empty(), "录到的时段里没有颜色切换");
+    assert!(lo < hi, "各次切换反推的零点区间不相交：({lo}, {hi}]");
+    assert!(
+        anchor + tol >= lo && anchor <= hi + tol,
+        "实测零点区间 ({lo}, {hi}] 与锚点 {anchor} 相差超过容差 {tol}"
+    );
+    // 2) 每个录到的步骤：按 trace 的 video_ms 取帧，颜色与该步墙钟时刻页面应有的颜色一致
+    //    （离任何切换 / 冻结时刻不足容差的步骤不断言；色块没画出来的帧——Chrome 截图瞬间的半帧——不断言）
+    let events: Vec<u64> = switches.iter().copied().chain([frozen_at]).collect();
+    let mut asserted = 0;
+    for st in &steps {
+        let (wall, v) = (
+            st["wall_ms"].as_u64().unwrap(),
+            st["video_ms"].as_u64().unwrap(),
+        );
+        if events.iter().any(|e| e.abs_diff(wall) < tol) || wall < switches[0] {
+            continue;
+        }
+        let Some(got) = small_frames
+            .get(n_of(v) as usize)
+            .and_then(|f| clock_color(f))
+        else {
+            continue;
+        };
+        assert_eq!(
+            CLOCK_COLORS[got],
+            CLOCK_COLORS[color_at(wall)],
+            "步骤 {} 的帧颜色与墙钟不符（video_ms {v}）",
+            st["step"]
+        );
+        asserted += 1;
+    }
+    // 3) 整段逐帧：同样的判据
+    let mut frames_checked = 0;
+    for (n, fr) in small_frames.iter().enumerate() {
+        let wall = anchor + n as u64 * frame_ms;
+        if wall < switches[0] || events.iter().any(|e| e.abs_diff(wall) < tol) {
+            continue;
+        }
+        if let Some(got) = clock_color(fr) {
+            assert_eq!(
+                CLOCK_COLORS[got],
+                CLOCK_COLORS[color_at(wall)],
+                "第 {n} 帧颜色与墙钟不符"
+            );
+            frames_checked += 1;
+        }
+    }
+    println!("TIMING 断言步骤 {asserted} 个、逐帧 {frames_checked} 帧");
+    assert!(asserted >= 2 && frames_checked >= 20, "可断言的样本太少");
+
+    // ── AC6 续 ──
+    assert!(
+        probe_ms.abs_diff(span) <= 1000,
+        "ffprobe 时长 {probe_ms} 与步骤跨度 {span} 相差超过 1 s"
+    );
+    // 用例中段：取最长那一步（静候 4 s，期间没有截图）的中点，画面里品红占比 ≥ 15%
+    let wait = steps.iter().find(|e| e["action"] == "wait").unwrap();
+    let mid_ms = wait["video_ms"].as_u64().unwrap() + wait["duration_ms"].as_u64().unwrap() / 2;
+    let mid = frame_at(&tools, &video, n_of(mid_ms), size);
+    let magenta = count(&mid, is_magenta) as f64 / (w * h) as f64;
+    println!("AC6 duration ffprobe={probe_ms} mvhd={mvhd_ms} span={span} size={w}x{h} magenta@{mid_ms}={magenta:.3}");
+    assert!(magenta >= 0.15, "品红占比 {magenta:.3}");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".recording"))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // ── AC7：时间对齐 ──
+    assert_eq!(steps.len(), records.len(), "trace 步骤数 = StepRecord 数");
+    let mut prev = 0;
+    for (st, rec) in steps.iter().zip(&records) {
+        let v = st["video_ms"]
+            .as_u64()
+            .expect("录到的 Web 步骤 video_ms 非空");
+        assert!(v >= prev, "video_ms 单调不减");
+        prev = v;
+        assert_eq!(st["recorded"], true);
+        assert_eq!(st["step"], rec["index"]);
+        assert_eq!(
+            rec["videoMs"].as_u64(),
+            Some(v),
+            "历史 StepRecord.videoMs = trace.video_ms"
+        );
+    }
+    let hist: Value = serde_json::from_str(&history_text).unwrap();
+    for (st, rec) in steps.iter().zip(report_steps(&hist)) {
+        assert_eq!(rec["videoMs"], st["video_ms"]);
+    }
+    let first_v = steps[0]["video_ms"].as_u64().unwrap();
+    let last_v = last_step["video_ms"].as_u64().unwrap();
+    assert!(
+        last_v - first_v + 1000 >= span,
+        "{first_v}..{last_v} vs {span}"
+    );
+    let md = std::fs::read_to_string(dir.join("process.md")).unwrap();
+    let vtt = std::fs::read_to_string(dir.join("steps.vtt")).unwrap();
+    for st in &steps {
+        let v = st["video_ms"].as_u64().unwrap();
+        assert!(
+            md.contains(&format!("| {} |", md_time(v))),
+            "md 缺 {}",
+            md_time(v)
+        );
+        assert!(
+            vtt.contains(&format!("{} --> ", vtt_time(v))),
+            "vtt 缺 {}",
+            vtt_time(v)
+        );
+    }
+
+    // ── AC10(b)：视频里打码 ──
+    let masks = manifest["masks"].as_array().unwrap();
+    let fills: Vec<&&Value> = steps.iter().filter(|e| e["action"] == "fill").collect();
+    assert_eq!(fills.len(), 2);
+    for st in &fills {
+        assert_eq!(st["masked"], true);
+        assert!(
+            masks
+                .iter()
+                .any(|m| m["step"] == st["step"] && m["case"] == st["case"]),
+            "manifest.masks 缺 fill 步骤 {}",
+            st["step"]
+        );
+    }
+    let mask_start = masks
+        .iter()
+        .map(|m| m["start_ms"].as_u64().unwrap())
+        .max()
+        .unwrap();
+    let mask_end = masks
+        .iter()
+        .map(|m| m["end_ms"].as_u64().unwrap())
+        .min()
+        .unwrap();
+    let first_mask = masks
+        .iter()
+        .map(|m| m["start_ms"].as_u64().unwrap())
+        .min()
+        .unwrap();
+    // fill 之前：黄色输入框清楚可见（肯定），打码矩形区域不是黑的
+    assert!(
+        mid_ms + frame_ms < first_mask,
+        "中段帧 {mid_ms} 应早于打码 {first_mask}"
+    );
+    let yellow_before = count(&mid, is_yellow);
+    let before_stats: Vec<(f64, f64)> = masks
+        .iter()
+        .map(|m| region_stats(&mid, w as usize, &m["rect_px"]))
+        .collect();
+    // fill 之后到用例结束前两帧：点击那一步、断言横幅消失那一步的开始
+    let at = |action: &str| {
+        steps.iter().find(|e| e["action"] == action).unwrap()["video_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    let click_v = at("click");
+    let mut after = vec![];
+    for v in [click_v, at("expect")] {
+        assert!(
+            v >= mask_start && v <= mask_end,
+            "{v} 不在打码时间窗 [{mask_start}, {mask_end}]"
+        );
+        let fr = frame_at(&tools, &video, n_of(v), size);
+        let stats: Vec<(f64, f64)> = masks
+            .iter()
+            .map(|m| region_stats(&fr, w as usize, &m["rect_px"]))
+            .collect();
+        after.push((v, count(&fr, is_yellow), stats));
+    }
+    println!(
+        "AC10 yellow_before={yellow_before} mask_regions_before={before_stats:?} after={after:?}"
+    );
+    assert!(yellow_before >= 2000);
+    assert!(before_stats.iter().all(|(mean, _)| *mean > 100.0));
+    for (v, yellow, stats) in &after {
+        assert!(*yellow <= 50, "{v}: 黄色像素 {yellow}");
+        for (mean, sd) in stats {
+            assert!(
+                *mean < 20.0 && *sd < 10.0,
+                "{v}: 打码区域 均值 {mean:.1} 标准差 {sd:.1}"
+            );
+        }
+    }
+    // 整个打码时间窗里每一帧都看不到黄色输入框（缩小帧里 2 个输入框约 2100 像素）
+    for n in mask_start.div_ceil(frame_ms)..=(mask_end / frame_ms) {
+        if let Some(fr) = small_frames.get(n as usize) {
+            assert!(count(fr, is_yellow) <= 20, "第 {n} 帧露出黄色输入框");
+        }
+    }
+
+    // ── 关键帧长边 ≤ maxWidth ──
+    for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
+        let (kw, kh) = probe_size(&tools, &e.path());
+        assert!(kw.max(kh) <= 1280, "{:?}", e.file_name());
+    }
+
+    // ── AC7：短暂横幅出现在场景变化关键帧里，且在点击之后 2500 ms 内 ──
+    let mut scenes = vec![];
+    for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(FrameName::Scene { ms }) = parse_frame_name(&name) {
+            let (kw, kh) = probe_size(&tools, &e.path());
+            let px = decode_rgb(&tools, &e.path(), "");
+            let green = count(&px[..kw * kh * 3], is_green);
+            scenes.push((ms, green));
+        }
+    }
+    scenes.sort();
+    let banner_frames: Vec<u64> = small_frames
+        .iter()
+        .enumerate()
+        .filter(|(_, fr)| count(fr, is_green) >= 2000)
+        .map(|(n, _)| n as u64 * frame_ms)
+        .collect();
+    println!(
+        "AC7 click_video_ms={click_v} scene_keyframes(video_ms, green_px)={scenes:?} banner_visible_frames(video_ms)={:?}..{:?}",
+        banner_frames.first(),
+        banner_frames.last()
+    );
+    assert!(
+        scenes
+            .iter()
+            .any(|(ms, green)| *green >= 20_000 && *ms >= click_v && *ms <= click_v + 2500),
+        "没有含绿色横幅、且在点击后 2500 ms 内的场景关键帧"
+    );
+}
+
+/// AC14：录制中对 codebaby 发 SIGINT → 10 s 内以 130 退出、不残留 ffmpeg、视频可解析
+#[test]
+#[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe"]
+fn real_ctrl_c_finalizes_recording() {
+    let Some(tools) = real_tools() else { return };
+    ctrl_c_during_recording(
+        &tools,
+        r#"<!doctype html><html><body style="margin:0"><div style="width:1180px;height:600px;background:#ff00ff"></div></body></html>"#,
+        serde_json::json!([{"wait": "20s"}]),
+    );
+}
+
+/// AC14 / D11：页面卡死（主线程死循环）时运行收不了尾，CLI 中断回调 2 s 宽限后直接退出——
+/// 退出前必须由 `shutdown_active` 停掉同组的 ffmpeg（只对 codebaby 发信号时它收不到），否则它会作为孤儿继续录屏
+#[test]
+#[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe"]
+fn real_ctrl_c_with_hung_page_still_stops_ffmpeg() {
+    let Some(tools) = real_tools() else { return };
+    ctrl_c_during_recording(
+        &tools,
+        r#"<!doctype html><html><body style="margin:0"><button style="font-size:40px" onclick="setTimeout(function(){for(;;){}},200)">卡住</button><div style="width:1180px;height:600px;background:#ff00ff"></div></body></html>"#,
+        serde_json::json!([{"click": {"role": "button", "name": "卡住"}}, {"wait": "20s"}]),
+    );
+}
+
+/// 起一个录屏运行，录制开始且距启动 ≥ 3 s 后只对 codebaby 进程发 SIGINT（不发给进程组，模拟 `kill -INT`）
+fn ctrl_c_during_recording(tools: &RealTools, page_html: &str, steps: Value) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new(r#"{"version":1}"#);
+    let mut guard = KillGuard::new(f.root.path());
+    let root = f.root.path();
+    let page = root.join("page.html");
+    std::fs::write(&page, page_html).unwrap();
+    let case = serde_json::json!({
+        "name": "中断",
+        "web": {"url": format!("file://{}", page.display()), "steps": steps}
+    });
+    std::fs::write(root.join("collections/wait.json"), case.to_string()).unwrap();
+    let log = std::fs::File::create(f.scratch.path().join("out.log")).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["run", "--video"])
+        .current_dir(root)
+        .env("CODEBABY_HOME", f.home.path())
+        .env("CODEBABY_FFMPEG", &tools.ffmpeg)
+        .env_remove("CODEBABY_BROWSER_URL")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    // codebaby 被直接 exit 时它起的 Chrome 也要收掉（用户数据目录名含 codebaby 的 pid）
+    guard
+        .extra
+        .push(format!("codebaby-browser-{}-", child.id()));
+
+    // 3 s 后发 SIGINT；录制若还没开始（Chrome 冷启动慢）就再等它开始，保证中断落在录制中
+    std::thread::sleep(Duration::from_secs(3));
+    let raw_of = || {
+        std::fs::read_dir(root.join(".codebaby/runs"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("process"))
+            .find(|p| p.join(".recording.mp4").exists())
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let process_dir = loop {
+        if let Some(p) = raw_of() {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "15 s 内没有开始录制");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "codebaby 不应提前退出");
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let sent = Instant::now();
+    let code = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s.code();
+        }
+        if sent.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("SIGINT 后 10 s 内没有退出");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let waited = sent.elapsed();
+    // ffmpeg 命令行里的输出路径相对项目根（./.codebaby/runs/<id>/process/.recording.mp4）
+    let rel = process_dir
+        .strip_prefix(root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let leftover = pgrep(&rel);
+    let out = std::fs::read_to_string(f.scratch.path().join("out.log")).unwrap_or_default();
+    println!(
+        "CTRL-C exit={code:?} after={waited:?} leftover_ffmpeg={} files={:?}",
+        !leftover.is_empty(),
+        std::fs::read_dir(&process_dir)
+            .map(|rd| rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+    assert_eq!(code, Some(130), "{out}");
+    assert!(leftover.is_empty(), "残留进程：{leftover}");
+    let video = process_dir.join("process.mp4");
+    let ms = codebaby_core::video::mp4::duration_ms(&video).expect("视频完整可解析");
+    assert!(ms > 0);
+    assert!(!process_dir.join(".recording.mp4").exists());
+}
