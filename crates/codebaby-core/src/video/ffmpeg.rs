@@ -90,39 +90,65 @@ pub fn probe(ffmpeg: &Path) -> Result<FfmpegCaps> {
 
 /// 运行命令并返回 stdout + stderr 合并文本；不看退出码；超时强杀并报错。
 fn run_capture(ffmpeg: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    run_bounded(ffmpeg, &args, timeout, true).map(|(_, text)| text)
+}
+
+/// 带超时的一次性运行：轮询到结束，超时强杀并 `wait` 回收；返回退出状态与输出文本
+/// （`with_stdout` 时为 stdout + stderr，否则只有 stderr，stdout 丢弃）。
+fn run_bounded(
+    ffmpeg: &Path,
+    args: &[String],
+    timeout: Duration,
+    with_stdout: bool,
+) -> Result<(std::process::ExitStatus, String)> {
     let mut child = Command::new(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(if with_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("无法运行 ffmpeg：{}", ffmpeg.display()))?;
-    let readers = [
-        drain(child.stdout.take().expect("piped")),
-        drain(child.stderr.take().expect("piped")),
-    ];
+    let mut readers = Vec::new();
+    if with_stdout {
+        readers.push(drain(child.stdout.take().expect("piped")));
+    }
+    readers.push(drain(child.stderr.take().expect("piped")));
+    let collect = |readers: Vec<JoinHandle<String>>| {
+        readers
+            .into_iter()
+            .map(|r| r.join().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let deadline = Instant::now() + timeout;
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let log = collect(readers);
             bail!(
-                "ffmpeg {} 超过 {} 秒没有结束",
-                args.join(" "),
-                timeout.as_secs()
+                "ffmpeg 超过 {} 秒没有结束：{}",
+                timeout.as_secs(),
+                tail_text(&log)
             );
         }
         std::thread::sleep(POLL);
-    }
-    let mut text = String::new();
-    for r in readers {
-        text.push_str(&r.join().unwrap_or_default());
-        text.push('\n');
-    }
-    Ok(text)
+    };
+    Ok((status, collect(readers)))
 }
 
 fn drain<R: Read + Send + 'static>(mut r: R) -> JoinHandle<String> {
@@ -257,6 +283,24 @@ fn encoder_args(encoder: Encoder, fps: u32) -> Vec<String> {
     .collect()
 }
 
+/// 录制与打码共用的输出段：编码器参数 + 像素格式 + faststart + 无音频 + mp4 容器
+fn output_tail(encoder: Encoder, fps: u32) -> Vec<String> {
+    let mut a = encoder_args(encoder, fps);
+    a.extend(
+        [
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+            "-f",
+            "mp4",
+        ]
+        .map(String::from),
+    );
+    a
+}
+
 /// D10：录制参数
 pub fn record_args(p: &RecordParams) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -287,20 +331,8 @@ pub fn record_args(p: &RecordParams) -> Vec<String> {
     ));
     a.extend(["-fps_mode", "cfr", "-r"].map(String::from));
     a.push(s(p.fps));
-    a.extend(encoder_args(p.encoder, p.fps));
-    a.extend(
-        [
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-an",
-            "-f",
-            "mp4",
-            "-y",
-        ]
-        .map(String::from),
-    );
+    a.extend(output_tail(p.encoder, p.fps));
+    a.push("-y".into());
     a.push(p.output.to_string_lossy().into_owned());
     a
 }
@@ -349,19 +381,7 @@ pub fn mask_args(
     }
     a.extend(["-fps_mode", "cfr", "-r"].map(String::from));
     a.push(s(fps));
-    a.extend(encoder_args(encoder, fps));
-    a.extend(
-        [
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-an",
-            "-f",
-            "mp4",
-        ]
-        .map(String::from),
-    );
+    a.extend(output_tail(encoder, fps));
     a.push(output.to_string_lossy().into_owned());
     a
 }
@@ -458,38 +478,14 @@ pub fn parse_showinfo_times(stderr: &str) -> Vec<u64> {
 }
 
 /// 运行一条一次性 ffmpeg 命令到结束；超时强杀。失败报错带 stderr 末尾。
+/// 失败或超时被杀时，半成品输出文件由调用方负责删除（本函数不碰输出路径）。
 pub fn run_to_completion(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<()> {
     run_to_completion_log(ffmpeg, args, timeout).map(|_| ())
 }
 
 /// 同 [`run_to_completion`]，成功时返回 stderr 全文（关键帧抽取要读 showinfo）。
 pub fn run_to_completion_log(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<String> {
-    let mut child = Command::new(ffmpeg)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("无法运行 ffmpeg：{}", ffmpeg.display()))?;
-    let reader = drain(child.stderr.take().expect("piped"));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let log = reader.join().unwrap_or_default();
-            bail!(
-                "ffmpeg 超过 {} 秒没有结束：{}",
-                timeout.as_secs(),
-                tail_text(&log)
-            );
-        }
-        std::thread::sleep(POLL);
-    };
-    let log = reader.join().unwrap_or_default();
+    let (status, log) = run_bounded(ffmpeg, args, timeout, false)?;
     if !status.success() {
         bail!("ffmpeg 失败（{status}）：{}", tail_text(&log));
     }
@@ -537,6 +533,9 @@ pub struct FfmpegProcess {
     shared: Arc<Shared>,
     readers: Vec<JoinHandle<()>>,
     stopped: Option<StopInfo>,
+    /// 测试注入：让 `wait_step` 报错，验证出错路径仍然强杀回收
+    #[cfg(test)]
+    inject_wait_error: bool,
 }
 
 impl FfmpegProcess {
@@ -563,6 +562,8 @@ impl FfmpegProcess {
             shared,
             readers: vec![out_reader, err_reader],
             stopped: None,
+            #[cfg(test)]
+            inject_wait_error: false,
         };
         let deadline = Instant::now() + ready_timeout;
         let why = loop {
@@ -618,36 +619,73 @@ impl FfmpegProcess {
         if let Some(info) = &self.stopped {
             return Ok(info.clone());
         }
-        let Some(mut child) = self.child.take() else {
+        if self.child.is_none() {
             bail!("ffmpeg 进程不存在");
-        };
+        }
         let q_sent_wall_ms = now_wall_ms();
+        let mut escalated = None;
+        match self.escalate(q_timeout, int_timeout, &mut escalated) {
+            Ok(status) => {
+                // 保持 stdin 到进程回收之后才关闭，避免 EOF 抢在 `q` 之前改变 ffmpeg 行为
+                self.child = None;
+                self.stdin = None;
+                self.join_readers();
+                let info = StopInfo {
+                    q_sent_wall_ms,
+                    exit: status.code(),
+                    escalated,
+                };
+                self.stopped = Some(info.clone());
+                Ok(info)
+            }
+            Err(e) => {
+                // 任何出错路径都必须强杀并回收，不能留下仍在录屏的进程
+                self.kill_and_reap();
+                Err(e)
+            }
+        }
+    }
+
+    /// 按 D11 逐级升级直到进程退出；`self.child` 在这里保持不动，出错由调用方兜底回收。
+    fn escalate(
+        &mut self,
+        q_timeout: Duration,
+        int_timeout: Duration,
+        escalated: &mut Option<&'static str>,
+    ) -> Result<std::process::ExitStatus> {
         if let Some(stdin) = self.stdin.as_mut() {
             let _ = stdin.write_all(b"q");
             let _ = stdin.flush();
         }
-        let mut escalated = None;
-        let mut status = wait_for(&mut child, q_timeout)?;
-        if status.is_none() {
-            escalated = Some("SIGINT");
-            send_sigint(&child);
-            status = wait_for(&mut child, int_timeout)?;
+        if let Some(st) = self.wait_step(q_timeout)? {
+            return Ok(st);
         }
-        if status.is_none() {
-            escalated = Some("SIGKILL");
-            let _ = child.kill();
-            status = Some(child.wait()?);
+        *escalated = Some("SIGINT");
+        if let Some(c) = self.child.as_ref() {
+            send_sigint(c);
         }
-        // 保持 stdin 到进程回收之后才关闭，避免 EOF 抢在 `q` 之前改变 ffmpeg 行为
-        self.stdin = None;
-        self.join_readers();
-        let info = StopInfo {
-            q_sent_wall_ms,
-            exit: status.and_then(|s| s.code()),
-            escalated,
-        };
-        self.stopped = Some(info.clone());
-        Ok(info)
+        if let Some(st) = self.wait_step(int_timeout)? {
+            return Ok(st);
+        }
+        *escalated = Some("SIGKILL");
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| anyhow!("ffmpeg 进程不存在"))?;
+        let _ = child.kill();
+        Ok(child.wait()?)
+    }
+
+    fn wait_step(&mut self, timeout: Duration) -> Result<Option<std::process::ExitStatus>> {
+        #[cfg(test)]
+        if self.inject_wait_error {
+            bail!("注入的 wait 失败");
+        }
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| anyhow!("ffmpeg 进程不存在"))?;
+        wait_for(child, timeout)
     }
 
     /// stderr 末 `STDERR_TAIL_LINES` 行
@@ -720,22 +758,23 @@ fn read_lines<R: Read>(r: R, mut f: impl FnMut(&str)) {
 
 /// 解析 `-progress` 块：`key=value` 行，以 `progress=` 行结束一个块。
 fn read_progress<R: Read>(r: R, shared: &Shared) {
-    let (mut frame, mut out_us) = (0u64, 0i64);
+    let (mut frame, mut out_us) = (0u64, None::<i64>);
     read_lines(r, |line| {
         let Some((k, v)) = line.split_once('=') else {
             return;
         };
         match k.trim() {
             "frame" => frame = v.trim().parse().unwrap_or(0),
-            "out_time_us" => out_us = v.trim().parse().unwrap_or(0),
+            "out_time_us" => out_us = v.trim().parse().ok(), // `N/A` 记为未知
             "progress" => {
-                if frame >= 1 {
+                // out_time_us 未知（`N/A`）的块不算就绪，等下一个能解析的块，避免锚点偏成 0
+                if let (true, Some(us)) = (frame >= 1, out_us) {
                     if let Ok(mut ready) = shared.ready.lock() {
-                        ready.get_or_insert((now_wall_ms(), out_us));
+                        ready.get_or_insert((now_wall_ms(), us));
                     }
                 }
                 frame = 0;
-                out_us = 0;
+                out_us = None;
             }
             _ => {}
         }
@@ -794,6 +833,32 @@ pub(crate) mod fake {
             self.dir.path()
         }
 
+        /// 录制模式记下的假 ffmpeg 自身 pid（`$$`）
+        pub fn pid(&self) -> i32 {
+            let t = std::time::Instant::now();
+            loop {
+                if let Ok(s) = std::fs::read_to_string(self.dir.path().join("pid.txt")) {
+                    if let Ok(p) = s.trim().parse() {
+                        return p;
+                    }
+                }
+                assert!(t.elapsed().as_secs() < 5, "假 ffmpeg 没有写出 pid.txt");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        /// 该 pid 已被回收（kill(pid, 0) == ESRCH；僵尸进程仍会返回 0）
+        pub fn assert_reaped(&self) {
+            let pid = self.pid();
+            // SAFETY: 信号 0 只探测进程是否存在。
+            let r = unsafe { libc::kill(pid, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error();
+            assert!(
+                r == -1 && err == Some(libc::ESRCH),
+                "pid {pid} 未回收：r={r} errno={err:?}"
+            );
+        }
+
         /// 录制模式记下的 argv（每个参数一行）
         pub fn argv(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.path().join("argv.txt"))
@@ -846,6 +911,7 @@ case " $* " in *showinfo*)
 esac
 # 录制模式
 printf '%s\n' "$@" > "$dir/argv.txt"
+echo $$ > "$dir/pid.txt"
 [ "$mode" = never_ready ] && { trap '' INT; while true; do sleep 0.1; done; }
 [ "$mode" = ignore_all ] && trap '' INT TERM
 [ "$mode" = ignore_q ] && trap '' TERM
@@ -1165,7 +1231,7 @@ frame=2 fps=0.0 size=N/A
         use crate::video::mp4;
 
         const SHORT: Duration = Duration::from_millis(300);
-        const READY: Duration = Duration::from_secs(5);
+        const READY: Duration = Duration::from_secs(30);
 
         fn args_to(dir: &Path) -> Vec<String> {
             vec![
@@ -1208,6 +1274,7 @@ frame=2 fps=0.0 size=N/A
             assert_eq!(info.exit, Some(0));
             assert!(info.q_sent_wall_ms >= p.ready_wall_ms());
             assert!(!p.alive());
+            f.assert_reaped();
             let ms = mp4::duration_ms(&f.dir().join("out.mp4")).unwrap();
             assert!((400..=2000).contains(&ms), "{ms}");
             // 再次 stop 幂等
@@ -1225,6 +1292,7 @@ frame=2 fps=0.0 size=N/A
             let info = p.stop(SHORT, Duration::from_secs(3)).unwrap();
             assert_eq!(info.escalated, Some("SIGINT"), "{info:?}");
             assert!(!p.alive());
+            f.assert_reaped();
             assert!(mp4::duration_ms(&f.dir().join("out.mp4")).is_ok());
         }
 
@@ -1245,6 +1313,7 @@ frame=2 fps=0.0 size=N/A
                 t.elapsed()
             );
             assert!(!p.alive());
+            f.assert_reaped();
         }
 
         #[test]
@@ -1253,17 +1322,59 @@ frame=2 fps=0.0 size=N/A
                 return;
             }
             let f = FakeFfmpeg::new("never_ready");
+            // 先跑一次 -version 预热：新脚本首次执行在 macOS 上可能被系统扫描拖慢数秒，
+            // 预热后再计时，超时才只衡量「脚本已在跑却不出帧」。就绪超时单独注入，产品常量不变。
+            let _ = std::process::Command::new(&f.path).arg("-version").output();
+            let wait = Duration::from_secs(3);
             let t = Instant::now();
-            let e = match FfmpegProcess::start(&f.path, &args_to(f.dir()), SHORT) {
+            let e = match FfmpegProcess::start(&f.path, &args_to(f.dir()), wait) {
                 Ok(_) => panic!("不应就绪"),
                 Err(e) => e.to_string(),
             };
             assert!(
-                t.elapsed() >= SHORT && t.elapsed() < Duration::from_secs(3),
+                t.elapsed() >= wait && t.elapsed() < Duration::from_secs(15),
                 "{:?}",
                 t.elapsed()
             );
             assert!(e.contains("没有出第一帧"), "{e}");
+            f.assert_reaped();
+        }
+
+        #[test]
+        fn stop_error_path_still_kills_and_reaps() {
+            if !fake::available() {
+                return;
+            }
+            let f = FakeFfmpeg::new("ignore_all"); // q / SIGINT 都不响应，只有强杀能让它退出
+            let mut p = FfmpegProcess::start(&f.path, &args_to(f.dir()), READY).unwrap();
+            let pid = f.pid();
+            p.inject_wait_error = true;
+            let e = p.stop(SHORT, SHORT).unwrap_err().to_string();
+            assert!(e.contains("注入的 wait 失败"), "{e}");
+            f.assert_reaped();
+            assert!(!p.alive());
+            assert!(pid > 0);
+        }
+
+        #[test]
+        fn progress_with_unknown_out_time_is_not_ready() {
+            if !fake::available() {
+                return;
+            }
+            let f = FakeFfmpeg::new("normal");
+            let sh = f.dir().join("na");
+            std::fs::write(
+                &sh,
+                "#!/bin/bash\nprintf 'frame=1\\nout_time_us=N/A\\nprogress=continue\\n'\nsleep 0.3\nprintf 'frame=2\\nout_time_us=700000\\nprogress=continue\\n'\nsleep 5\n",
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut p = FfmpegProcess::start(&sh, &[], READY).unwrap();
+            assert_eq!(p.first_out_time_us(), 700000);
+            p.stop(SHORT, SHORT).unwrap();
         }
 
         #[test]
@@ -1312,7 +1423,7 @@ frame=2 fps=0.0 size=N/A
                 Ok(_) => panic!("不应就绪"),
                 Err(e) => e.to_string(),
             };
-            assert!(e.contains("提前退出") || e.contains("退出了"), "{e}");
+            assert!(e.contains("ffmpeg 在出第一帧前就退出了"), "{e}");
             assert!(e.contains("Permission denied for screen"), "{e}");
         }
 

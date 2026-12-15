@@ -19,7 +19,7 @@ impl BoxHead {
     }
 }
 
-/// 列出 `[start, end)` 范围内的同级 box；被截断的 box 长度钳到 `end`。
+/// 列出 `[start, end)` 范围内的同级 box（长度为声明值，可能越过 `end`）；遇到非法长度即停止。
 fn list_boxes(f: &mut File, start: u64, end: u64) -> Result<Vec<BoxHead>> {
     let mut out = Vec::new();
     let mut pos = start;
@@ -39,9 +39,10 @@ fn list_boxes(f: &mut File, start: u64, end: u64) -> Result<Vec<BoxHead>> {
             size = end - pos;
         }
         if size < header {
-            bail!("box 长度非法（{size} < {header}）");
+            break; // 非法长度（文件尾的垃圾 / 填充）：不再往后找，调用方按「没有 moov」处理
         }
-        let box_end = pos.saturating_add(size).min(end);
+        // 声明长度可能超出容器（文件被截断）：保留声明值，由调用方判定是否完整
+        let box_end = pos.saturating_add(size);
         out.push(BoxHead {
             kind,
             start: pos,
@@ -65,10 +66,16 @@ pub fn duration_ms(path: &Path) -> Result<u64> {
     let Some(moov) = top.iter().find(|b| &b.kind == b"moov") else {
         bail!("moov 缺失：录屏文件没有正常收尾");
     };
+    if moov.end > f.metadata()?.len() {
+        bail!("moov 被截断：声明长度超出文件，录屏文件没有写完");
+    }
     let kids = list_boxes(&mut f, moov.payload(), moov.end)?;
     let Some(mvhd) = kids.iter().find(|b| &b.kind == b"mvhd") else {
         bail!("moov 里没有 mvhd");
     };
+    if mvhd.end > moov.end {
+        bail!("mvhd 被截断");
+    }
     let mut body = [0u8; 32];
     let avail = (mvhd.end - mvhd.payload()).min(body.len() as u64) as usize;
     f.seek(SeekFrom::Start(mvhd.payload()))?;
@@ -235,6 +242,38 @@ mod tests {
         let (_d, p) = write(&[ftyp(), cut]);
         assert!(duration_ms(&p).is_err());
         assert!(duration_ms(std::path::Path::new("/nonexistent/none.mp4")).is_err());
+    }
+
+    #[test]
+    fn moov_declared_longer_than_file_is_truncated() {
+        // mvhd 完整，但 moov 声明的长度比文件实际多（ffmpeg 被杀 / 磁盘写满时的形态）
+        let moov = bx(b"moov", &[mvhd_v0(1000, 4321), vec![0u8; 50]].concat());
+        let mut bytes = [ftyp(), moov].concat();
+        bytes.truncate(bytes.len() - 30);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.mp4");
+        std::fs::write(&p, &bytes).unwrap();
+        let e = duration_ms(&p).unwrap_err().to_string();
+        assert!(e.contains("moov 被截断"), "{e}");
+        // 对照：同样的内容不截断时正常解析
+        let full = [
+            ftyp(),
+            bx(b"moov", &[mvhd_v0(1000, 4321), vec![0u8; 50]].concat()),
+        ]
+        .concat();
+        std::fs::write(&p, &full).unwrap();
+        assert_eq!(duration_ms(&p).unwrap(), 4321);
+    }
+
+    #[test]
+    fn trailing_garbage_after_moov_is_ignored_and_without_moov_is_missing() {
+        let mut junk = vec![0, 0, 0, 3]; // 长度 3 < 8：非法
+        junk.extend_from_slice(b"junkjunk");
+        let (_d, p) = write(&[ftyp(), bx(b"moov", &mvhd_v0(1000, 8)), junk.clone()]);
+        assert_eq!(duration_ms(&p).unwrap(), 8);
+        let (_d, p) = write(&[ftyp(), junk]);
+        let e = duration_ms(&p).unwrap_err().to_string();
+        assert!(e.contains("moov 缺失"), "{e}");
     }
 
     #[test]
