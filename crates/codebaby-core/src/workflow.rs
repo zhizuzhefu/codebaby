@@ -1066,4 +1066,85 @@ mod tests {
             "codebaby workflow smoke"
         );
     }
+
+    /// 项目：一个写标记文件的 exec 用例 + 一个流程；`web.headed: false` 让录屏前置检查必然不通过
+    fn video_project(mode: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("ran.txt");
+        std::fs::write(
+            root.join("codebaby.json"),
+            serde_json::json!({
+                "web": {"headed": false},
+                "video": {"mode": mode},
+                "workflows": {"w": {"steps": [{"run": "collections/a.json"}]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("collections")).unwrap();
+        std::fs::write(
+            root.join("collections/a.json"),
+            serde_json::json!({
+                "name": "标记",
+                "exec": {"run": format!("touch '{}'", marker.display())}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (dir, marker)
+    }
+
+    fn wf_spec(root: &Path, video: Option<crate::video::VideoMode>) -> WorkflowSpec {
+        WorkflowSpec {
+            root: root.to_path_buf(),
+            name: "w".into(),
+            env: None,
+            dry_run: false,
+            verbose: false,
+            send_mode: false,
+            source: "cli".into(),
+            record_history: true,
+            cancel: None,
+            artifacts: None,
+            skip_needs: false,
+            base: None,
+            video,
+            video_session: None,
+        }
+    }
+
+    /// 审查 Minor 8：workflow 录屏接线——关闭时不检查；开启而检查不过时在 runStarted 与任何用例之前报错
+    #[test]
+    fn workflow_video_preflight_runs_only_when_enabled_and_before_start() {
+        use crate::video::preflight::GATHER_CALLS;
+        use crate::video::VideoMode;
+        let (dir, marker) = video_project("off");
+        GATHER_CALLS.with(|c| c.set(0));
+        run(&wf_spec(dir.path(), None), None, |_| {}).unwrap();
+        assert_eq!(GATHER_CALLS.with(|c| c.get()), 0);
+        assert!(marker.exists());
+
+        let (dir, marker) = video_project("always");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let n = events.clone();
+        let hook: EventHook = std::sync::Arc::new(move |_e: &RunEvent| *n.lock().unwrap() += 1);
+        GATHER_CALLS.with(|c| c.set(0));
+        let e = run(&wf_spec(dir.path(), None), Some(hook), |_| {})
+            .err()
+            .expect("配置为 always 且检查不过时必须报错");
+        assert!(
+            format!("{e:#}").starts_with("无法录屏，运行未开始："),
+            "{e:#}"
+        );
+        assert_eq!(GATHER_CALLS.with(|c| c.get()), 1);
+        assert_eq!(*events.lock().unwrap(), 0, "不得发出 runStarted");
+        assert!(!marker.exists());
+        assert!(history::list(dir.path()).is_empty());
+        // --video=off 覆盖配置
+        GATHER_CALLS.with(|c| c.set(0));
+        run(&wf_spec(dir.path(), Some(VideoMode::Off)), None, |_| {}).unwrap();
+        assert_eq!(GATHER_CALLS.with(|c| c.get()), 0);
+        assert!(marker.exists());
+    }
 }

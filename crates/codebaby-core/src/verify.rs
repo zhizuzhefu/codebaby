@@ -507,9 +507,8 @@ pub fn run(
                 &id,
                 spec.record_history,
             )),
-            &runner::load_project_ctx(&spec.root, &env)
-                .map(|c| c.secret_values)
-                .unwrap_or_default(),
+            // 读不到上下文就报错：静默用空清单会让文本打码失效（审查 Minor 12）
+            &runner::load_project_ctx(&spec.root, &env)?.secret_values,
         )?
     };
     emit(RunEvent::RunStarted {
@@ -857,5 +856,77 @@ mod command_line_tests {
             "codebaby verify -e dev"
         );
         assert_eq!(command_line(Some("dev"), None), "codebaby verify -e dev");
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use crate::video::preflight::GATHER_CALLS;
+    use crate::video::VideoMode;
+
+    fn video_project(mode: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("ran.txt");
+        std::fs::write(
+            root.join("codebaby.json"),
+            serde_json::json!({"web": {"headed": false}, "video": {"mode": mode}}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("collections")).unwrap();
+        std::fs::write(
+            root.join("collections/a.json"),
+            serde_json::json!({
+                "name": "标记",
+                "exec": {"run": format!("touch '{}'", marker.display())}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (dir, marker)
+    }
+
+    fn spec(root: &Path, video: Option<VideoMode>) -> VerifySpec {
+        VerifySpec {
+            root: root.to_path_buf(),
+            env: None,
+            selection: Selection::default(),
+            output: None,
+            send_mode: false,
+            source: "cli".into(),
+            record_history: true,
+            cancel: None,
+            video,
+        }
+    }
+
+    /// 审查 Minor 8：verify 录屏接线——外层决定一次，内层（Cases / Workflow 阶段）不按配置另建会话、不另做检查；
+    /// 开启而检查不过时在 runStarted 与任何用例之前报错
+    #[test]
+    fn verify_video_preflight_runs_once_in_outer_layer_only() {
+        // 配置 always 但 --video=off：外层不建会话，内层也不按配置另建（不调用 gather）
+        let (dir, marker) = video_project("always");
+        GATHER_CALLS.with(|c| c.set(0));
+        run(&spec(dir.path(), Some(VideoMode::Off)), None, |_| {}).unwrap();
+        assert_eq!(GATHER_CALLS.with(|c| c.get()), 0);
+        assert!(marker.exists(), "用例照常执行");
+
+        let (dir, marker) = video_project("always");
+        let events = Arc::new(std::sync::Mutex::new(0usize));
+        let n = events.clone();
+        let hook: EventHook = Arc::new(move |_e: &RunEvent| *n.lock().unwrap() += 1);
+        GATHER_CALLS.with(|c| c.set(0));
+        let e = run(&spec(dir.path(), None), Some(hook), |_| {})
+            .err()
+            .expect("检查不过必须报错");
+        assert!(
+            format!("{e:#}").starts_with("无法录屏，运行未开始："),
+            "{e:#}"
+        );
+        assert_eq!(GATHER_CALLS.with(|c| c.get()), 1, "只在外层检查一次");
+        assert_eq!(*events.lock().unwrap(), 0, "不得发出 runStarted");
+        assert!(!marker.exists());
+        assert!(history::list(dir.path()).is_empty());
     }
 }

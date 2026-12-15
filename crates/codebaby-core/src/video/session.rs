@@ -264,23 +264,30 @@ impl Recorder for WebRecorder {
         let fps = self.config.fps.max(1);
         let mut gaps = vec![];
         // D12：零点 = 发出 q 的时刻 − 成片时长；误差 = 与「就绪时刻 − 首块 out_time」之差 + 一帧。
-        // 进程提前退出或 q 没让它停下（升级到了信号）时，q 的时刻不是收尾时刻：改用进度块估算，误差未知
-        let (anchor_wall_ms, error_ms) = if died || info.escalated.is_some() {
-            (alt_anchor, None)
+        // 进程先于 q 退出（如终端 Ctrl-C 同时送到了 ffmpeg）或 q 没让它停下（升级到了信号）时，
+        // q 的时刻不是收尾时刻：改用进度块估算（first_progress），误差无法估计
+        let (anchor_wall_ms, method, error_ms) = if died || info.escalated.is_some() {
+            (alt_anchor, AlignmentMethod::FirstProgress, None)
         } else {
             let a = info.q_sent_wall_ms.saturating_sub(duration_ms);
-            (a, Some(a.abs_diff(alt_anchor) + 1000 / u64::from(fps)))
+            (
+                a,
+                AlignmentMethod::StopMinusDuration,
+                Some(a.abs_diff(alt_anchor) + 1000 / u64::from(fps)),
+            )
         };
         if died {
             let code = info
                 .exit
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "被信号结束".into());
+            // 成片完整：真实停录时刻 = 零点 + 成片时长；之前的画面都在视频里
+            let start = anchor_wall_ms + duration_ms;
             gaps.push(GapWall {
-                start_wall_ms: self.last_alive_wall_ms,
-                end_wall_ms: info.q_sent_wall_ms,
+                start_wall_ms: start,
+                end_wall_ms: info.q_sent_wall_ms.max(start),
                 reason: format!(
-                    "ffmpeg 中途退出（退出码 {code}；视频零点按首个进度块估算）：{tail}"
+                    "ffmpeg 先于停止指令退出（退出码 {code}；视频零点按首个进度块估算）：{tail}"
                 ),
             });
         }
@@ -291,10 +298,7 @@ impl Recorder for WebRecorder {
             raw_file: Some(self.raw.clone()),
             duration_ms,
             anchor_wall_ms,
-            alignment: SegmentAlignment {
-                method: AlignmentMethod::StopMinusDuration,
-                error_ms,
-            },
+            alignment: SegmentAlignment { method, error_ms },
             params: SegmentParams {
                 fps: self.config.fps,
                 width: g.out.0,
@@ -329,6 +333,8 @@ const PHASE_RECORDING: u8 = 1;
 const PHASE_STOPPED: u8 = 2;
 const PHASE_POST: u8 = 3;
 const PHASE_DONE: u8 = 4;
+/// 已打好码的成片写出：中断收尾不再动它
+const PHASE_MASKED: u8 = 5;
 
 /// 会话里与中断收尾共享的部分：不经过会话锁也能停掉录制器、处理未打码的视频
 struct Parts {
@@ -337,6 +343,8 @@ struct Parts {
     has_masks: AtomicBool,
     raw: PathBuf,
     video: PathBuf,
+    /// 中断收尾停下的那一段：主线程随后写包时接着用（成片已被改名或删除）
+    stopped: Mutex<Option<RecordedSegment>>,
 }
 
 impl Parts {
@@ -345,20 +353,19 @@ impl Parts {
         let mut rec = lock(&self.recorder);
         match self.phase.load(Ordering::SeqCst) {
             PHASE_RECORDING => {
-                let raw = match rec.stop() {
-                    Ok(seg) => seg.raw_file,
-                    Err(_) => None,
-                };
+                let seg = rec.stop().ok();
                 self.phase.store(PHASE_STOPPED, Ordering::SeqCst);
-                if let Some(raw) = raw {
-                    self.finish_raw(&raw);
+                if let Some(raw) = seg.as_ref().and_then(|s| s.raw_file.as_ref()) {
+                    self.finish_raw(raw);
                 }
+                *lock(&self.stopped) = seg;
             }
             PHASE_STOPPED => self.finish_raw(&self.raw),
             PHASE_POST if self.has_masks.load(Ordering::SeqCst) => {
-                // 正在打码：原始录像与半成品都删掉
+                // 正在打码：原始录像与半成品都删掉（打好码之后阶段是 MASKED，不会走到这里）
                 let _ = std::fs::remove_file(&self.raw);
                 let _ = std::fs::remove_file(&self.video);
+                unmasked::set_pending(false);
             }
             _ => return,
         }
@@ -371,10 +378,63 @@ impl Parts {
         }
         if self.has_masks.load(Ordering::SeqCst) {
             let _ = std::fs::remove_file(raw);
+            unmasked::set_pending(false);
         } else {
             let _ = std::fs::rename(raw, &self.video);
         }
     }
+}
+
+/// 二次 Ctrl-C 兜底（审查 I5）：`interrupt.rs` 第二次信号直接 `_exit`，`shutdown_active` 来不及执行，
+/// 而 ffmpeg 已随第一次 SIGINT 写完未打码的完整录像。录制开始时把原始录像路径登记成预分配的 C 字符串，
+/// 「已登记打码区域、尚未完成打码」时置位标志；信号处理器只做原子读与 `unlink(2)`（异步信号安全）
+mod unmasked {
+    use std::ffi::c_char;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    static PATH: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// 登记路径（录制开始时）。旧字符串故意泄漏：信号处理器可能正在读它
+    pub(super) fn register(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+                PATH.store(c.into_raw(), Ordering::SeqCst);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    pub(super) fn set_pending(on: bool) {
+        PENDING.store(on, Ordering::SeqCst);
+    }
+
+    /// 只做原子读与 unlink：可在信号处理器里调用
+    pub(super) fn unlink_if_pending() {
+        if !PENDING.load(Ordering::SeqCst) {
+            return;
+        }
+        let p = PATH.load(Ordering::SeqCst);
+        #[cfg(unix)]
+        if !p.is_null() {
+            // SAFETY: p 指向登记时泄漏的、以 NUL 结尾的 C 字符串，永不释放；unlink 是异步信号安全的
+            unsafe {
+                libc::unlink(p);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = p;
+    }
+}
+
+/// 信号处理器专用（异步信号安全）：登记过打码区域、还没打码时删除未打码的原始录像。
+/// `interrupt.rs` 第二次信号在 `_exit` 之前调用
+pub fn unlink_unmasked_if_pending() {
+    unmasked::unlink_if_pending();
 }
 
 static ACTIVE: Mutex<Vec<Weak<Parts>>> = Mutex::new(Vec::new());
@@ -433,6 +493,10 @@ pub struct VideoSession {
     gaps: Vec<GapWall>,
     /// 会话自己登记的「录制进程意外退出」缺口（录制器报告了更具体的缺口时由后者取代）
     death_gap: Option<usize>,
+    /// 录制进程先于停止指令退出、但成片完整时记下的缺口（`gaps` 下标范围）：运行被取消时只记 notes
+    exit_gaps: std::ops::Range<usize>,
+    /// 当前 Web 用例的内容区原点（屏幕点）：打码换算按用例取（审查 Minor 6）
+    origin: Option<(f64, f64)>,
     secret_values: Vec<String>,
     notes: Vec<String>,
     notices: Vec<String>,
@@ -524,6 +588,7 @@ impl VideoHandle {
             has_masks: AtomicBool::new(false),
             raw: dir.join(RAW_FILE),
             video: dir.join(VIDEO_FILE),
+            stopped: Mutex::new(None),
         });
         register(&parts);
         VideoHandle(Arc::new(Mutex::new(VideoSession {
@@ -538,6 +603,8 @@ impl VideoHandle {
             masks: vec![],
             gaps: vec![],
             death_gap: None,
+            exit_gaps: 0..0,
+            origin: None,
             secret_values,
             notes: vec![],
             notices: vec![],
@@ -610,6 +677,21 @@ impl VideoHandle {
         }
     }
 
+    /// Web 用例在开页之前就失败了（浏览器没启动、标签页没打开）：计入 Web 用例，
+    /// 还没开录时记一条（瞬时）缺口说明原因；之后的 Web 用例仍可能开始录制
+    pub fn web_case_unopened(&self, why: &str) {
+        let mut s = self.inner();
+        s.web_cases += 1;
+        if s.state == RecState::Idle {
+            let now = ffmpeg::now_wall_ms();
+            s.gaps.push(GapWall {
+                start_wall_ms: now,
+                end_wall_ms: now,
+                reason: format!("Web 用例没能打开页面，没有开始录制：{why}"),
+            });
+        }
+    }
+
     /// 窗口已摆好（`fit_window` 的结果）：第一次启动录制，之后核对窗口是否仍是录制区域
     pub fn window_ready(
         &self,
@@ -621,6 +703,16 @@ impl VideoHandle {
     ) -> Option<String> {
         let mut s = self.inner();
         s.web_cases += 1;
+        s.origin = Some(fit.content_origin);
+        if let Some(g) = s
+            .geometry
+            .filter(|g| g.content_origin_pt != fit.content_origin)
+        {
+            s.notes.push(format!(
+                "「{case_label}」的页面内容区原点（{:.0},{:.0} 点）与录制开始时（{:.0},{:.0} 点）不同，打码按该用例的原点换算",
+                fit.content_origin.0, fit.content_origin.1, g.content_origin_pt.0, g.content_origin_pt.1
+            ));
+        }
         if case_viewport != project_viewport {
             s.notes.push(format!(
                 "「{case_label}」的视口 {}×{} 与录制窗口（项目视口 {}×{}）不同，视频里页面可能被裁切或留白",
@@ -684,7 +776,10 @@ impl VideoHandle {
         if s.state != RecState::Recording {
             return;
         }
-        let Some(g) = s.geometry else { return };
+        let Some(mut g) = s.geometry else { return };
+        if let Some(o) = s.origin {
+            g.content_origin_pt = o;
+        }
         match screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX) {
             Some(rect_px) => {
                 s.masks.push(MaskWall {
@@ -695,6 +790,7 @@ impl VideoHandle {
                     rect_px,
                 });
                 s.parts.has_masks.store(true, Ordering::SeqCst);
+                unmasked::set_pending(true);
             }
             None => s.notes.push(format!(
                 "第 {step} 步的敏感输入框不在录制画面内，没有登记打码区域"
@@ -763,9 +859,10 @@ impl VideoHandle {
         s.parts.phase.store(PHASE_DONE, Ordering::SeqCst);
         unregister(&s.parts);
         let secrets = crate::mask::report_secrets(results);
+        // 先打码再去路径前缀（D15：任何字符串变换都不早于首次打码）
         notices
             .iter()
-            .map(|n| package::redact_text(&s.scrub(n), &s.secret_values, &secrets))
+            .map(|n| s.scrub(&package::redact_text(n, &s.secret_values, &secrets)))
             .collect()
     }
 
@@ -793,6 +890,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// 对齐误差未知（`error_ms` 为 null）时按此计入打码时间窗
+const UNKNOWN_ALIGNMENT_ERROR_MS: u64 = 1_000;
+
+/// 打码时间窗在 MASK_LEAD_MS / MASK_TAIL_MS 之外再外扩的量：对齐误差 + 一帧
+fn mask_pad_ms(a: &SegmentAlignment, fps: u32) -> u64 {
+    a.error_ms.unwrap_or(UNKNOWN_ALIGNMENT_ERROR_MS) + 1000 / u64::from(fps.max(1))
 }
 
 /// 被取消的运行打码的时限：CLI 中断宽限只有 2 s，来不及就删除视频（`interrupted`）
@@ -855,6 +960,16 @@ impl VideoSession {
         s.replace(&format!("{root}/"), "").replace(&root, ".")
     }
 
+    /// 对 JSON 值树每个字符串做 [`Self::scrub`]（在打码之后调用）
+    fn scrub_value(&self, v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => *s = self.scrub(s),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| self.scrub_value(x)),
+            serde_json::Value::Object(o) => o.values_mut().for_each(|x| self.scrub_value(x)),
+            _ => {}
+        }
+    }
+
     fn forward(&mut self, mark: RecorderMark) {
         if self.state == RecState::Recording {
             lock(&self.parts.recorder).mark(mark);
@@ -870,9 +985,9 @@ impl VideoSession {
             end_wall_ms: OPEN,
             reason: why.to_string(),
         });
+        // 只在运行中提示一次（结束提示里的「录屏缺口」再说明原因）
         let msg = format!("录屏没能开始，本次运行不再录屏（用例结论不受影响）：{why}");
-        self.notices.push(msg.clone());
-        msg
+        self.scrub(&package::redact_text(&msg, &self.secret_values, &[]))
     }
 
     fn start_recording(&mut self, pid: u32, fit: &WindowFit) -> Option<String> {
@@ -908,6 +1023,7 @@ impl VideoSession {
         self.state = RecState::Recording;
         self.geometry = Some(g);
         self.window = Some(fit.window);
+        unmasked::register(&self.parts.raw);
         self.last_alive_wall_ms = ffmpeg::now_wall_ms();
         self.notes.extend(partial);
         if fit.clamped {
@@ -936,8 +1052,6 @@ impl VideoSession {
             end_wall_ms: OPEN,
             reason: "录制进程意外退出，之后不再录制".into(),
         });
-        self.notices
-            .push("录屏进程意外退出，本次运行之后的步骤没有录到（用例结论不受影响）".into());
     }
 
     fn stop_recording(&mut self) {
@@ -945,28 +1059,50 @@ impl VideoSession {
             self.check_alive(ffmpeg::now_wall_ms());
         }
         if matches!(self.state, RecState::Recording | RecState::Died) {
+            let died = self.state == RecState::Died;
             let stopped = {
                 let mut rec = lock(&self.parts.recorder);
-                // 中断收尾可能已经停掉了录制器
                 if self.parts.phase.load(Ordering::SeqCst) == PHASE_RECORDING {
                     let r = rec.stop();
                     self.parts.phase.store(PHASE_STOPPED, Ordering::SeqCst);
                     r
                 } else {
-                    Err(anyhow!("录制已被中断收尾停止"))
+                    // 中断收尾已经停掉了录制器：接着用它停下的那一段
+                    lock(&self.parts.stopped)
+                        .take()
+                        .ok_or_else(|| anyhow!("录制已被中断收尾停止"))
                 }
             };
+            self.close_open(ffmpeg::now_wall_ms());
             match stopped {
                 Ok(mut seg) => {
-                    if !seg.gaps.is_empty() {
-                        if let Some(i) = self.death_gap.take() {
-                            self.gaps.remove(i);
+                    let complete = seg.raw_file.is_some();
+                    let video_end_wall = seg.anchor_wall_ms + seg.duration_ms;
+                    let mut gaps = std::mem::take(&mut seg.gaps);
+                    if let Some(i) = self.death_gap.take() {
+                        let g = self.gaps.remove(i);
+                        // 录制器报告了更具体的缺口就用它的；否则成片完整时缺口从成片末尾开始（审查 I3）
+                        if gaps.is_empty() {
+                            gaps.push(GapWall {
+                                start_wall_ms: if complete {
+                                    video_end_wall
+                                } else {
+                                    g.start_wall_ms
+                                },
+                                end_wall_ms: g.end_wall_ms.max(video_end_wall),
+                                ..g
+                            });
                         }
                     }
-                    self.gaps.append(&mut seg.gaps);
-                    if seg.raw_file.is_none() {
+                    let from = self.gaps.len();
+                    self.gaps.append(&mut gaps);
+                    if complete && (died || self.gaps.len() > from) {
+                        self.exit_gaps = from..self.gaps.len();
+                    }
+                    if !complete {
                         self.stop_error = Some("录制器没有产出视频文件".into());
                     }
+                    self.widen_masks(&seg);
                     self.segment = Some(seg);
                 }
                 Err(e) => {
@@ -980,7 +1116,11 @@ impl VideoSession {
             }
             self.state = RecState::Stopped;
         }
-        let now = ffmpeg::now_wall_ms();
+        self.close_open(ffmpeg::now_wall_ms());
+    }
+
+    /// 还开着的缺口、打码区间收口到 `now`
+    fn close_open(&mut self, now: u64) {
         for g in &mut self.gaps {
             if g.end_wall_ms == OPEN {
                 g.end_wall_ms = now;
@@ -990,6 +1130,15 @@ impl VideoSession {
             if m.end_wall_ms == OPEN {
                 m.end_wall_ms = now + MASK_TAIL_MS;
             }
+        }
+    }
+
+    /// 审查 I6：打码时间窗两端再各外扩该段对齐误差 + 一帧（误差未知按 1000 ms），宁可多遮不可漏遮
+    fn widen_masks(&mut self, seg: &RecordedSegment) {
+        let pad = mask_pad_ms(&seg.alignment, seg.params.fps);
+        for m in &mut self.masks {
+            m.start_wall_ms = m.start_wall_ms.saturating_sub(pad);
+            m.end_wall_ms = m.end_wall_ms.saturating_add(pad);
         }
     }
 
@@ -1044,11 +1193,20 @@ impl VideoSession {
             .and_then(|s| s.raw_file.clone())
             .filter(|p| p.exists());
         let Some(raw) = raw else {
+            // 中断收尾已把（没有打码区域的）原始录像改名为成片：按成片存在处理（审查 Minor 5）
+            if !has_masks && self.segment.is_some() && video.is_file() {
+                if why.all_passed {
+                    let _ = std::fs::remove_file(&video);
+                    return (false, why.reason());
+                }
+                return (true, None);
+            }
             why.incomplete = !no_web_cases && !not_started;
             return (false, why.reason());
         };
         if why.all_passed {
             let _ = std::fs::remove_file(&raw);
+            unmasked::set_pending(false);
             return (false, why.reason());
         }
         if !has_masks {
@@ -1066,8 +1224,13 @@ impl VideoSession {
         let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
         let masked = self.mask_video(&raw, &video, timeout);
         let _ = std::fs::remove_file(&raw);
+        unmasked::set_pending(false);
         match masked {
-            Ok(()) => (true, None),
+            Ok(()) => {
+                // 成片已打好码：中断收尾不能再删它（审查 Minor 4）
+                self.parts.phase.store(PHASE_MASKED, Ordering::SeqCst);
+                (true, None)
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&video);
                 let why_text = format!("{e:#}");
@@ -1175,19 +1338,23 @@ impl VideoSession {
             truncated = true;
         } else {
             let pattern = kdir.join(".scene-%04d.jpg");
+            // 多要一帧：抽到超过上限才算截断（恰好等于上限不误报，审查 Minor 10）
             let args = ffmpeg::scene_frame_args(
                 video,
                 SCENE_THRESHOLD,
                 SCENE_MIN_GAP_MS,
-                max,
+                max + 1,
                 size,
                 &pattern,
             );
             let log = ffmpeg::run_to_completion_log(&ffmpeg_path, &args, timeout)?;
             let times = ffmpeg::parse_showinfo_times(&log);
-            let files = outputs("scene");
-            if files.len() >= max {
+            let mut files = outputs("scene");
+            if files.len() > max {
                 truncated = true;
+                for f in files.split_off(max) {
+                    let _ = std::fs::remove_file(f);
+                }
             }
             // 文件名前缀与写进 manifest 的 video_ms 取同一个数（showinfo 的 pts 换算的毫秒）
             for (f, ms) in files.iter().zip(times.iter().copied()) {
@@ -1235,6 +1402,13 @@ impl VideoSession {
             return vec![format!("无法创建过程包目录 {rel}：{e}")];
         }
         let mut notices = std::mem::take(&mut self.notices);
+        // 运行已被取消、录制进程随中断先行收尾且成片完整：不是意外退出，不记缺口（审查 I3）
+        if cancelled && !self.exit_gaps.is_empty() {
+            let r = std::mem::replace(&mut self.exit_gaps, 0..0);
+            self.gaps.drain(r);
+            self.notes
+                .push("运行被中断，ffmpeg 已随中断收尾（视频到中断时刻为止）".into());
+        }
 
         // 1. 视频：打码 → mode=failed
         let (video_present, removed_reason) =
@@ -1255,14 +1429,7 @@ impl VideoSession {
             .as_ref()
             .map(|s| s.occlusions.clone())
             .unwrap_or_default();
-        let gaps: Vec<GapWall> = self
-            .gaps
-            .iter()
-            .map(|g| GapWall {
-                reason: self.scrub(&g.reason),
-                ..g.clone()
-            })
-            .collect();
+        let gaps = self.gaps.clone();
         let mut events = package::build_trace(&TraceInput {
             report: &masked,
             artifacts_rel: &artifacts_rel,
@@ -1355,8 +1522,9 @@ impl VideoSession {
                 .map(|e| serde_json::to_string(e).expect("TraceEvent 可序列化") + "\n")
                 .collect()
         });
+        // 去项目根路径前缀在打码与渲染之后（D15）：md 的缺口原因、备注等可能带 ffmpeg stderr 里的路径
         let md = guarded(MARKDOWN_FILE, &|| {
-            package::render_markdown(&events, &manifest, &sv, &secrets)
+            self.scrub(&package::render_markdown(&events, &manifest, &sv, &secrets))
         });
         let vtt = guarded(SUBTITLE_FILE, &|| {
             package::render_vtt(&events, &sv, &secrets)
@@ -1383,6 +1551,7 @@ impl VideoSession {
         // 6. manifest.json 最后原子写入（完整性标记）
         let mut value = serde_json::to_value(&manifest).expect("Manifest 可序列化");
         package::redact_value(&mut value, &sv, &secrets);
+        self.scrub_value(&mut value);
         let text = serde_json::to_string_pretty(&value).expect("JSON 值可序列化");
         if let Err(e) = write_atomic(&dir.join(MANIFEST_FILE), text.as_bytes()) {
             notices.push(format!("写入 {MANIFEST_FILE} 失败，过程包不完整：{e}"));
@@ -1499,7 +1668,7 @@ impl VideoSession {
                 &package::case_index_by_dir(masked),
             ),
             keyframes,
-            notes: self.notes.iter().map(|n| self.scrub(n)).collect(),
+            notes: self.notes.clone(),
             files: ManifestFiles {
                 trace: TRACE_FILE.into(),
                 markdown: MARKDOWN_FILE.into(),
@@ -1589,13 +1758,19 @@ mod tests {
         stopped: bool,
         start_err: Option<String>,
         marks: Vec<String>,
+        /// 成片时长（零点固定为 T0，成片覆盖 [T0, T0 + duration]）
+        duration_ms: u32,
+        error_ms: Option<u64>,
+        /// 录制器自己报告的缺口
+        gaps: Vec<GapWall>,
+        /// stop 报「文件不完整」
+        stop_err: bool,
     }
 
     /// 假录制器：start 只记状态；stop 在原始录像位置写一个最小 MP4，零点固定为 T0
     struct FakeRecorder {
         st: Arc<Mutex<FakeState>>,
         raw: PathBuf,
-        duration_ms: u32,
         occlusions: Vec<OcclusionWall>,
     }
 
@@ -1627,16 +1802,19 @@ mod tests {
                 bail!("录制已停止");
             }
             st.stopped = true;
-            write_mp4(&self.raw, self.duration_ms);
+            if st.stop_err {
+                bail!("录屏文件不完整（moov 缺失）");
+            }
+            write_mp4(&self.raw, st.duration_ms);
             Ok(RecordedSegment {
                 side: Side::Web,
                 recorder: RECORDER_NAME.into(),
                 raw_file: Some(self.raw.clone()),
-                duration_ms: self.duration_ms as u64,
+                duration_ms: st.duration_ms as u64,
                 anchor_wall_ms: T0,
                 alignment: SegmentAlignment {
                     method: AlignmentMethod::StopMinusDuration,
-                    error_ms: Some(120),
+                    error_ms: st.error_ms,
                 },
                 params: SegmentParams {
                     fps: 10,
@@ -1666,7 +1844,7 @@ mod tests {
                 },
                 occlusions: self.occlusions.clone(),
                 masks: vec![],
-                gaps: vec![],
+                gaps: st.gaps.clone(),
                 cases: Default::default(),
             })
         }
@@ -1731,11 +1909,14 @@ mod tests {
             root: dir.path().to_path_buf(),
             dir: dir.path().join(RUN),
         };
-        let st = Arc::new(Mutex::new(FakeState::default()));
+        let st = Arc::new(Mutex::new(FakeState {
+            duration_ms: 60_000,
+            error_ms: Some(120),
+            ..Default::default()
+        }));
         let rec = FakeRecorder {
             st: st.clone(),
             raw: artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE),
-            duration_ms: 60_000,
             occlusions: vec![OcclusionWall {
                 start_wall_ms: T0 + 1_100,
                 end_wall_ms: T0 + 1_400,
@@ -2076,7 +2257,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn full_package_is_written_and_consistent() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let f = fixture(VideoMode::Always, Some("normal"));
@@ -2101,8 +2282,9 @@ mod tests {
             (masks[0]["case"].as_u64(), masks[0]["step"].as_u64()),
             (Some(0), Some(2))
         );
-        assert_eq!(masks[0]["start_ms"], 2_700);
-        assert_eq!(masks[0]["end_ms"], 6_300);
+        // 两端各外扩 300 ms + 对齐误差 120 ms + 一帧 100 ms（审查 I6）
+        assert_eq!(masks[0]["start_ms"], 3_000 - 300 - 120 - 100);
+        assert_eq!(masks[0]["end_ms"], 6_000 + 300 + 120 + 100);
         // D14 残余风险写进 notes
         assert!(m["notes"].to_string().contains("视频里仍可能看见"), "{m:#}");
         // 遮挡：段内区间与遮挡者
@@ -2199,10 +2381,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn secrets_never_reach_text_outputs() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let f = fixture(VideoMode::Always, Some("normal"));
+        // 结束提示也是出口（审查 I4）：录制器报告的缺口原因（ffmpeg stderr）带出 secret 与凭据
+        lock(&f.st).gaps.push(GapWall {
+            start_wall_ms: T0 + 50_000,
+            end_wall_ms: T0 + 51_000,
+            reason: format!("ffmpeg stderr：-i {SECRET} Authorization: Bearer {TOKEN}"),
+        });
         let mut results = mixed_results();
         record_web_a(&f.h);
         let notices = finish(&f, &mut results, true, false);
@@ -2234,14 +2422,22 @@ mod tests {
             .unwrap()
             .contains("****"));
         let all = notices.join("\n");
-        assert!(!all.contains(SECRET) && !all.contains(TOKEN));
+        assert!(!all.contains(SECRET) && !all.contains(TOKEN), "{all}");
+        let gap_notice = notices
+            .iter()
+            .find(|n| n.contains("录屏缺口"))
+            .unwrap_or_else(|| panic!("缺口提示没有带出：{notices:?}"));
+        assert!(
+            gap_notice.contains("-i **** Authorization: Bearer ****"),
+            "{gap_notice}"
+        );
     }
 
     /// AC10(c)：打码那一遍失败 → 两个视频文件都不存在，removed_reason = mask_failed，并给出提示
     #[cfg(unix)]
     #[test]
     fn mask_failure_deletes_every_video_file() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let f = fixture(VideoMode::Always, Some("mask_fail"));
@@ -2285,7 +2481,12 @@ mod tests {
         );
         f.h.case_begin(KEY_A, T0 + 1_000);
         f.h.case_end(KEY_A, T0 + 6_000);
-        lock(&f.st).alive = false;
+        {
+            // 录制进程在 A 之后退出：成片完整，覆盖到 T0 + 7000
+            let mut st = lock(&f.st);
+            st.alive = false;
+            st.duration_ms = 7_000;
+        }
         f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "B");
         f.h.case_begin(KEY_B, T0 + 11_000);
         f.h.case_end(KEY_B, T0 + 12_500);
@@ -2299,11 +2500,11 @@ mod tests {
         assert_eq!(gaps.len(), 1, "{m:#}");
         assert_eq!(
             gaps[0]["start_wall_ms"],
-            T0 + 6_000,
-            "从上次确认存活的时刻起"
+            T0 + 7_000,
+            "成片完整：缺口从成片末尾（零点 + 时长）开始（审查 I3）"
         );
         assert_eq!(gaps[0]["segment"], 0);
-        assert_eq!(gaps[0]["video_start_ms"], 6_000);
+        assert_eq!(gaps[0]["video_start_ms"], 7_000);
         assert!(gaps[0]["reason"].as_str().unwrap().contains("意外退出"));
         let trace = f.trace();
         for s in &evidence(&results[0]).steps {
@@ -2324,6 +2525,157 @@ mod tests {
         // 视频本身（缺口之前的部分）仍保留
         assert_eq!(m["video"]["file"], VIDEO_FILE);
         assert!(f.read(MARKDOWN_FILE).contains("录制缺口"));
+    }
+
+    /// 录制进程意外退出且成片不完整：缺口从上次确认存活的时刻起，视频按 incomplete 删除
+    #[test]
+    fn recorder_death_with_incomplete_file_gaps_from_last_alive() {
+        let f = fixture(VideoMode::Always, None);
+        let mut results = mixed_results();
+        assert_eq!(
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        {
+            let mut st = lock(&f.st);
+            st.alive = false;
+            st.stop_err = true;
+        }
+        f.h.case_end(KEY_A, T0 + 6_000);
+        finish(&f, &mut results, false, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "incomplete");
+        assert_eq!(m["gaps"][0]["start_wall_ms"], T0 + 1_000);
+        assert!(m["gaps"][0]["reason"].as_str().unwrap().contains("不完整"));
+        assert!(m["segments"].as_array().unwrap().is_empty());
+    }
+
+    /// 审查 I3：终端 Ctrl-C 让同组 ffmpeg 在用例中途先收尾（成片完整）。已录到的步骤仍有视频时间；
+    /// 运行被取消时不记「意外退出」缺口，只记 notes；没取消时缺口从成片末尾开始
+    #[test]
+    fn early_ffmpeg_exit_with_complete_file_keeps_recorded_steps() {
+        for cancelled in [true, false] {
+            let f = fixture(VideoMode::Always, None);
+            let mut results = mixed_results();
+            assert_eq!(
+                f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            {
+                // 第 2 步（T0 + 3000 起 300 ms）之后、用例结束之前 ffmpeg 已收尾退出
+                let mut st = lock(&f.st);
+                st.alive = false;
+                st.duration_ms = 3_500;
+            }
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let notices = finish(&f, &mut results, false, cancelled);
+            assert_invariants(&f, &[0]);
+            let trace = f.trace();
+            for s in &evidence(&results[0]).steps {
+                assert!(s.video_ms.is_some(), "cancelled={cancelled} {s:?}");
+                assert_eq!(trace_step(&trace, 0, s.index)["recorded"], true);
+            }
+            let m = f.manifest();
+            assert_eq!(m["video"]["file"], VIDEO_FILE);
+            let gaps = m["gaps"].as_array().unwrap();
+            if cancelled {
+                assert!(gaps.is_empty(), "{m:#}");
+                assert!(m["notes"].to_string().contains("随中断收尾"), "{m:#}");
+                assert!(
+                    !notices.iter().any(|n| n.contains("录屏缺口")),
+                    "{notices:?}"
+                );
+            } else {
+                assert_eq!(gaps.len(), 1, "{m:#}");
+                assert_eq!(gaps[0]["start_wall_ms"], T0 + 3_500);
+            }
+        }
+    }
+
+    /// 审查 I6：对齐误差未知（first_progress）时按 1000 ms 计入打码时间窗
+    #[cfg(unix)]
+    #[test]
+    fn mask_window_uses_conservative_pad_when_alignment_error_unknown() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        lock(&f.st).error_ms = None;
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, false, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["masks"][0]["start_ms"], 3_000 - 300 - 1_000 - 100);
+        assert_eq!(m["masks"][0]["end_ms"], 6_000 + 300 + 1_000 + 100);
+        assert_eq!(
+            mask_pad_ms(
+                &SegmentAlignment {
+                    method: AlignmentMethod::StopMinusDuration,
+                    error_ms: Some(40)
+                },
+                25
+            ),
+            80
+        );
+    }
+
+    /// 审查 Minor 6：后来用例的内容区原点不同（如出现信息栏）→ 记 notes，打码按该用例的原点换算
+    #[test]
+    fn secret_rect_uses_current_case_content_origin() {
+        let f = fixture(VideoMode::Always, None);
+        let rect = Rect {
+            x: 100.0,
+            y: 200.0,
+            w: 300.0,
+            h: 40.0,
+        };
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.secret(KEY_A, 1, rect, T0 + 1_500);
+        f.h.case_end(KEY_A, T0 + 2_000);
+        let mut shifted = fit();
+        shifted.content_origin.1 += 40.0;
+        assert_eq!(
+            f.h.window_ready(1, &shifted, (1280, 800), (1280, 800), "B"),
+            None
+        );
+        f.h.case_begin(KEY_B, T0 + 3_000);
+        f.h.secret(KEY_B, 1, rect, T0 + 3_500);
+        f.h.case_end(KEY_B, T0 + 4_000);
+        let (a, b) = {
+            let s = f.h.inner();
+            (s.masks[0].rect_px, s.masks[1].rect_px)
+        };
+        // 40 点 × 缩放 2 × 输出/裁剪 0.5 = 40 像素
+        assert_eq!(b.y, a.y + 40, "{a:?} {b:?}");
+        assert_eq!((a.x, a.w, a.h), (b.x, b.w, b.h));
+        let mut results = vec![];
+        finish(&f, &mut results, false, false);
+        assert!(f.manifest()["notes"].to_string().contains("内容区原点"));
+    }
+
+    /// 审查 Minor 7：Web 用例在开页之前失败也算 Web 用例：原因是 not_started（见缺口），不是 no_web_cases
+    #[test]
+    fn web_case_failing_before_open_is_not_started() {
+        let f = fixture(VideoMode::Always, None);
+        f.h.web_case_unopened("浏览器没能启动：找不到 Chrome");
+        let mut results = vec![];
+        finish(&f, &mut results, false, false);
+        assert_invariants(&f, &[]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "not_started");
+        assert!(m["gaps"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("找不到 Chrome"));
+        assert!(m["gaps"][0]["segment"].is_null());
     }
 
     /// ffmpeg 没能启动：不是失败，只是缺口（没有段）与提示
@@ -2356,8 +2708,15 @@ mod tests {
         for s in &evidence(&results[0]).steps {
             assert_eq!(s.video_ms, None);
         }
+        // 运行中已提示过一次（返回值），结束提示只以缺口说明原因，不重复（审查 Minor 1）
         assert!(
-            notices.iter().any(|n| n.contains("录屏没能开始")),
+            !notices.iter().any(|n| n.contains("本次运行不再录屏")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("录屏缺口 1 处") && n.contains("没有出第一帧")),
             "{notices:?}"
         );
         assert!(!lock(&f.st).stopped, "没开始的录制器不需要停");
@@ -2367,7 +2726,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_mode_keeps_video_only_for_failed_or_cancelled_runs() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let run = |run_passed: bool, cancelled: bool| {
@@ -2541,10 +2900,15 @@ mod tests {
             mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok(),
             "没有打码区域：完整视频保留"
         );
-        // 之后主线程再收尾：录制器已停，不再重复停止，结论照常写包
+        // 之后主线程再收尾：录制器已停，不再重复停止，接着用中断收尾停下的那一段写包；
+        // manifest 与磁盘一致——成片存在就登记成片（审查 Minor 5）
         let mut results = vec![];
         finish(&f, &mut results, false, false);
-        assert!(f.pkg().join(MANIFEST_FILE).is_file());
+        assert_invariants(&f, &[]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE, "{m:#}");
+        assert_eq!(m["video"]["duration_ms"], 60_000);
+        assert_eq!(m["segments"][0]["file"], VIDEO_FILE);
     }
 
     /// 入口出错提前返回（会话被丢弃）时同样收尾，不留在录的录制器
@@ -2657,7 +3021,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancelled_run_with_masks_is_interrupted_unless_masked_in_time() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let f = fixture(VideoMode::Always, Some("mask_fail"));
@@ -2684,7 +3048,124 @@ mod tests {
         assert_eq!(m["keyframes"]["count"], 0, "被取消的运行不抽关键帧");
     }
 
+    const DOUBLE_SIGINT_ENV: &str = "CODEBABY_TEST_DOUBLE_SIGINT_DIR";
+
+    /// 子进程入口（只在父测试设了环境变量时运行）：开始录制 →（可选）登记打码区域 →
+    /// ffmpeg 随第一次 SIGINT 写完未打码的完整录像 → 2 s 宽限内第二次 SIGINT（interrupt.rs 直接 _exit）
+    #[cfg(unix)]
+    #[test]
+    fn double_sigint_child() {
+        let Ok(spec) = std::env::var(DOUBLE_SIGINT_ENV) else {
+            return;
+        };
+        let (dir, masked) = spec.rsplit_once('|').unwrap();
+        let artifacts = ArtifactsDir {
+            root: PathBuf::from(dir),
+            dir: Path::new(dir).join(RUN),
+        };
+        let raw = artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE);
+        let st = Arc::new(Mutex::new(FakeState {
+            duration_ms: 5_000,
+            ..Default::default()
+        }));
+        let h = VideoHandle::with_recorder(
+            VideoMode::Always,
+            VideoConfig::default(),
+            artifacts,
+            Box::new(FakeRecorder {
+                st,
+                raw: raw.clone(),
+                occlusions: vec![],
+            }),
+            None,
+            display,
+            vec![],
+        );
+        assert_eq!(
+            h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        h.case_begin(KEY_A, T0 + 1_000);
+        if masked == "1" {
+            h.secret(
+                KEY_A,
+                1,
+                Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    w: 100.0,
+                    h: 20.0,
+                },
+                T0 + 1_500,
+            );
+        }
+        write_mp4(&raw, 5_000);
+        // 第一次信号的回调在宽限内什么都不做（CLI 是 sleep 2 s 后才 shutdown_active）
+        crate::interrupt::install(|_| std::thread::sleep(std::time::Duration::from_secs(60)));
+        // SAFETY: 向本进程发信号，处理器只做异步信号安全的操作
+        unsafe { libc::raise(libc::SIGINT) };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: 同上；第二次信号在处理器里 _exit(130)
+        unsafe { libc::raise(libc::SIGINT) };
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        panic!("第二次 SIGINT 后进程应已退出");
+    }
+
+    /// 审查 I5：二次 Ctrl-C 直接 _exit 时，登记过打码区域的未打码原始录像被 unlink；没有打码区域时完整 MP4 保留
+    #[cfg(unix)]
+    #[test]
+    fn second_sigint_unlinks_unmasked_recording_only_when_masks_pending() {
+        for masked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "video::session::tests::double_sigint_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(
+                    DOUBLE_SIGINT_ENV,
+                    format!("{}|{}", dir.path().display(), u8::from(masked)),
+                )
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(130),
+                "masked={masked} stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let raw = dir.path().join(RUN).join(PACKAGE_DIR).join(RAW_FILE);
+            if masked {
+                assert!(!raw.exists(), "有打码区域：未打码的原始录像必须已删除");
+            } else {
+                assert_eq!(
+                    mp4::duration_ms(&raw).unwrap(),
+                    5_000,
+                    "没有打码区域：完整 MP4 保留"
+                );
+            }
+        }
+    }
+
     // ───── WebRecorder + Task 4 假 ffmpeg ─────
+
+    /// 假 ffmpeg 需要 /bin/bash：macOS / Linux 上必须能跑（不允许静默跳过），其他 Unix 打印原因后跳过
+    #[cfg(unix)]
+    fn fake_ready() -> bool {
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(
+                ffmpeg::fake::available(),
+                "需要 /bin/bash 才能运行假 ffmpeg"
+            );
+        } else if !ffmpeg::fake::available() {
+            eprintln!("跳过：没有 /bin/bash，无法运行假 ffmpeg");
+            return false;
+        }
+        true
+    }
 
     #[cfg(unix)]
     fn web_recorder(ff: &ffmpeg::fake::FakeFfmpeg, raw: &Path) -> WebRecorder {
@@ -2743,7 +3224,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn web_recorder_records_and_anchors_by_stop_minus_duration() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let ff = ffmpeg::fake::FakeFfmpeg::new("normal");
@@ -2783,6 +3264,7 @@ mod tests {
             seg.alignment
         );
         assert!(seg.gaps.is_empty());
+        assert_eq!(seg.alignment.method, AlignmentMethod::StopMinusDuration);
         assert_eq!(
             (seg.params.width, seg.params.height, seg.params.fps),
             (1280, 900, 5)
@@ -2813,10 +3295,73 @@ mod tests {
         assert!(r.stop().is_err(), "只停一次");
     }
 
+    /// 审查 I1 / I3：终端 Ctrl-C 同时送到同组的 ffmpeg，它先正常收尾退出——成片完整，
+    /// 零点按首个进度块估算（first_progress，误差未知），缺口从成片末尾（零点 + 时长）开始
+    #[cfg(unix)]
+    #[test]
+    fn web_recorder_exit_before_stop_keeps_complete_video() {
+        if !fake_ready() {
+            return;
+        }
+        let ff = ffmpeg::fake::FakeFfmpeg::new("normal");
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(RAW_FILE);
+        let mut r = web_recorder(&ff, &raw);
+        r.start(&target()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        // SAFETY: 向假 ffmpeg 自己发 SIGINT（模拟终端 Ctrl-C 送到前台进程组）
+        unsafe { libc::kill(ff.pid(), libc::SIGINT) };
+        let t = std::time::Instant::now();
+        while r.alive() {
+            assert!(
+                t.elapsed().as_secs() < 5,
+                "假 ffmpeg 应响应 SIGINT 收尾退出"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let seg = r.stop().unwrap();
+        ff.assert_reaped();
+        assert_eq!(seg.alignment.method, AlignmentMethod::FirstProgress);
+        assert_eq!(seg.alignment.error_ms, None);
+        assert_eq!(mp4::duration_ms(&raw).unwrap(), seg.duration_ms);
+        assert_eq!(seg.gaps.len(), 1, "{:?}", seg.gaps);
+        assert_eq!(
+            seg.gaps[0].start_wall_ms,
+            seg.anchor_wall_ms + seg.duration_ms
+        );
+        assert!(seg.gaps[0].end_wall_ms >= seg.gaps[0].start_wall_ms);
+        assert!(seg.gaps[0].reason.contains("先于停止指令退出"));
+    }
+
+    /// 审查 I1：q 没让 ffmpeg 停下、升级到 SIGINT 才收尾 → first_progress，误差未知，不算缺口
+    #[cfg(unix)]
+    #[test]
+    fn web_recorder_escalated_stop_uses_first_progress() {
+        if !fake_ready() {
+            return;
+        }
+        let ff = ffmpeg::fake::FakeFfmpeg::new("ignore_q");
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(RAW_FILE);
+        let mut r = web_recorder(&ff, &raw);
+        r.stop_timeouts = (
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(3_000),
+        );
+        r.start(&target()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let seg = r.stop().unwrap();
+        ff.assert_reaped();
+        assert_eq!(seg.alignment.method, AlignmentMethod::FirstProgress);
+        assert_eq!(seg.alignment.error_ms, None);
+        assert!(seg.gaps.is_empty());
+        assert!(mp4::duration_ms(&raw).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn web_recorder_death_and_start_timeout() {
-        if !ffmpeg::fake::available() {
+        if !fake_ready() {
             return;
         }
         let ff = ffmpeg::fake::FakeFfmpeg::new("die_after_ready");

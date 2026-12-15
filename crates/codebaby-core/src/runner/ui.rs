@@ -770,6 +770,10 @@ impl Runner {
                 Ok(b) => guard.browser = Some(b),
                 Err(e) => {
                     result.error = Some(format!("{e:#}"));
+                    // 有 Web 用例但没开起来：没有视频的原因是「没能开始」而不是「没有 Web 用例」
+                    if let Some(v) = &video {
+                        v.web_case_unopened(&format!("浏览器没能启动：{e:#}"));
+                    }
                     return None;
                 }
             }
@@ -788,6 +792,9 @@ impl Runner {
             Ok(p) => p,
             Err(e) => {
                 result.error = Some(format!("打开浏览器标签页失败：{e:#}"));
+                if let Some(v) = &video {
+                    v.web_case_unopened(&format!("打开浏览器标签页失败：{e:#}"));
+                }
                 return None;
             }
         };

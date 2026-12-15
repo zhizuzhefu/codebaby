@@ -28,6 +28,8 @@ mod imp {
             .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            // 来不及打码的原始录像不能留下（只做原子读与 unlink，异步信号安全）
+            crate::video::session::unlink_unmasked_if_pending();
             // SAFETY: _exit 是异步信号安全的
             unsafe { libc::_exit(128 + sig) };
         }
