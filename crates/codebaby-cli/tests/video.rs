@@ -1662,6 +1662,166 @@ fn real_web_recording_package() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// 登录页：账号框（灰字）+ 纯黄背景、粗体橙色文字的密码框（页面别处没有橙色），提交后 300 ms 由脚本跳到
+/// 欢迎页（不用 GET 提交：明文会进地址栏）。欢迎页是白底黑字，没有黄色与橙色
+fn login_pages(root: &Path) -> PathBuf {
+    let login = root.join("login.html");
+    std::fs::write(
+        &login,
+        r##"<!doctype html><html><head><meta charset="utf-8"><title>login e2e</title>
+<style>
+html,body{margin:0;background:#fff;font-family:sans-serif}
+label{position:absolute;left:30px;font-size:18px}
+#user{position:absolute;left:30px;top:155px;width:320px;height:56px;font-size:28px;color:#333;background:#fff;border:1px solid #999;padding:0 8px}
+#pwd{position:absolute;left:30px;top:255px;width:320px;height:56px;font-size:28px;font-weight:bold;color:#ff8000;background:#ffff00;border:0;padding:0 8px}
+#go{position:absolute;left:30px;top:340px;width:160px;height:44px;font-size:20px}
+</style></head><body>
+<form id="login" autocomplete="on">
+<label for="user" style="top:128px">账号</label><input id="user" name="username" autocomplete="username">
+<label for="pwd" style="top:228px">密码</label><input id="pwd" name="password" type="password" autocomplete="current-password">
+<button id="go" type="submit">登录</button>
+</form>
+<script>
+document.getElementById('login').addEventListener('submit',function(e){e.preventDefault();setTimeout(function(){location.href='home.html';},300);});
+</script></body></html>"##,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("home.html"),
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>home e2e</title>
+<style>html,body{margin:0;background:#fff;color:#000;font-family:sans-serif}h1{margin:120px 30px;font-size:40px}</style>
+</head><body><h1>欢迎回来</h1></body></html>"#,
+    )
+    .unwrap();
+    login
+}
+
+/// 最终审查 m15：填写密码后提交表单、页面跳转。跳转后旧输入框不再绘制，不能因此判 mask_failed；
+/// Chrome 可能在跳转后弹出「保存密码？」气泡，它若被当成窗口外框变化，视频也会被误删。
+/// 断言：视频保留（`video.file` = process.mp4、`removed_reason` 为 null）、全片泄漏为 0、包一致。
+/// 只编译不在自动化里跑，留给真机补验（CODEBABY_E2E_LOG_DIR 用法同 real_web_recording_package）
+#[test]
+#[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe"]
+fn real_password_submit_then_navigate_keeps_video() {
+    let Some(tools) = real_tools() else { return };
+    let f = Fixture::new(r#"{"version":1,"defaultEnv":"dev"}"#);
+    let _guard = KillGuard::new(f.root.path());
+    let root = f.root.path();
+    std::fs::write(
+        root.join("envs/dev.json"),
+        serde_json::json!({"vars": {"pwd": {"value": PWD, "secret": true}}}).to_string(),
+    )
+    .unwrap();
+    let login = login_pages(root);
+    let case = serde_json::json!({
+        "name": "登录后跳转",
+        "web": {"url": format!("file://{}", login.display()), "steps": [
+            {"fill": {"label": "账号"}, "value": "demo-user"},
+            {"fill": {"label": "密码"}, "value": "{{pwd}}"},
+            {"click": {"role": "button", "name": "登录"}},
+            {"waitFor": {"text": "欢迎回来"}},
+            // 留出时间让「保存密码？」气泡（如果会弹）出现并被录到
+            {"wait": "3s"}
+        ]}
+    });
+    std::fs::write(root.join("collections/login.json"), case.to_string()).unwrap();
+
+    let log_dir = std::env::var_os("CODEBABY_E2E_LOG_DIR").map(PathBuf::from);
+    let geo_log = log_dir
+        .as_ref()
+        .map(|d| d.join(format!("geometry-login-{}.jsonl", std::process::id())));
+    let envs: Vec<(&str, &Path)> = geo_log
+        .iter()
+        .map(|p| ("CODEBABY_VIDEO_GEOMETRY_LOG", p.as_path()))
+        .collect();
+    let out = f.cli_with(
+        &["run", "--video", "--report", "json"],
+        &tools.ffmpeg,
+        &envs,
+    );
+    let report_text = stdout(&out);
+    let err_text = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err_text}");
+    let report: Value = serde_json::from_str(&report_text)
+        .unwrap_or_else(|e| panic!("报告不是 JSON：{e}\n{err_text}"));
+    let dir = only_process_dir(&f);
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    println!(
+        "LOGIN video={} occlusions={} notes={}",
+        manifest["video"], manifest["occlusions"], manifest["notes"]
+    );
+    if let Some(g) = &geo_log {
+        println!("GEOMETRY-LOG {}", g.display());
+    }
+
+    // 1. 跳转后视频没有被误删
+    assert_eq!(
+        manifest["video"]["removed_reason"],
+        Value::Null,
+        "视频被删（若为 mask_failed，看 notes 与几何日志里的 track_failed / window_move：是否把跳转或密码保存气泡当成了位置无法界定）"
+    );
+    assert_eq!(manifest["video"]["file"], "process.mp4");
+    let video = dir.join("process.mp4");
+    assert!(video.is_file());
+
+    // 2. 全片泄漏为 0（被遮挡的帧不计，见 leak_scan）
+    let masks: Vec<Value> = manifest["masks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !masks.is_empty(),
+        "manifest.masks 为空：密码框没有登记打码，无法做泄漏扫描"
+    );
+    let occlusions = manifest["occlusions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let fps = manifest["segments"][0]["fps"].as_u64().unwrap_or(10).max(1);
+    let size = probe_size(&tools, &video);
+    let scan = leak_scan(&tools, &video, size, fps, &masks, &occlusions);
+    // 肯定对照：密码填写步骤的截图里，输入框的橙色文字（圆点）可见，证明橙色判据能抓到输入框文字像素
+    let records = report_steps(&report);
+    let ev_dir = root.join(
+        report["results"][0]["response"]["evidence"]["dir"]
+            .as_str()
+            .expect("报告里有证据目录"),
+    );
+    let pwd_shot = records
+        .iter()
+        .filter(|r| r["action"] == "fill")
+        .nth(1)
+        .and_then(|r| r["screenshot"].as_str())
+        .expect("密码填写步骤有截图");
+    let (pw, ph) = probe_size(&tools, &ev_dir.join(pwd_shot));
+    let control = count(
+        &decode_rgb(&tools, &ev_dir.join(pwd_shot), "")[..pw * ph * 3],
+        is_orange,
+    );
+    println!(
+        "LEAKSCAN frames={} occluded_frames={} max_orange={} mask_frames={} max_yellow_in_window={} leaks={} control_orange_in_step_screenshot={control}",
+        scan.frames,
+        scan.occluded_frames,
+        scan.max_orange,
+        scan.masked_frames,
+        scan.max_yellow,
+        scan.leaks.len()
+    );
+    assert!(scan.leaks.is_empty(), "成片露出密码：{:?}", scan.leaks);
+    assert!(scan.masked_frames > 0, "打码时间窗内没有帧");
+    assert!(
+        control >= 50,
+        "对照失败：步骤截图里没有橙色文字（{control}）"
+    );
+
+    // 3. 包一致（含文本出口不含密码原文、有 ****），跳转后的步骤仍在视频时间轴上
+    let (_, trace) = check_package(&dir, &[PWD]);
+    for e in trace.iter().filter(|e| e["type"] == "step") {
+        assert_eq!(e["recorded"], true, "{e}");
+    }
+    if let Some(g) = &geo_log {
+        let _ = std::fs::remove_file(g);
+    }
+}
+
 /// AC14：录制中对 codebaby 发 SIGINT → 10 s 内以 130 退出、不残留 ffmpeg、视频可解析
 #[test]
 #[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg / ffprobe"]

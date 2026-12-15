@@ -45,6 +45,7 @@
 4. **用例本身的优化**（`case_improvement`）：冗余步骤、脆弱定位（按序号、坐标、易变文字定位）、缺失断言（做了操作却没检查结果）。
 5. **每条结论带视频时间戳**：每条都填 `video_ms`（证据在视频里的起点，毫秒，与 trace 同一时间轴）和它所在的段 `segment`（取自 trace 对应行，或 `manifest.segments` 中包含该时间的段）；
    证据是一段时间时再填 `video_end_ms`。只有结论没有任何画面证据（所涉事件都是 `recorded: false`，例如 API 用例的耗时）时，`video_ms` 与 `segment` 才写 null。
+   视频已被删除时（`manifest.video.file` 为 null，`removed_reason` 为 `all_passed` / `mask_failed` / `interrupted` 等），时间戳一律以 trace 为准：涉及 `recorded: true` 的事件照抄 trace 的 `video_ms` / `segment`，不要因为没有视频就写 null；`evidence` 里注明「无画面可核」。
 
 某一类没有发现就不出这一类的条目，不要为了凑数编造结论。
 
@@ -64,7 +65,7 @@
   - `video_ms`：整数或 null，**必填**；`step_check` 必须是整数
   - `video_end_ms`：整数或 null，可省略；不小于 `video_ms`；`video_ms` 为 null 时只能是 null 或省略
   - `verdict`：`supported` | `unsupported` | `uncertain`，`step_check` 必填
-  - `evidence`：必填、非空——在哪个时间点 / 哪张关键帧看到了什么
+  - `evidence`：必填、非空——在哪个时间点 / 哪张关键帧看到了什么；视频已被删除时注明「无画面可核」
   - `suggestion`：建议的改法，没有为 null
 - `summary`：几句话的总体结论（非空）
 
