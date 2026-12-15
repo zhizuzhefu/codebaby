@@ -73,7 +73,7 @@
   - **step 行**：`false` 表示 `wall_ms` 来自录制期间登记的时钟——该用例进入步骤循环时登记的墙钟 + 运行历史里该步的 `atMs`；`true` 表示所属用例没有登记录制时钟（非 Web 端、或 Web 用例没进入步骤循环），`wall_ms` = 所属 case 行的 `wall_ms` + `atMs`，其中含浏览器 / 设备准备时间，可能偏差数百毫秒到数秒。读方 **SHOULD NOT** 用 `estimated: true` 的 step 时间做帧级定位。
   - **case 行**：`wall_ms` **恒为** 用例结束时刻 − `duration_ms`（含浏览器冷启动等准备时间），是实测值，不是估算；`estimated` 只表示**该用例没有登记录制时钟**（即它的 step 行是 `estimated: true`）。`estimated: true` 的 case 行（如 API 用例）时间照样准确。
 - **case 行与画面**：录制在第一个 Web 用例的窗口摆好后才开始，所以第一个 Web 用例的 case 行通常 `video_ms` 为 null、`recorded` 为 false；判断画面以 step 行为准。
-- **对齐误差**：`segments[].alignment.error_ms` 是该段 `video_ms` 的误差上界（毫秒，已含一帧时长），null 表示无法估计。读方按时间找画面时 **SHOULD** 把窗口前后各放宽 `error_ms`。方法 `stop_minus_duration`：零点 = 发出停止指令的墙钟 − 成片时长（由 MP4 `mvhd` 解析）；误差 = 它与「首帧就绪墙钟 − 首个进度块的输出时间」两个零点估计之差 + 一帧。
+- **对齐误差**：`segments[].alignment.error_ms` 是该段 `video_ms` 的误差上界（毫秒，已含一帧时长），null 表示无法估计。读方按时间找画面时 **SHOULD** 把窗口前后各放宽 `error_ms`。方法 `stop_minus_duration`：零点 = 发出停止指令的墙钟 − 成片时长（由 MP4 `mvhd` 解析）；误差 = 它与「首帧就绪墙钟 − 首个进度块的输出时间」两个零点估计之差 + 一帧。方法 `first_progress`：录制进程在停止指令之前已经退出（如终端 Ctrl-C 同时送到了录制进程），或停止指令没让它停下、升级到了信号，此时停止时刻不代表收尾时刻，零点改取「首帧就绪墙钟 − 首个进度块的输出时间」，`error_ms` **MUST** 为 null。
 - **与运行历史一致**：运行历史 JSON（`.codebaby/runs/<运行ID>.json`）里 Web 步骤的 `videoMs` **MUST** 等于 trace 对应 step 行的 `video_ms`。
 - **单位与格式**：trace 与 manifest 里的时间一律整数毫秒。`process.md` 写 `mm:ss.SSS`（分钟至少两位、不封顶，如 `61:01.005`），null 写 `—`；`steps.vtt` 写 `hh:mm:ss.mmm`。
 
@@ -194,7 +194,7 @@
 | `fps` / `width` / `height` | 帧率、成片宽高（像素） |
 | `encoder` | 编码器（如 `h264_videotoolbox`、`libx264`） |
 | `capture` | 与录制方式相关的几何，按 `kind` 区分；该段没有对应几何时为 null |
-| `alignment` | `{method, error_ms}`：对齐方法（开放枚举，已知 `stop_minus_duration`）与误差上界（第 3 节） |
+| `alignment` | `{method, error_ms}`：对齐方法（开放枚举，已知 `stop_minus_duration` / `first_progress`）与误差上界（第 3 节） |
 
 `capture` 的已知 `kind`：
 
@@ -274,7 +274,7 @@
 
 - 触发：Web 用例里 `fill` / `select` 步骤的目标是密码框，或填入的值含任一 secret 变量值。
 - 区域：该步定位到的元素矩形，从页面视口坐标换算到屏幕点、再到物理像素、再到成片像素，四周外扩 6 px 后裁到画面内；登记在 `masks[].rect_px`。
-- 时间窗：从该步开始前 300 ms 到该用例结束后 300 ms；登记在 `masks[].start_ms` / `end_ms`。
+- 时间窗：从该步开始前到该用例结束后，两端各外扩 300 ms + 该段 `alignment.error_ms` + 一帧时长（`error_ms` 为 null 时按 1000 ms 计），以吸收对齐误差；登记在 `masks[].start_ms` / `end_ms`（裁到段内）。
 - 写方 **MUST** 用实心黑框覆盖该区域重新编码出成片，关键帧 **MUST** 从打码后的成片抽取。对应 step 行 `masked: true`。
 - 打码失败，或运行被中断来不及打码时，写方 **MUST** 删除视频（不留未打码的成片），`video.removed_reason` 为 `mask_failed` / `interrupted`。
 

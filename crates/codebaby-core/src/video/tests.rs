@@ -875,10 +875,13 @@ fn set_of(v: &Value) -> NameSet {
 
 // 编译期守卫：新增变体而不更新列表时无法编译
 fn all_alignment_methods() -> Vec<AlignmentMethod> {
-    let all = vec![AlignmentMethod::StopMinusDuration];
+    let all = vec![
+        AlignmentMethod::StopMinusDuration,
+        AlignmentMethod::FirstProgress,
+    ];
     for m in &all {
         match m {
-            AlignmentMethod::StopMinusDuration => {}
+            AlignmentMethod::StopMinusDuration | AlignmentMethod::FirstProgress => {}
             AlignmentMethod::Unknown => unreachable!(),
         }
     }

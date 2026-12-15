@@ -279,6 +279,9 @@ pub struct SegmentParams {
 pub enum AlignmentMethod {
     /// 零点 = 发出停止指令的墙钟 − 成片时长
     StopMinusDuration,
+    /// 零点 = 首帧就绪墙钟 − 首个进度块的输出时间。停止时刻不能代表收尾时刻（录制进程先行退出、
+    /// 或 `q` 没让它停下而升级到了信号）时的退化方法；误差无法估计（`error_ms` 为 null）
+    FirstProgress,
     /// 读侧：遇到本版本不认识的方法时落到这里（消费者 MUST 忽略未知取值）；写侧永不产出
     #[serde(other)]
     Unknown,

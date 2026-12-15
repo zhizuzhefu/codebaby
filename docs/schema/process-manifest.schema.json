@@ -449,9 +449,10 @@
               "method": {
                 "type": "string",
                 "examples": [
-                  "stop_minus_duration"
+                  "stop_minus_duration",
+                  "first_progress"
                 ],
-                "description": "对齐方法。已知取值：stop_minus_duration（零点 = 发出停止指令的墙钟 − 成片时长）；以后可新增取值，消费者 MUST 忽略未知取值"
+                "description": "对齐方法。已知取值：stop_minus_duration（零点 = 发出停止指令的墙钟 − 成片时长）；first_progress（零点 = 首帧就绪墙钟 − 首个进度块的输出时间，停止时刻不可用时的退化方法，error_ms 为 null）；以后可新增取值，消费者 MUST 忽略未知取值"
               },
               "error_ms": {
                 "type": [
