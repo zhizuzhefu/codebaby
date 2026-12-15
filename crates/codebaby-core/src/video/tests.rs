@@ -814,6 +814,20 @@ fn schema_properties_equal_rust_serialized_keys() {
         &mut seen,
     );
     assert!(seen >= 18, "manifest 只比对了 {seen} 个对象");
+    // 每种已知 capture 都放进 manifest 走一遍，不只 sample_manifest 自带的那一种（Task 1 N8）
+    for (i, c) in all_captures().into_iter().enumerate() {
+        let mut m = sample_manifest();
+        m.segments[0].capture = Some(c);
+        let mut seen = 0;
+        walk(
+            &manifest,
+            &manifest,
+            &serde_json::to_value(m).unwrap(),
+            &format!("manifest(capture {i})"),
+            &mut seen,
+        );
+        assert!(seen >= 18, "capture {i}：只比对了 {seen} 个对象");
+    }
     let trace: Value = serde_json::from_str(TRACE_SCHEMA).unwrap();
     let mut seen = 0;
     // run、带请求 / 响应的 case、全有值的 step：所有可空对象都有值
@@ -888,7 +902,8 @@ fn all_alignment_methods() -> Vec<AlignmentMethod> {
     all
 }
 
-/// 每种已知 SegmentCapture 各一个样例（同样靠穷尽 match 守卫；样例都经过 key walk）
+/// 每种已知 SegmentCapture 各一个样例（同样靠穷尽 match 守卫）。新增变体时在这里补样例：
+/// `schema_properties_equal_rust_serialized_keys` 会把每个样例放进 manifest 逐个比对键集合
 fn all_captures() -> Vec<SegmentCapture> {
     let all = vec![sample_manifest().segments.remove(0).capture.unwrap()];
     for c in &all {
