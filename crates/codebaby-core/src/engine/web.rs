@@ -414,7 +414,8 @@ impl<'b> WebPage<'b> {
         matches!(self.loader_id(&session), Ok(l) if l != h.loader)
     }
 
-    /// D14 ②：重测一个登记的 secret 元素。句柄失效且确认不了文档已被替换时重试一次再报错
+    /// D14 ②：重测一个登记的 secret 元素。节点已移出文档、或句柄失效时，只有确认文档已被替换（跳转）
+    /// 或标签页已关闭才是 [`SecretPos::Gone`]；句柄失效且确认不了时重试一次再报错
     fn measure_secret(&mut self, i: usize) -> Result<SecretPos> {
         let h = self.secrets[i].clone();
         if h.in_frame {
@@ -430,7 +431,12 @@ impl<'b> WebPage<'b> {
             match self.on_secret(&h, SECRET_MEASURE_JS, vec![json!(h.dots)]) {
                 Ok(v) => {
                     if v["gone"].as_bool() == Some(true) {
-                        return Ok(SecretPos::Gone);
+                        // 审查复审 N2：同一文档里节点被移出，多半是页面重建了输入框，新节点没有圆点保护 → 失败；
+                        // 只有确认跳转了（文档已替换）或标签页已关闭才算离开
+                        if self.secret_document_gone(&h) {
+                            return Ok(SecretPos::Gone);
+                        }
+                        bail!("敏感输入框被页面移出了文档（可能重建了输入框，新节点没有圆点保护）");
                     }
                     if v["disc"].as_bool() != Some(true) {
                         bail!("页面去掉了敏感输入框的圆点显示");
@@ -1989,7 +1995,7 @@ const SECRET_PROTECT_JS: &str = r#"function(dots){
   return { disc, top: v === v.top, connected: this.isConnected };
 }"#;
 
-/// D14 ②：登记的 secret 元素当前的视口矩形；已移出文档为 `{gone: true}`；`disc` = 圆点保护仍然生效（不要求时恒真）
+/// D14 ②：登记的 secret 元素当前的视口矩形；已移出文档为 `{gone: true}`（调用方再确认是否跳转）；`disc` = 圆点保护仍然生效（不要求时恒真）
 const SECRET_MEASURE_JS: &str = r#"function(dots){
   if (!this.isConnected) return { gone: true };
   const r = this.getBoundingClientRect();
@@ -3289,7 +3295,8 @@ mod tests {
         }
     }
 
-    /// D14 ②③（审查 C1 / m4）：节点移出文档或填写后跳转 → Gone（不判失败）；页面去掉了圆点保护 → 重测报错；
+    /// D14 ②③（审查 C1 / m4 / 复审 N2）：同一文档里节点被移出 → 重测报错（页面可能重建了输入框）；
+    /// 填写后跳转 → Gone（不判失败）；页面去掉了圆点保护 → 重测报错；
     /// 页面让 CSSOM 写入失效（模拟保护失败）→ 登记报错（调用方按 mask_failed 处理）
     #[test]
     fn secret_tracking_distinguishes_gone_from_lost_protection() {
@@ -3311,17 +3318,15 @@ mod tests {
         .unwrap();
         let err = page.secret_rects().unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("圆点"), "{err:#}");
-        // 节点移出文档：Gone
+        // 同一文档里节点被移出（例如页面重建输入框）：重测报错，不当作离开页面
         page.eval(&format!(
             "{}.style.setProperty('-webkit-text-security','disc','important'); {}.remove()",
             el_expr("pin"),
             el_expr("pin")
         ))
         .unwrap();
-        assert_eq!(
-            page.secret_rects().unwrap().unwrap(),
-            vec![(0, SecretPos::Gone)]
-        );
+        let err = page.secret_rects().unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("移出了文档"), "{err:#}");
 
         // 填写后跳转到另一个文档：句柄失效但能确认文档已替换 → Gone
         page.goto(&url).unwrap();

@@ -977,6 +977,7 @@ impl VideoHandle {
                 }));
                 s.track_failed
                     .get_or_insert(format!("第 {step} 步的敏感输入框没能加上保护：{e:#}"));
+                s.raw_unsafe();
             }
         }
         let Some(mut g) = s.geometry else { return };
@@ -998,8 +999,7 @@ impl VideoHandle {
                     end_wall_ms: OPEN,
                     rect_px,
                 });
-                s.parts.has_masks.store(true, Ordering::SeqCst);
-                unmasked::set_pending(true);
+                s.raw_unsafe();
             }
             None => s.notes.push(format!(
                 "第 {step} 步的敏感输入框不在录制画面内，没有登记打码区域"
@@ -1034,6 +1034,7 @@ impl VideoHandle {
             }));
             s.track_failed
                 .get_or_insert(format!("重测敏感输入框位置失败：{why}"));
+            s.raw_unsafe();
         };
         let list: BTreeMap<usize, SecretPos> = match measured {
             None => return fail(&mut s, "页面没有返回已登记输入框的位置".into()),
@@ -1081,8 +1082,7 @@ impl VideoHandle {
             }
         }
         if !added.is_empty() {
-            s.parts.has_masks.store(true, Ordering::SeqCst);
-            unmasked::set_pending(true);
+            s.raw_unsafe();
             s.masks.extend(added);
         }
     }
@@ -1222,6 +1222,13 @@ struct Keyframes {
 }
 
 impl VideoSession {
+    /// 审查 N4：这段录像不能按原样保留（登记了打码区域，或 secret 输入框的保护 / 位置无法确认）。
+    /// 置位后中断收尾与二次信号都会删除未打码的原始录像，不管有没有登记黑框
+    fn raw_unsafe(&mut self) {
+        self.parts.has_masks.store(true, Ordering::SeqCst);
+        unmasked::set_pending(true);
+    }
+
     fn package_dir(&self) -> PathBuf {
         self.artifacts.dir.join(PACKAGE_DIR)
     }
@@ -1577,7 +1584,10 @@ impl VideoSession {
         notices: &mut Vec<String>,
     ) -> (bool, Option<RemovedReason>) {
         let video = self.parts.video.clone();
-        let has_masks = !self.masks.is_empty();
+        // 原始录像不能原样保留：登记过打码区域，或保护 / 位置无法确认（审查 N4：没有黑框也算）
+        let has_masks = !self.masks.is_empty()
+            || self.track_failed.is_some()
+            || self.parts.has_masks.load(Ordering::SeqCst);
         let no_web_cases = self.web_cases == 0;
         let not_started = !no_web_cases
             && (matches!(self.state, RecState::Failed(_))
@@ -1612,17 +1622,6 @@ impl VideoSession {
             unmasked::set_pending(false);
             return (false, why.reason());
         }
-        if !has_masks {
-            return match std::fs::rename(&raw, &video) {
-                Ok(()) => (true, None),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&raw);
-                    self.notes.push(format!("视频改名失败：{e}"));
-                    why.incomplete = true;
-                    (false, why.reason())
-                }
-            };
-        }
         // D14 ③：打码位置无法界定（重测失败、窗口位移无法换算）→ 不打码、直接删除，按 mask_failed
         if let Some(reason) = self.track_failed.clone() {
             let _ = std::fs::remove_file(&raw);
@@ -1637,6 +1636,17 @@ impl VideoSession {
                 "{reason}，已删除视频（宁可没有视频也不留可能含明文的成片）"
             ));
             return (false, why.reason());
+        }
+        if !has_masks {
+            return match std::fs::rename(&raw, &video) {
+                Ok(()) => (true, None),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&raw);
+                    self.notes.push(format!("视频改名失败：{e}"));
+                    why.incomplete = true;
+                    (false, why.reason())
+                }
+            };
         }
         // 被取消时只在中断宽限内尝试打码，来不及就删除（interrupted）
         let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
@@ -1915,7 +1925,7 @@ impl VideoSession {
         // 4. manifest
         if !self.masks.is_empty() {
             self.notes.push(
-                "视频打码：录屏时 fill 的敏感输入框按圆点绘制（不渲染明文），fill / select 的目标由黑框覆盖到用例结束并随位置变化逐步追加，圆点保护没生效或位置无法界定时删除视频；页面在别处回显该值、页面重建了输入框节点（新节点不按圆点显示）、select 选中项含敏感值（只有黑框）、或敏感值不经 secret 变量输入时，视频里仍可能看见".into(),
+                "视频打码：录屏时 fill 的敏感输入框按圆点绘制（不渲染明文），fill / select 的目标由黑框覆盖到用例结束并随位置变化逐步追加，圆点保护没生效、位置无法界定或页面重建了输入框时删除视频；页面在别处回显该值、select 选中项含敏感值（只有黑框）、或敏感值不经 secret 变量输入时，视频里仍可能看见".into(),
             );
         }
         let mut manifest = self.manifest(
@@ -2994,7 +3004,7 @@ mod tests {
             Some(Ok(vec![(2, at(100.0, 250.0)), (5, at(100.0, 150.0))])),
             T0 + 4_000,
         );
-        // fill 的输入框被页面移出文档（Gone），select 不动
+        // fill 的输入框所在文档已被替换（Gone），select 不动
         f.h.track_secrets(
             KEY_A,
             Some(Ok(vec![(2, SecretPos::Gone), (5, at(100.0, 150.0))])),
@@ -4247,6 +4257,73 @@ exit 0
         assert_eq!(m["video"]["file"], VIDEO_FILE, "{m:#}");
         assert_eq!(m["video"]["duration_ms"], 60_000);
         assert_eq!(m["segments"][0]["file"], VIDEO_FILE);
+    }
+
+    /// 审查复审 N4：保护没生效（或登记后重测失败）时，即使输入框不在录制画面内、没有登记任何黑框，
+    /// 也要置待删除：中断收尾删掉未打码的原始录像、二次信号路径也会删；正常写包按 mask_failed 删除
+    #[test]
+    fn protection_failure_without_masks_still_deletes_unmasked_recording() {
+        let off = Rect {
+            x: 5_000.0,
+            y: 5_000.0,
+            w: 100.0,
+            h: 20.0,
+        };
+        for protect_fails in [true, false] {
+            for interrupt in [true, false] {
+                let f = fixture(VideoMode::Always, None);
+                assert_eq!(
+                    f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+                    None
+                );
+                f.h.case_begin(KEY_A, T0 + 1_000);
+                if protect_fails {
+                    f.h.secret(
+                        KEY_A,
+                        2,
+                        off,
+                        T0 + 2_000,
+                        Err(anyhow!("没能让输入框按圆点显示")),
+                    );
+                } else {
+                    f.h.secret(KEY_A, 2, off, T0 + 2_000, Ok(0));
+                    f.h.track_secrets(KEY_A, Some(Err(anyhow!("页面脚本出错"))), T0 + 2_500);
+                }
+                assert!(f.h.inner().masks.is_empty(), "输入框在画面外：没有登记黑框");
+                let parts = f.h.parts();
+                assert!(
+                    parts.has_masks.load(Ordering::SeqCst),
+                    "保护 / 位置无法确认：原始录像不能原样保留"
+                );
+                if interrupt {
+                    parts.shutdown();
+                    assert!(!f.pkg().join(RAW_FILE).exists(), "{protect_fails}");
+                    assert!(!f.pkg().join(VIDEO_FILE).exists(), "{protect_fails}");
+                } else {
+                    f.h.case_end(KEY_A, T0 + 6_000);
+                    let mut results = mixed_results();
+                    finish(&f, &mut results, true, false);
+                    let m = f.manifest();
+                    assert_eq!(
+                        m["video"]["removed_reason"], "mask_failed",
+                        "{}",
+                        m["video"]
+                    );
+                    assert!(!f.pkg().join(RAW_FILE).exists());
+                    assert!(!f.pkg().join(VIDEO_FILE).exists());
+                }
+            }
+        }
+        // 对照：保护成功、没有黑框也没有失败 → 中断收尾把完整录像改名为成片（不误删）
+        let f = fixture(VideoMode::Always, None);
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.secret(KEY_A, 2, off, T0 + 2_000, Ok(0));
+        f.h.parts().shutdown();
+        assert!(mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok());
     }
 
     /// 入口出错提前返回（会话被丢弃）时同样收尾，不留在录的录制器

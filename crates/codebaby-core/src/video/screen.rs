@@ -186,14 +186,13 @@ pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility
     Visibility::Missing
 }
 
-/// Chrome 自己与录制区域相交的普通窗口（0 层、不透明）里，尺寸与录制区域最接近的那个的外框
-/// （同样接近时取最上面的）；没有为 None（D14 ② 窗口外框跟踪）。
-/// 按尺寸挑而不是只取最上面的：Chrome 的气泡 / 弹出窗口（如保存密码提示）也可能在 0 层，
-/// 只取最上面的会把它当成「窗口尺寸变了」而误删视频（审查 m8）
+/// Chrome 自己 z 序最前、与录制区域相交的普通窗口（0 层、不透明）的外框；没有为 None（D14 ② 窗口外框跟踪）。
+/// `wins` 按从前到后排列（CGWindowList）；每个用例开始时用例窗口都被带到前台，所以它就是最前的那个。
+/// 不按「尺寸最接近录制区域」挑（审查复审 N1）：用例窗口改了尺寸时，后面与录制区域完全重合的空闲
+/// about:blank 窗口会被误选，尺寸变化就检测不到。Chrome 的气泡窗口若在最前，会被当成尺寸变化而删视频（误删但安全）
 pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Option<PtRect> {
-    let off = |b: &PtRect| (b.w - region.w).abs() + (b.h - region.h).abs();
     wins.iter()
-        .filter(|w| {
+        .find(|w| {
             w.pid == chrome_pid
                 && w.layer == 0
                 && w.alpha > 0.01
@@ -201,10 +200,6 @@ pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Optio
                 && intersects(&w.bounds, &region)
         })
         .map(|w| w.bounds)
-        .fold(None, |best: Option<PtRect>, b| match best {
-            Some(x) if off(&x) <= off(&b) => Some(x),
-            _ => Some(b),
-        })
 }
 
 /// 外框与录制区域在 1 点以内视为没动
@@ -1009,8 +1004,6 @@ mod tests {
             cwin(42, 3, 1.0, (0.0, 33.0, 300.0, 300.0)),
             cwin(42, 0, 0.0, (0.0, 33.0, 1280.0, 887.0)),
             cwin(42, 0, 1.0, (2000.0, 0.0, 100.0, 100.0)),
-            // 审查 m8：Chrome 自己的 0 层气泡（保存密码提示之类）在最上面、与录制区域相交，不当作窗口外框
-            cwin(42, 0, 1.0, (900.0, 80.0, 380.0, 220.0)),
             cwin(42, 0, 1.0, (10.0, 43.0, 1280.0, 887.0)),
             cwin(42, 0, 1.0, (0.0, 33.0, 1280.0, 887.0)),
         ];
@@ -1024,16 +1017,30 @@ mod tests {
             })
         );
         assert_eq!(chrome_window(&wins[..4], 42, region), None);
-        // 只剩气泡时就是它（尺寸不同 → 调用方按「尺寸变了」处理，宁可删视频）
+    }
+
+    /// 审查复审 N1：空闲 about:blank 窗口（D8 摆在同一位置）与用例窗口完全重合时取最前的用例窗口；
+    /// 用例窗口改了尺寸时取到的是改后的尺寸（能检测到变化），不会被后面那个与录制区域完全一致的空闲窗口掩盖
+    #[test]
+    fn chrome_window_prefers_frontmost_case_window_over_idle_window() {
+        let region = PtRect {
+            x: 0.0,
+            y: 33.0,
+            w: 1280.0,
+            h: 887.0,
+        };
+        let idle = cwin(42, 0, 1.0, (0.0, 33.0, 1280.0, 887.0));
+        let case = cwin(42, 0, 1.0, (0.0, 33.0, 1280.0, 887.0));
         assert_eq!(
-            chrome_window(&wins[..5], 42, region),
-            Some(PtRect {
-                x: 900.0,
-                y: 80.0,
-                w: 380.0,
-                h: 220.0
-            })
+            chrome_window(&[case.clone(), idle.clone()], 42, region),
+            Some(region)
         );
+        let resized = cwin(42, 0, 1.0, (0.0, 33.0, 1000.0, 700.0));
+        let got = chrome_window(&[resized, idle], 42, region).unwrap();
+        assert_eq!((got.w, got.h), (1000.0, 700.0));
+        // 尺寸变化进入偏离区间（调用方据此按 mask_failed 删除视频）
+        let moves = merge_moves(&[(1_000, Some(got))], region, 250);
+        assert_eq!(moves.len(), 1, "{moves:?}");
     }
 
     /// 窗口外框偏离录制区域的样本合并成区间（同一外框连续合并，止点 = 最后样本 + 周期）；
