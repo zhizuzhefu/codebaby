@@ -346,6 +346,9 @@ pub struct RecordedSegment {
     pub cases: BTreeMap<String, CaseClock>,
 }
 
+// 过程包契约（以下类型即 trace.jsonl / manifest.json 的形状）：
+// 不得使用 skip_serializing / skip_serializing_if / flatten——可空字段一律输出 null，
+// 这样 schema 的 properties 键集合才能和 Rust 序列化出的键集合逐一比对（见 tests.rs 的守卫测试）。
 // ───────────────────────── 过程包契约：trace.jsonl ─────────────────────────
 
 /// 用例 / 步骤状态

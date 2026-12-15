@@ -717,7 +717,8 @@ fn unknown_fields_pass_schema_and_deserialize() {
 }
 
 /// 防漂移：schema 里每个对象的 properties 键集合 == Rust 序列化该类型时输出的键集合。
-/// Rust 侧没有 skip_serializing_if，可空字段总是输出 null，所以样例里的键就是全量键。
+/// 「样例里的键就是全量键」由 `package_types_never_skip_serializing` 保证（可空字段总是输出 null），
+/// 嵌套的可空对象必须在样例里有值（walk 里断言）。
 #[test]
 fn schema_properties_equal_rust_serialized_keys() {
     use std::collections::BTreeSet;
@@ -730,6 +731,22 @@ fn schema_properties_equal_rust_serialized_keys() {
     fn walk(root: &Value, node: &Value, val: &Value, path: &str, seen: &mut usize) {
         let node = resolve(root, node);
         if val.is_null() {
+            // 可空对象在样例里必须有值，否则它下面的键不会被比对
+            let nullable_object = node
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .is_some_and(|bs| {
+                    bs.iter().any(|b| {
+                        resolve(root, b)
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .is_some_and(|o| o.len() > 1)
+                    })
+                });
+            assert!(
+                !nullable_object,
+                "{path}：样例里该可空对象为 null，无法比对它的键"
+            );
             return;
         }
         if let (Some(props), Some(obj)) = (
@@ -799,14 +816,160 @@ fn schema_properties_equal_rust_serialized_keys() {
     assert!(seen >= 18, "manifest 只比对了 {seen} 个对象");
     let trace: Value = serde_json::from_str(TRACE_SCHEMA).unwrap();
     let mut seen = 0;
-    for e in sample_trace() {
+    // run、带请求 / 响应的 case、全有值的 step：所有可空对象都有值
+    for i in [0usize, 1, 3] {
         walk(
             &trace,
             &trace,
-            &serde_json::to_value(&e).unwrap(),
+            &serde_json::to_value(&sample_trace()[i]).unwrap(),
             "trace",
             &mut seen,
         );
     }
     assert!(seen >= 5, "trace 只比对了 {seen} 个对象");
+}
+
+/// 过程包类型不得省略任何键：键集合测试依赖「样例里的键 == 可能输出的全部键」
+#[test]
+fn package_types_never_skip_serializing() {
+    let src = include_str!("mod.rs");
+    let mut seen_marker = false;
+    for (i, line) in src.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            seen_marker |= t.contains("过程包契约");
+            continue;
+        }
+        for bad in ["skip_serializing", "flatten"] {
+            assert!(
+                !t.contains(bad),
+                "mod.rs:{} 过程包类型不得使用 {bad}（可空字段一律输出 null）：{t}",
+                i + 1
+            );
+        }
+    }
+    assert!(seen_marker, "mod.rs 里的过程包契约分隔注释不见了");
+}
+
+type NameSet = std::collections::BTreeSet<String>;
+
+fn names<T: serde::Serialize>(vals: &[T]) -> NameSet {
+    vals.iter()
+        .map(|v| {
+            serde_json::to_value(v)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn set_of(v: &Value) -> NameSet {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str().map(String::from))
+        .collect()
+}
+
+// 编译期守卫：新增变体而不更新列表时无法编译
+fn all_alignment_methods() -> Vec<AlignmentMethod> {
+    let all = vec![AlignmentMethod::StopMinusDuration];
+    for m in &all {
+        match m {
+            AlignmentMethod::StopMinusDuration => {}
+            AlignmentMethod::Unknown => unreachable!(),
+        }
+    }
+    all
+}
+
+/// 每种已知 SegmentCapture 各一个样例（同样靠穷尽 match 守卫；样例都经过 key walk）
+fn all_captures() -> Vec<SegmentCapture> {
+    let all = vec![sample_manifest().segments.remove(0).capture.unwrap()];
+    for c in &all {
+        match c {
+            SegmentCapture::ScreenWindow { .. } => {}
+            SegmentCapture::Unknown => unreachable!(),
+        }
+    }
+    all
+}
+
+/// 防漂移：schema 里列出的已知取值 == Rust 枚举除 Unknown 以外的全部变体
+#[test]
+fn schema_known_values_equal_rust_enum_variants() {
+    let trace: Value = serde_json::from_str(TRACE_SCHEMA).unwrap();
+    let man: Value = serde_json::from_str(MANIFEST_SCHEMA).unwrap();
+    let sides = names(&all_sides());
+    assert_eq!(
+        set_of(&trace["definitions"]["side"]["examples"]),
+        sides,
+        "trace side"
+    );
+    assert_eq!(
+        set_of(&man["definitions"]["side"]["examples"]),
+        sides,
+        "manifest side"
+    );
+    assert_eq!(
+        set_of(&trace["definitions"]["status"]["enum"]),
+        names(&all_statuses()),
+        "status"
+    );
+    let seg = &man["properties"]["segments"]["items"]["properties"];
+    assert_eq!(
+        set_of(&seg["alignment"]["properties"]["method"]["examples"]),
+        names(&all_alignment_methods()),
+        "alignment.method"
+    );
+    // recorder 在 Rust 里是字符串；已知取值与样例一致
+    assert_eq!(
+        set_of(&seg["recorder"]["examples"]),
+        std::iter::once(sample_manifest().segments[0].recorder.clone()).collect::<NameSet>(),
+        "recorder"
+    );
+    // capture：带 const 的分支的 kind == 已知 SegmentCapture 变体；未知分支排除的集合相同
+    let kinds: NameSet = all_captures()
+        .iter()
+        .map(|c| {
+            serde_json::to_value(c).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let branches = seg["capture"]["anyOf"].as_array().unwrap();
+    let known: NameSet = branches
+        .iter()
+        .filter_map(|b| b["properties"]["kind"]["const"].as_str().map(String::from))
+        .collect();
+    assert_eq!(known, kinds, "capture 已知 kind");
+    let excluded = branches
+        .iter()
+        .find_map(|b| {
+            b["properties"]["kind"]["not"]["enum"]
+                .as_array()
+                .map(|a| set_of(&Value::Array(a.clone())))
+        })
+        .expect("缺少未知 kind 分支");
+    assert_eq!(excluded, kinds, "未知 kind 分支排除的集合");
+    // 封闭枚举
+    let video = &man["properties"]["video"]["properties"];
+    assert_eq!(
+        set_of(&video["removed_reason"]["enum"]),
+        names(&all_removed_reasons()),
+        "removed_reason"
+    );
+    assert_eq!(
+        set_of(&video["mode"]["enum"]),
+        names(&all_modes()),
+        "video.mode"
+    );
+    assert_eq!(
+        set_of(&man["properties"]["occlusions"]["items"]["properties"]["kind"]["enum"]),
+        names(&all_occlusion_kinds()),
+        "occlusion kind"
+    );
 }
