@@ -2966,6 +2966,145 @@ mod tests {
         assert_eq!(png_width(&png[..10]), None);
     }
 
+    /// 真机（Task 10 修复轮根因实验的回归版）：有头窗口在 20 次截图期间以 30 fps 录屏（只取 64×44 灰度，
+    /// 不落盘），统计「只持续一帧的闪烁」。默认模式（模拟设备像素比 1）应能复现闪烁——这是判据有效的肯定对照；
+    /// 录屏模式（`use_native_metrics` + clip 截图）必须为 0。
+    /// `cargo test --release -p codebaby-core --lib native_screenshots -- --ignored --nocapture`
+    #[test]
+    #[ignore = "真机：需要 macOS、屏幕录制权限、Chrome、ffmpeg"]
+    fn native_screenshots_do_not_flash_recorded_window() {
+        use super::super::cdp::Browser;
+        use super::super::proxy::ProxyPolicy;
+        use crate::video::{ffmpeg, screen, PtRect};
+        use std::io::{Read, Write};
+        let skip = |why: &str| eprintln!("跳过：{why}");
+        let Ok(path) = find_browser(None) else {
+            return skip("没有找到 Chrome");
+        };
+        let Ok(ff) = ffmpeg::locate() else {
+            return skip("找不到 ffmpeg");
+        };
+        let Some((device, _)) = ffmpeg::probe(&ff)
+            .ok()
+            .and_then(|c| ffmpeg::pick_screen(&c))
+        else {
+            return skip("ffmpeg 没有可录制的屏幕");
+        };
+        let Some(display) = screen::main_display() else {
+            return skip("读不到主显示器");
+        };
+        if screen::screen_capture_allowed() != Some(true) {
+            return skip("没有屏幕录制权限");
+        }
+        /// 测试结束（含 panic）时强杀录屏的 ffmpeg
+        struct Kill(u32);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .status();
+            }
+        }
+        const W: usize = 64;
+        const H: usize = 44;
+        let html = "<html><body style='margin:0;background:%23fff'><div style='position:absolute;left:640px;top:400px;width:600px;height:360px;background:%23ff00ff'></div><div style='position:absolute;left:20px;top:20px;width:300px;height:200px;background:%2300ff00'></div></body></html>";
+        let mut flashes = vec![];
+        for native in [false, true] {
+            let mut b = Browser::launch(&path, &ProxyPolicy::Off, true, Duration::from_secs(30))
+                .expect("启动有头 Chrome");
+            let mut page = WebPage::open(&mut b, (1280, 800), Duration::from_secs(30)).unwrap();
+            page.goto(&format!("data:text/html,{html}")).unwrap();
+            if native {
+                page.use_native_metrics().unwrap();
+            }
+            let fit = page.fit_window((1280, 800), (0, 0)).unwrap();
+            page.bring_to_front().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let w = fit.window;
+            let crop = screen::crop_px(
+                PtRect {
+                    x: w.left as f64,
+                    y: w.top as f64,
+                    w: w.width as f64,
+                    h: w.height as f64,
+                },
+                &display,
+            )
+            .expect("窗口在主显示器内");
+            let mut child = std::process::Command::new(&ff)
+                .args(["-hide_banner", "-loglevel", "error", "-f", "avfoundation"])
+                .args(["-capture_cursor", "0", "-framerate", "30", "-i"])
+                .arg(format!("{device}:none"))
+                .arg("-vf")
+                .arg(format!(
+                    "crop={}:{}:{}:{},scale={W}:{H},format=gray",
+                    crop.w, crop.h, crop.x, crop.y
+                ))
+                .args(["-f", "rawvideo", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("启动 ffmpeg");
+            let _kill = Kill(child.id());
+            let mut out = child.stdout.take().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut buf = vec![];
+                let _ = out.read_to_end(&mut buf);
+                buf
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut sizes = vec![];
+            for _ in 0..20 {
+                page.bring_to_front().unwrap();
+                let shot = page.screenshot().unwrap();
+                let img = image::load_from_memory(&shot.bytes).unwrap();
+                sizes.push((img.width(), img.height(), shot.scale));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            child.stdin.as_mut().unwrap().write_all(b"q").unwrap();
+            child.wait().unwrap();
+            let raw = reader.join().unwrap();
+            let frames: Vec<&[u8]> = raw
+                .as_chunks::<{ W * H }>()
+                .0
+                .iter()
+                .map(|c| c.as_slice())
+                .collect();
+            let d = |a: &[u8], b: &[u8]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| x.abs_diff(*y) as f64)
+                    .sum::<f64>()
+                    / (W * H) as f64
+            };
+            let n = (1..frames.len().saturating_sub(1))
+                .filter(|&k| {
+                    d(frames[k], frames[k - 1]) > 8.0
+                        && d(frames[k], frames[k + 1]) > 8.0
+                        && d(frames[k - 1], frames[k + 1]) < 3.0
+                })
+                .count();
+            println!(
+                "FLASH native={native} frames={} one_frame_flashes={n} shot={:?}",
+                frames.len(),
+                sizes[0]
+            );
+            flashes.push((n, sizes));
+        }
+        assert!(
+            flashes[0].0 > 0,
+            "对照失败：默认模式没有复现闪烁，判据可能失效"
+        );
+        assert_eq!(flashes[1].0, 0, "录屏模式仍有闪烁");
+        // 录屏模式的截图是 1 倍图，坐标倍数为 1（与非录屏模式相同）
+        let native_sizes = &flashes[1].1;
+        assert!(
+            native_sizes.iter().all(|s| *s == (1280, 800, 1.0)),
+            "{native_sizes:?}"
+        );
+    }
+
     #[test]
     fn content_origin_without_border() {
         let m = ContentMetrics {
