@@ -1,1 +1,2645 @@
-//! 录制会话编排与运行入口接线（Task 8 实现）
+//! 录制会话编排与运行入口接线（D2 / D5 / D11 / D12 / D14 / D16 / D17 / D21 / D22）。
+//!
+//! 一次运行（`run` / `workflow` / `verify`）至多一个 [`VideoHandle`]：入口在发出 `runStarted` 之前
+//! [`VideoHandle::prepare`]（前置检查不过即报错），第一个 Web 用例的窗口摆好、带到前台后懒启动录制，
+//! 整次运行结束时 [`VideoHandle::stop_and_annotate`] 停止录制并给 Web 步骤写 `video_ms`，
+//! 再 [`VideoHandle::write_package`] 写出 `process/` 过程包（manifest 最后原子写入，作为完整标记）。
+//!
+//! 过程包的任何故障都不改变用例结论与退出码：只记入 `manifest.notes` 与结束提示。
+//! Ctrl-C 时 CLI 在既有中断回调里调用 [`shutdown_active`] 收尾正在录的 ffmpeg（不写其他文件）。
+use super::ffmpeg::{self, Encoder, FfmpegProcess, RecordParams};
+use super::package::{self, SegmentClock, TraceInput};
+use super::preflight::{self, PreflightFacts};
+use super::screen::{self, CaptureGeometry, DisplayInfo, OcclusionSampler, WinInfo};
+use super::*;
+use crate::config::Project;
+use crate::engine::ui::Rect;
+use crate::engine::web::{WebPage, WindowBounds, WindowFit};
+use crate::report::RunReport;
+use crate::runner::{ArtifactsDir, CaseResult};
+use anyhow::{anyhow, bail, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// 还没结束的区间（缺口、打码）的止点占位；停止录制时换成实际时刻
+const OPEN: u64 = u64::MAX;
+/// 录制器名（manifest `segments[].recorder`）
+const RECORDER_NAME: &str = "ffmpeg-avfoundation";
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ───────────────────────── 几何 ─────────────────────────
+
+/// 窗口点矩形 → 录制几何（D9）。返回的说明非空表示窗口有一部分在屏幕外（裁剪只含屏幕内部分）。
+pub(crate) fn geometry_for(
+    window_pt: PtRect,
+    content_origin_pt: (f64, f64),
+    display: DisplayInfo,
+    max_width: u32,
+) -> Result<(CaptureGeometry, Option<String>)> {
+    let crop = screen::crop_px(window_pt, &display).ok_or_else(|| {
+        anyhow!(
+            "录制窗口不在主显示器内（窗口 {:.0},{:.0} {:.0}×{:.0} 点）",
+            window_pt.x,
+            window_pt.y,
+            window_pt.w,
+            window_pt.h
+        )
+    })?;
+    let d = display.bounds_pt;
+    let inside = window_pt.x >= d.x
+        && window_pt.y >= d.y
+        && window_pt.x + window_pt.w <= d.x + d.w
+        && window_pt.y + window_pt.h <= d.y + d.h;
+    let partial = (!inside).then(|| {
+        format!(
+            "录制窗口（{:.0},{:.0} {:.0}×{:.0} 点）有一部分在主显示器（{:.0}×{:.0} 点）之外，视频只含屏幕内的部分",
+            window_pt.x, window_pt.y, window_pt.w, window_pt.h, d.w, d.h
+        )
+    });
+    Ok((
+        CaptureGeometry {
+            window_pt,
+            content_origin_pt,
+            display,
+            crop_px: crop,
+            out: screen::output_size(crop, max_width),
+        },
+        partial,
+    ))
+}
+
+fn window_pt_of(b: &WindowBounds) -> PtRect {
+    PtRect {
+        x: b.left as f64,
+        y: b.top as f64,
+        w: b.width as f64,
+        h: b.height as f64,
+    }
+}
+
+fn encoder_name(e: Encoder) -> &'static str {
+    match e {
+        Encoder::VideoToolbox => "h264_videotoolbox",
+        Encoder::X264 => "libx264",
+    }
+}
+
+// ───────────────────────── Web 录制器 ─────────────────────────
+
+struct Started {
+    geometry: CaptureGeometry,
+    screen: (u32, String),
+    encoder: Encoder,
+}
+
+/// Web 录制器：ffmpeg avfoundation 录主显示器并裁剪到 Chrome 窗口 + 遮挡采样
+pub struct WebRecorder {
+    facts: PreflightFacts,
+    config: VideoConfig,
+    /// `process/.recording.mp4`
+    raw: PathBuf,
+    ready_timeout: std::time::Duration,
+    stop_timeouts: (std::time::Duration, std::time::Duration),
+    display: fn() -> Option<DisplayInfo>,
+    windows: fn() -> Vec<WinInfo>,
+    proc: Option<FfmpegProcess>,
+    sampler: Option<OcclusionSampler>,
+    started: Option<Started>,
+    last_alive_wall_ms: u64,
+    died: bool,
+    stopped: bool,
+}
+
+impl WebRecorder {
+    pub fn new(facts: PreflightFacts, config: VideoConfig, raw: PathBuf) -> Self {
+        Self {
+            facts,
+            config,
+            raw,
+            ready_timeout: READY_TIMEOUT,
+            stop_timeouts: (STOP_Q_TIMEOUT, STOP_INT_TIMEOUT),
+            display: screen::main_display,
+            windows: screen::window_list,
+            proc: None,
+            sampler: None,
+            started: None,
+            last_alive_wall_ms: 0,
+            died: false,
+            stopped: false,
+        }
+    }
+}
+
+impl Recorder for WebRecorder {
+    fn side(&self) -> Side {
+        Side::Web
+    }
+
+    fn preflight(&mut self) -> Vec<String> {
+        preflight::problems(&self.facts)
+    }
+
+    fn start(&mut self, target: &CaptureTarget) -> Result<()> {
+        if self.proc.is_some() || self.stopped {
+            bail!("录制器只能启动一次");
+        }
+        let (pid, window_pt, content_origin_pt) = match target {
+            CaptureTarget::Window {
+                pid,
+                window_pt,
+                content_origin_pt,
+            } => (*pid, *window_pt, *content_origin_pt),
+        };
+        let ffmpeg_path = self.facts.ffmpeg.clone().map_err(|e| anyhow!(e))?;
+        let caps = self
+            .facts
+            .caps
+            .as_ref()
+            .ok_or_else(|| anyhow!("没有 ffmpeg 能力信息"))?;
+        let screen =
+            ffmpeg::pick_screen(caps).ok_or_else(|| anyhow!("ffmpeg 没有列出可录制的屏幕"))?;
+        let encoder = ffmpeg::pick_encoder(caps)
+            .ok_or_else(|| anyhow!("ffmpeg 没有 h264_videotoolbox 或 libx264 编码器"))?;
+        let display = (self.display)().ok_or_else(|| anyhow!("读不到主显示器信息"))?;
+        let (geometry, _) =
+            geometry_for(window_pt, content_origin_pt, display, self.config.max_width)?;
+        if let Some(dir) = self.raw.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let args = ffmpeg::record_args(&RecordParams {
+            screen_index: screen.0,
+            fps: self.config.fps,
+            crop: geometry.crop_px,
+            out: geometry.out,
+            encoder,
+            output: self.raw.clone(),
+        });
+        let proc = match FfmpegProcess::start(&ffmpeg_path, &args, self.ready_timeout) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_file(&self.raw);
+                return Err(e);
+            }
+        };
+        self.sampler = Some(OcclusionSampler::start_with(
+            self.windows,
+            pid as i32,
+            window_pt,
+            SAMPLE_PERIOD,
+        ));
+        self.proc = Some(proc);
+        self.started = Some(Started {
+            geometry,
+            screen,
+            encoder,
+        });
+        self.last_alive_wall_ms = ffmpeg::now_wall_ms();
+        Ok(())
+    }
+
+    fn mark(&mut self, mark: RecorderMark) {
+        // 打码区域与用例时钟由会话登记；录制器只按用例起止开关遮挡采样（只在 Web 用例进行中采样）
+        if let Some(s) = &self.sampler {
+            match mark {
+                RecorderMark::CaseBegin { .. } => s.set_active(true),
+                RecorderMark::CaseEnd { .. } => s.set_active(false),
+                RecorderMark::Secret { .. } => {}
+            }
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        let alive = self.proc.as_mut().is_some_and(|p| p.alive());
+        if alive {
+            self.last_alive_wall_ms = ffmpeg::now_wall_ms();
+        } else if self.proc.is_some() {
+            self.died = true;
+        }
+        alive
+    }
+
+    fn stop(&mut self) -> Result<RecordedSegment> {
+        if self.stopped {
+            bail!("录制已停止");
+        }
+        self.stopped = true;
+        let occlusions = self.sampler.take().map(|s| s.stop()).unwrap_or_default();
+        let Some(mut proc) = self.proc.take() else {
+            bail!("录制没有开始");
+        };
+        let died = self.died || !proc.alive();
+        let stopped = proc.stop(self.stop_timeouts.0, self.stop_timeouts.1);
+        let tail = proc.stderr_tail().join(" | ");
+        let alt_anchor = proc
+            .ready_wall_ms()
+            .saturating_sub(proc.first_out_time_us().max(0) as u64 / 1000);
+        drop(proc);
+        let info = match stopped {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = std::fs::remove_file(&self.raw);
+                bail!("停止 ffmpeg 失败（{e:#}）：{tail}");
+            }
+        };
+        let duration_ms = match mp4::duration_ms(&self.raw) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&self.raw);
+                let what = if died {
+                    "ffmpeg 中途退出，录屏文件不完整"
+                } else {
+                    "录屏文件不完整"
+                };
+                bail!("{what}（{e:#}）：{tail}");
+            }
+        };
+        let st = self
+            .started
+            .as_ref()
+            .ok_or_else(|| anyhow!("录制没有开始"))?;
+        let fps = self.config.fps.max(1);
+        let mut gaps = vec![];
+        // D12：零点 = 发出 q 的时刻 − 成片时长；误差 = 与「就绪时刻 − 首块 out_time」之差 + 一帧。
+        // 进程提前退出或 q 没让它停下（升级到了信号）时，q 的时刻不是收尾时刻：改用进度块估算，误差未知
+        let (anchor_wall_ms, error_ms) = if died || info.escalated.is_some() {
+            (alt_anchor, None)
+        } else {
+            let a = info.q_sent_wall_ms.saturating_sub(duration_ms);
+            (a, Some(a.abs_diff(alt_anchor) + 1000 / u64::from(fps)))
+        };
+        if died {
+            let code = info
+                .exit
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "被信号结束".into());
+            gaps.push(GapWall {
+                start_wall_ms: self.last_alive_wall_ms,
+                end_wall_ms: info.q_sent_wall_ms,
+                reason: format!(
+                    "ffmpeg 中途退出（退出码 {code}；视频零点按首个进度块估算）：{tail}"
+                ),
+            });
+        }
+        let g = &st.geometry;
+        Ok(RecordedSegment {
+            side: Side::Web,
+            recorder: RECORDER_NAME.into(),
+            raw_file: Some(self.raw.clone()),
+            duration_ms,
+            anchor_wall_ms,
+            alignment: SegmentAlignment {
+                method: AlignmentMethod::StopMinusDuration,
+                error_ms,
+            },
+            params: SegmentParams {
+                fps: self.config.fps,
+                width: g.out.0,
+                height: g.out.1,
+                encoder: encoder_name(st.encoder).into(),
+                capture: Some(SegmentCapture::ScreenWindow {
+                    screen: ScreenInfo {
+                        device_index: st.screen.0,
+                        name: st.screen.1.clone(),
+                        scale: screen::scale_of(&g.display),
+                    },
+                    window_pt: g.window_pt,
+                    content_origin_pt: PointPt {
+                        x: g.content_origin_pt.0,
+                        y: g.content_origin_pt.1,
+                    },
+                    crop_px: g.crop_px,
+                }),
+            },
+            occlusions,
+            masks: vec![],
+            gaps,
+            cases: Default::default(),
+        })
+    }
+}
+
+// ───────────────────────── 收尾登记（Ctrl-C） ─────────────────────────
+
+const PHASE_IDLE: u8 = 0;
+const PHASE_RECORDING: u8 = 1;
+const PHASE_STOPPED: u8 = 2;
+const PHASE_POST: u8 = 3;
+const PHASE_DONE: u8 = 4;
+
+/// 会话里与中断收尾共享的部分：不经过会话锁也能停掉录制器、处理未打码的视频
+struct Parts {
+    recorder: Mutex<Box<dyn Recorder>>,
+    phase: AtomicU8,
+    has_masks: AtomicBool,
+    raw: PathBuf,
+    video: PathBuf,
+}
+
+impl Parts {
+    /// 停止并按 D14 处理原始录像：登记过打码区域就删除（来不及打码），否则改名为成片。不写其他文件
+    fn shutdown(&self) {
+        let mut rec = lock(&self.recorder);
+        match self.phase.load(Ordering::SeqCst) {
+            PHASE_RECORDING => {
+                let raw = match rec.stop() {
+                    Ok(seg) => seg.raw_file,
+                    Err(_) => None,
+                };
+                self.phase.store(PHASE_STOPPED, Ordering::SeqCst);
+                if let Some(raw) = raw {
+                    self.finish_raw(&raw);
+                }
+            }
+            PHASE_STOPPED => self.finish_raw(&self.raw),
+            PHASE_POST if self.has_masks.load(Ordering::SeqCst) => {
+                // 正在打码：原始录像与半成品都删掉
+                let _ = std::fs::remove_file(&self.raw);
+                let _ = std::fs::remove_file(&self.video);
+            }
+            _ => return,
+        }
+        self.phase.store(PHASE_DONE, Ordering::SeqCst);
+    }
+
+    fn finish_raw(&self, raw: &Path) {
+        if !raw.exists() {
+            return;
+        }
+        if self.has_masks.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(raw);
+        } else {
+            let _ = std::fs::rename(raw, &self.video);
+        }
+    }
+}
+
+static ACTIVE: Mutex<Vec<Weak<Parts>>> = Mutex::new(Vec::new());
+
+fn register(parts: &Arc<Parts>) {
+    let mut a = lock(&ACTIVE);
+    a.retain(|w| w.strong_count() > 0);
+    a.push(Arc::downgrade(parts));
+}
+
+fn unregister(parts: &Arc<Parts>) {
+    lock(&ACTIVE).retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(parts)));
+}
+
+/// 中断收尾（CLI 中断回调在退出前调用）：停止正在录的 ffmpeg（D11 顺序）；
+/// 本次运行登记过打码区域则删除 `.recording.mp4`（不留未打码的视频），否则改名为 `process.mp4`。不写其他文件
+pub fn shutdown_active() {
+    let parts: Vec<Arc<Parts>> = {
+        let mut a = lock(&ACTIVE);
+        a.retain(|w| w.strong_count() > 0);
+        a.iter().filter_map(Weak::upgrade).collect()
+    };
+    for p in parts {
+        p.shutdown();
+    }
+}
+
+// ───────────────────────── 会话 ─────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+enum RecState {
+    /// 还没有 Web 用例
+    Idle,
+    Recording,
+    /// 录制进程意外退出（D17：不重启）
+    Died,
+    Stopped,
+    /// 没能开始录制
+    Failed(String),
+}
+
+/// 录完后处理用的 ffmpeg 与编码器
+type Tools = (PathBuf, Encoder);
+
+pub struct VideoSession {
+    mode: VideoMode,
+    config: VideoConfig,
+    artifacts: ArtifactsDir,
+    parts: Arc<Parts>,
+    state: RecState,
+    geometry: Option<CaptureGeometry>,
+    /// 录制区域（第一个 Web 用例读回的窗口外框）
+    window: Option<WindowBounds>,
+    cases: BTreeMap<String, CaseClock>,
+    masks: Vec<MaskWall>,
+    gaps: Vec<GapWall>,
+    /// 会话自己登记的「录制进程意外退出」缺口（录制器报告了更具体的缺口时由后者取代）
+    death_gap: Option<usize>,
+    secret_values: Vec<String>,
+    notes: Vec<String>,
+    notices: Vec<String>,
+    tools: Option<Tools>,
+    display: fn() -> Option<DisplayInfo>,
+    segment: Option<RecordedSegment>,
+    web_cases: usize,
+    last_alive_wall_ms: u64,
+    stop_error: Option<String>,
+    /// 测试注入：渲染阶段 panic，验证写包故障不改变结论
+    #[cfg(test)]
+    inject_render_panic: bool,
+}
+
+impl Drop for VideoSession {
+    /// 入口出错提前返回（没走到写包）时也不留下仍在录的 ffmpeg 或未打码的视频
+    fn drop(&mut self) {
+        self.parts.shutdown();
+        unregister(&self.parts);
+    }
+}
+
+/// 一次运行的录屏会话句柄（可克隆，跨工作线程共享）
+#[derive(Clone)]
+pub struct VideoHandle(Arc<Mutex<VideoSession>>);
+
+impl std::fmt::Debug for VideoHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VideoHandle")
+    }
+}
+
+impl VideoHandle {
+    /// 按有效模式建会话：off → None；前置检查有问题 → `Err(error_text)`（运行未开始）
+    pub fn prepare(
+        mode: VideoMode,
+        project: Option<&Project>,
+        root: Option<&Path>,
+        artifacts: Option<&ArtifactsDir>,
+        secret_values: &[String],
+    ) -> Result<Option<VideoHandle>> {
+        if mode == VideoMode::Off {
+            return Ok(None);
+        }
+        let facts = preflight::gather(project, root);
+        let config = project.map(|p| p.video).unwrap_or_default();
+        let tools = match (&facts.ffmpeg, facts.caps.as_ref()) {
+            (Ok(p), Some(c)) => ffmpeg::pick_encoder(c).map(|e| (p.clone(), e)),
+            _ => None,
+        };
+        let raw = artifacts
+            .map(|a| a.dir.join(PACKAGE_DIR).join(RAW_FILE))
+            .unwrap_or_default();
+        let mut rec = WebRecorder::new(facts, config, raw);
+        let problems = rec.preflight();
+        if !problems.is_empty() {
+            bail!(preflight::error_text(&problems));
+        }
+        let Some(artifacts) = artifacts else {
+            bail!(preflight::error_text(&[
+                "录屏需要在项目内运行（找不到 codebaby.json）".to_string()
+            ]));
+        };
+        Ok(Some(Self::with_recorder(
+            mode,
+            config,
+            artifacts.clone(),
+            Box::new(rec),
+            tools,
+            screen::main_display,
+            secret_values.to_vec(),
+        )))
+    }
+
+    /// 用给定录制器建会话（`prepare` 与测试注入共用）
+    pub(crate) fn with_recorder(
+        mode: VideoMode,
+        config: VideoConfig,
+        artifacts: ArtifactsDir,
+        recorder: Box<dyn Recorder>,
+        tools: Option<Tools>,
+        display: fn() -> Option<DisplayInfo>,
+        secret_values: Vec<String>,
+    ) -> VideoHandle {
+        let dir = artifacts.dir.join(PACKAGE_DIR);
+        let parts = Arc::new(Parts {
+            recorder: Mutex::new(recorder),
+            phase: AtomicU8::new(PHASE_IDLE),
+            has_masks: AtomicBool::new(false),
+            raw: dir.join(RAW_FILE),
+            video: dir.join(VIDEO_FILE),
+        });
+        register(&parts);
+        VideoHandle(Arc::new(Mutex::new(VideoSession {
+            mode,
+            config,
+            artifacts,
+            parts,
+            state: RecState::Idle,
+            geometry: None,
+            window: None,
+            cases: BTreeMap::new(),
+            masks: vec![],
+            gaps: vec![],
+            death_gap: None,
+            secret_values,
+            notes: vec![],
+            notices: vec![],
+            tools,
+            display,
+            segment: None,
+            web_cases: 0,
+            last_alive_wall_ms: 0,
+            stop_error: None,
+            #[cfg(test)]
+            inject_render_panic: false,
+        })))
+    }
+
+    fn inner(&self) -> MutexGuard<'_, VideoSession> {
+        lock(&self.0)
+    }
+
+    /// 正在录制时的录制区域：用例之间的空白窗口也放到这里（D8）
+    pub fn idle_bounds(&self) -> Option<WindowBounds> {
+        let s = self.inner();
+        (s.state == RecState::Recording)
+            .then_some(s.window)
+            .flatten()
+    }
+
+    /// Web 用例的页面打开后：固定窗口（D7）→ 带到前台 → 第一次时启动录制（D2）。
+    /// 失败只记缺口与提示，不影响用例；返回要提示给用户的一句话
+    pub fn web_case_open(
+        &self,
+        browser_pid: u32,
+        page: &mut WebPage,
+        project_viewport: (u32, u32),
+        case_viewport: (u32, u32),
+        case_label: &str,
+    ) -> Option<String> {
+        if !matches!(self.inner().state, RecState::Idle | RecState::Recording) {
+            return None;
+        }
+        let fit = match page.fit_window(project_viewport, (0, 0)) {
+            Ok(f) => f,
+            Err(e) => return self.window_failed(&format!("摆放浏览器窗口失败：{e:#}")),
+        };
+        if let Err(e) = page.bring_to_front() {
+            self.inner().notes.push(format!(
+                "「{case_label}」开始时没能把 Chrome 带到前台：{e:#}"
+            ));
+        }
+        self.window_ready(
+            browser_pid,
+            &fit,
+            project_viewport,
+            case_viewport,
+            case_label,
+        )
+    }
+
+    /// 窗口没法摆放 / 没有本机浏览器进程：还没开录则本次不再录（记缺口），已在录则记一条说明
+    pub fn window_failed(&self, why: &str) -> Option<String> {
+        let mut s = self.inner();
+        s.web_cases += 1;
+        match s.state {
+            RecState::Idle => Some(s.fail_start(why)),
+            RecState::Recording => {
+                s.notes
+                    .push(format!("{why}；该用例的画面可能不在录制区域内"));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 窗口已摆好（`fit_window` 的结果）：第一次启动录制，之后核对窗口是否仍是录制区域
+    pub fn window_ready(
+        &self,
+        browser_pid: u32,
+        fit: &WindowFit,
+        project_viewport: (u32, u32),
+        case_viewport: (u32, u32),
+        case_label: &str,
+    ) -> Option<String> {
+        let mut s = self.inner();
+        s.web_cases += 1;
+        if case_viewport != project_viewport {
+            s.notes.push(format!(
+                "「{case_label}」的视口 {}×{} 与录制窗口（项目视口 {}×{}）不同，视频里页面可能被裁切或留白",
+                case_viewport.0, case_viewport.1, project_viewport.0, project_viewport.1
+            ));
+        }
+        match s.state {
+            RecState::Idle => s.start_recording(browser_pid, fit),
+            RecState::Recording => {
+                if s.window.is_some_and(|w| w != fit.window) {
+                    let w = fit.window;
+                    s.notes.push(format!(
+                        "「{case_label}」的窗口（{},{} {}×{}）与录制区域不同，视频里该用例的画面可能不完整",
+                        w.left, w.top, w.width, w.height
+                    ));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 进入步骤循环（`wall_ms` = `StepRecord.at_ms` 的零点）
+    pub fn case_begin(&self, key: &str, wall_ms: u64) {
+        let mut s = self.inner();
+        s.check_alive(wall_ms);
+        s.cases.insert(
+            key.to_string(),
+            CaseClock {
+                steps_started_wall_ms: wall_ms,
+                ended_wall_ms: wall_ms,
+            },
+        );
+        s.forward(RecorderMark::CaseBegin {
+            key: key.to_string(),
+            wall_ms,
+        });
+    }
+
+    /// 步骤循环结束
+    pub fn case_end(&self, key: &str, wall_ms: u64) {
+        let mut s = self.inner();
+        if let Some(c) = s.cases.get_mut(key) {
+            c.ended_wall_ms = wall_ms;
+        }
+        for m in s.masks.iter_mut().filter(|m| m.case == key) {
+            if m.end_wall_ms == OPEN {
+                m.end_wall_ms = wall_ms + MASK_TAIL_MS;
+            }
+        }
+        s.forward(RecorderMark::CaseEnd {
+            key: key.to_string(),
+            wall_ms,
+        });
+        s.check_alive(wall_ms);
+    }
+
+    /// 登记敏感输入区域（D14）：[该步开始 − 300 ms, 该用例结束 + 300 ms] 在成片里涂黑
+    pub fn secret(&self, key: &str, step: usize, rect_css: Rect, wall_ms: u64) {
+        let mut s = self.inner();
+        if s.state != RecState::Recording {
+            return;
+        }
+        let Some(g) = s.geometry else { return };
+        match screen::viewport_rect_to_output(&rect_css, &g, MASK_PAD_PX) {
+            Some(rect_px) => {
+                s.masks.push(MaskWall {
+                    case: key.to_string(),
+                    step,
+                    start_wall_ms: wall_ms.saturating_sub(MASK_LEAD_MS),
+                    end_wall_ms: OPEN,
+                    rect_px,
+                });
+                s.parts.has_masks.store(true, Ordering::SeqCst);
+            }
+            None => s.notes.push(format!(
+                "第 {step} 步的敏感输入框不在录制画面内，没有登记打码区域"
+            )),
+        }
+        s.forward(RecorderMark::Secret {
+            key: key.to_string(),
+            step,
+            rect_css,
+            wall_ms,
+        });
+    }
+
+    /// 停止录制，并按登记的用例时钟给 Web 步骤写 `video_ms`（`response_snapshot` 与 `full_response` 两处）
+    pub fn stop_and_annotate(&self, results: &mut [CaseResult]) {
+        let mut s = self.inner();
+        s.stop_recording();
+        for r in results.iter_mut() {
+            if r.protocol != crate::config::Protocol::Web {
+                continue;
+            }
+            let evs = [
+                r.response_snapshot
+                    .as_mut()
+                    .and_then(|x| x.evidence.as_mut()),
+                r.full_response.as_mut().and_then(|x| x.evidence.as_mut()),
+            ];
+            for ev in evs.into_iter().flatten() {
+                let Some(clock) = s.cases.get(&ev.dir).copied() else {
+                    continue;
+                };
+                for step in &mut ev.steps {
+                    step.video_ms = s.video_ms_at(clock.steps_started_wall_ms + step.at_ms);
+                }
+            }
+        }
+    }
+
+    /// 写出过程包，返回结束提示。任何故障（含内部 panic）都只记入 notes 与提示，不改变结论
+    pub fn write_package(
+        &self,
+        report: &RunReport,
+        results: &[CaseResult],
+        run_passed: bool,
+        cancelled: bool,
+    ) -> Vec<String> {
+        let mut s = self.inner();
+        s.stop_recording();
+        s.parts.phase.store(PHASE_POST, Ordering::SeqCst);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.write_package_inner(report, results, run_passed, cancelled)
+        }));
+        let notices = match out {
+            Ok(n) => n,
+            Err(p) => {
+                // 原始录像按中断收尾的规则处理：登记过打码区域就删除，否则改名为成片
+                s.parts.phase.store(PHASE_STOPPED, Ordering::SeqCst);
+                s.parts.shutdown();
+                vec![format!(
+                    "过程包写入失败（内部错误：{}），{} 不完整",
+                    panic_text(&p),
+                    s.package_rel()
+                )]
+            }
+        };
+        s.parts.phase.store(PHASE_DONE, Ordering::SeqCst);
+        unregister(&s.parts);
+        let secrets = crate::mask::report_secrets(results);
+        notices
+            .iter()
+            .map(|n| package::redact_text(&s.scrub(n), &s.secret_values, &secrets))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn parts(&self) -> Arc<Parts> {
+        self.inner().parts.clone()
+    }
+}
+
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "未知".into())
+}
+
+/// 原子写：临时文件 + rename
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// 关键帧抽取结果
+struct Keyframes {
+    count: usize,
+    truncated: bool,
+    scene: Vec<SceneKeyframe>,
+}
+
+impl VideoSession {
+    fn package_dir(&self) -> PathBuf {
+        self.artifacts.dir.join(PACKAGE_DIR)
+    }
+
+    /// 过程包目录相对项目根（提示用）
+    fn package_rel(&self) -> String {
+        let d = self.package_dir();
+        d.strip_prefix(&self.artifacts.root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| d.display().to_string())
+    }
+
+    /// 去掉项目根的绝对路径前缀（gap 原因里的 ffmpeg stderr、提示等；按整串替换，不做字节切片）
+    fn scrub(&self, s: &str) -> String {
+        let root = self.artifacts.root.display().to_string();
+        if root.is_empty() {
+            return s.to_string();
+        }
+        s.replace(&format!("{root}/"), "").replace(&root, ".")
+    }
+
+    fn forward(&mut self, mark: RecorderMark) {
+        if self.state == RecState::Recording {
+            lock(&self.parts.recorder).mark(mark);
+        }
+    }
+
+    fn fail_start(&mut self, why: &str) -> String {
+        let now = ffmpeg::now_wall_ms();
+        self.state = RecState::Failed(why.to_string());
+        self.parts.phase.store(PHASE_IDLE, Ordering::SeqCst);
+        self.gaps.push(GapWall {
+            start_wall_ms: now,
+            end_wall_ms: OPEN,
+            reason: why.to_string(),
+        });
+        let msg = format!("录屏没能开始，本次运行不再录屏（用例结论不受影响）：{why}");
+        self.notices.push(msg.clone());
+        msg
+    }
+
+    fn start_recording(&mut self, pid: u32, fit: &WindowFit) -> Option<String> {
+        let window_pt = window_pt_of(&fit.window);
+        let Some(display) = (self.display)() else {
+            return Some(self.fail_start("读不到主显示器信息"));
+        };
+        let (g, partial) = match geometry_for(
+            window_pt,
+            fit.content_origin,
+            display,
+            self.config.max_width,
+        ) {
+            Ok(x) => x,
+            Err(e) => return Some(self.fail_start(&format!("{e:#}"))),
+        };
+        let started = {
+            let mut rec = lock(&self.parts.recorder);
+            self.parts.phase.store(PHASE_RECORDING, Ordering::SeqCst);
+            let r = rec.start(&CaptureTarget::Window {
+                pid,
+                window_pt,
+                content_origin_pt: fit.content_origin,
+            });
+            if r.is_err() {
+                self.parts.phase.store(PHASE_IDLE, Ordering::SeqCst);
+            }
+            r
+        };
+        if let Err(e) = started {
+            return Some(self.fail_start(&format!("{e:#}")));
+        }
+        self.state = RecState::Recording;
+        self.geometry = Some(g);
+        self.window = Some(fit.window);
+        self.last_alive_wall_ms = ffmpeg::now_wall_ms();
+        self.notes.extend(partial);
+        if fit.clamped {
+            let w = fit.window;
+            self.notes.push(format!(
+                "Chrome 窗口被屏幕限制，小于目标尺寸（读回 {}×{} 点），视频里页面可能被裁切",
+                w.width, w.height
+            ));
+        }
+        None
+    }
+
+    /// 录制中核对录制进程；意外退出则从上次确认存活的时刻起记缺口（D17：不重启）
+    fn check_alive(&mut self, wall_ms: u64) {
+        if self.state != RecState::Recording {
+            return;
+        }
+        if lock(&self.parts.recorder).alive() {
+            self.last_alive_wall_ms = wall_ms;
+            return;
+        }
+        self.state = RecState::Died;
+        self.death_gap = Some(self.gaps.len());
+        self.gaps.push(GapWall {
+            start_wall_ms: self.last_alive_wall_ms,
+            end_wall_ms: OPEN,
+            reason: "录制进程意外退出，之后不再录制".into(),
+        });
+        self.notices
+            .push("录屏进程意外退出，本次运行之后的步骤没有录到（用例结论不受影响）".into());
+    }
+
+    fn stop_recording(&mut self) {
+        if self.state == RecState::Recording {
+            self.check_alive(ffmpeg::now_wall_ms());
+        }
+        if matches!(self.state, RecState::Recording | RecState::Died) {
+            let stopped = {
+                let mut rec = lock(&self.parts.recorder);
+                // 中断收尾可能已经停掉了录制器
+                if self.parts.phase.load(Ordering::SeqCst) == PHASE_RECORDING {
+                    let r = rec.stop();
+                    self.parts.phase.store(PHASE_STOPPED, Ordering::SeqCst);
+                    r
+                } else {
+                    Err(anyhow!("录制已被中断收尾停止"))
+                }
+            };
+            match stopped {
+                Ok(mut seg) => {
+                    if !seg.gaps.is_empty() {
+                        if let Some(i) = self.death_gap.take() {
+                            self.gaps.remove(i);
+                        }
+                    }
+                    self.gaps.append(&mut seg.gaps);
+                    if seg.raw_file.is_none() {
+                        self.stop_error = Some("录制器没有产出视频文件".into());
+                    }
+                    self.segment = Some(seg);
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    match self.death_gap {
+                        Some(i) => self.gaps[i].reason = format!("录制进程意外退出：{e}"),
+                        None => self.notes.push(format!("停止录制失败：{e}")),
+                    }
+                    self.stop_error = Some(e);
+                }
+            }
+            self.state = RecState::Stopped;
+        }
+        let now = ffmpeg::now_wall_ms();
+        for g in &mut self.gaps {
+            if g.end_wall_ms == OPEN {
+                g.end_wall_ms = now;
+            }
+        }
+        for m in &mut self.masks {
+            if m.end_wall_ms == OPEN {
+                m.end_wall_ms = now + MASK_TAIL_MS;
+            }
+        }
+    }
+
+    /// 有可用视频文件的段的时钟
+    fn seg_clock(&self) -> Option<SegmentClock> {
+        let seg = self.segment.as_ref()?;
+        seg.raw_file.as_ref()?;
+        Some(SegmentClock {
+            index: 0,
+            anchor_wall_ms: seg.anchor_wall_ms,
+            end_ms: seg.duration_ms,
+        })
+    }
+
+    /// 墙钟 → 视频毫秒：在段内且不在缺口内（与 trace 的换算规则一致）
+    fn video_ms_at(&self, wall_ms: u64) -> Option<u64> {
+        if self
+            .gaps
+            .iter()
+            .any(|g| g.start_wall_ms <= wall_ms && wall_ms <= g.end_wall_ms)
+        {
+            return None;
+        }
+        package::to_video_ms(wall_ms, &self.seg_clock()?)
+    }
+
+    /// D14 打码 → D16 → 成片；返回 (成片是否存在, 删除 / 没有的原因)
+    fn finish_video(
+        &mut self,
+        run_passed: bool,
+        notices: &mut Vec<String>,
+    ) -> (bool, Option<RemovedReason>) {
+        let video = self.parts.video.clone();
+        let raw = self
+            .segment
+            .as_ref()
+            .and_then(|s| s.raw_file.clone())
+            .filter(|p| p.exists());
+        let Some(raw) = raw else {
+            let reason = if self.web_cases == 0 {
+                RemovedReason::NoWebCases
+            } else if matches!(self.state, RecState::Failed(_))
+                || (self.segment.is_none() && self.stop_error.is_none())
+            {
+                RemovedReason::NotStarted
+            } else {
+                RemovedReason::Incomplete
+            };
+            return (false, Some(reason));
+        };
+        if self.mode == VideoMode::Failed && run_passed {
+            let _ = std::fs::remove_file(&raw);
+            return (false, Some(RemovedReason::AllPassed));
+        }
+        if self.masks.is_empty() {
+            return match std::fs::rename(&raw, &video) {
+                Ok(()) => (true, None),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&raw);
+                    self.notes.push(format!("视频改名失败：{e}"));
+                    (false, Some(RemovedReason::Incomplete))
+                }
+            };
+        }
+        let masked = self.mask_video(&raw, &video);
+        let _ = std::fs::remove_file(&raw);
+        match masked {
+            Ok(()) => (true, None),
+            Err(e) => {
+                let _ = std::fs::remove_file(&video);
+                let why = format!("{e:#}");
+                self.notes.push(format!(
+                    "视频打码失败，已删除视频（不留未打码的成片）：{why}"
+                ));
+                notices.push(format!(
+                    "视频打码失败，已删除视频（宁可没有视频也不留未打码的成片）：{why}"
+                ));
+                (false, Some(RemovedReason::MaskFailed))
+            }
+        }
+    }
+
+    fn mask_video(&self, raw: &Path, video: &Path) -> Result<()> {
+        let (ffmpeg_path, encoder) = self
+            .tools
+            .clone()
+            .ok_or_else(|| anyhow!("没有可用于打码的 ffmpeg"))?;
+        let seg = self.segment.as_ref().ok_or_else(|| anyhow!("没有录制段"))?;
+        let clocks: Vec<SegmentClock> = self.seg_clock().into_iter().collect();
+        let boxes: Vec<ffmpeg::MaskBox> = self
+            .masks
+            .iter()
+            .filter_map(|m| {
+                let (_, start_ms, end_ms) =
+                    package::wall_to_video_span(m.start_wall_ms, m.end_wall_ms, &clocks)?;
+                Some(ffmpeg::MaskBox {
+                    rect: m.rect_px,
+                    start_ms,
+                    end_ms,
+                })
+            })
+            .collect();
+        let args = ffmpeg::mask_args(raw, video, &boxes, encoder, seg.params.fps);
+        let timeout = std::time::Duration::from_millis(60_000 + seg.duration_ms * 3);
+        ffmpeg::run_to_completion(&ffmpeg_path, &args, timeout)?;
+        mp4::duration_ms(video)?;
+        Ok(())
+    }
+
+    /// D21 两遍抽关键帧（从打码后的成片），挂到 trace 步骤；返回计数与未挂到步骤的场景帧
+    fn extract_keyframes(
+        &self,
+        events: &mut [TraceEvent],
+        video: &Path,
+        kdir: &Path,
+    ) -> Result<Keyframes> {
+        let (ffmpeg_path, _) = self
+            .tools
+            .clone()
+            .ok_or_else(|| anyhow!("没有可用于抽帧的 ffmpeg"))?;
+        let seg = self.segment.as_ref().ok_or_else(|| anyhow!("没有录制段"))?;
+        let fps = seg.params.fps.max(1);
+        let size =
+            ffmpeg::fit_long_side(seg.params.width, seg.params.height, self.config.max_width);
+        let timeout = std::time::Duration::from_millis(60_000 + seg.duration_ms * 3);
+        let all = package::plan_step_frames(events, fps, seg.duration_ms, usize::MAX);
+        let mut truncated = all.len() > KEYFRAME_LIMIT;
+        let plan: Vec<package::PlannedFrame> = all.into_iter().take(KEYFRAME_LIMIT).collect();
+        let numbered = |prefix: &str, i: usize| kdir.join(format!(".{prefix}-{i:04}.jpg"));
+        let outputs = |prefix: &str| -> Vec<PathBuf> {
+            (1..)
+                .map(|i| numbered(prefix, i))
+                .take_while(|p| p.exists())
+                .collect()
+        };
+        // 第一遍：计划帧号。select 按帧号升序输出，与计划顺序一一对应；没出的（超出成片的）帧不挂
+        let mut produced: Vec<package::PlannedFrame> = vec![];
+        if !plan.is_empty() {
+            let frames: Vec<u64> = plan.iter().map(|p| p.frame).collect();
+            let pattern = kdir.join(".step-%04d.jpg");
+            let args = ffmpeg::step_frame_args(video, &frames, size, &pattern);
+            ffmpeg::run_to_completion_log(&ffmpeg_path, &args, timeout)?;
+            let files = outputs("step");
+            for (i, f) in files.iter().enumerate() {
+                match plan.get(i) {
+                    Some(p) => {
+                        std::fs::rename(f, kdir.join(&p.name))?;
+                        produced.push(p.clone());
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+            }
+        }
+        // 第二遍：场景变化帧，先保步骤帧
+        let room = KEYFRAME_LIMIT.saturating_sub(produced.len());
+        let max = SCENE_FRAME_LIMIT.min(room);
+        let mut scene: Vec<(u64, String)> = vec![];
+        if max == 0 {
+            truncated = true;
+        } else {
+            let pattern = kdir.join(".scene-%04d.jpg");
+            let args = ffmpeg::scene_frame_args(
+                video,
+                SCENE_THRESHOLD,
+                SCENE_MIN_GAP_MS,
+                max,
+                size,
+                &pattern,
+            );
+            let log = ffmpeg::run_to_completion_log(&ffmpeg_path, &args, timeout)?;
+            let times = ffmpeg::parse_showinfo_times(&log);
+            let files = outputs("scene");
+            if files.len() >= max {
+                truncated = true;
+            }
+            for (f, ms) in files.iter().zip(times) {
+                let mut name = format!("{ms:08}-scene.jpg");
+                let mut k = 2;
+                while kdir.join(&name).exists() {
+                    name = format!("{ms:08}-scene-{k}.jpg");
+                    k += 1;
+                }
+                std::fs::rename(f, kdir.join(&name))?;
+                scene.push((ms, name));
+            }
+            for f in outputs("scene") {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let rest = package::attach_keyframes(events, &package::frame_refs(&produced), &scene);
+        Ok(Keyframes {
+            count: produced.len() + scene.len(),
+            truncated,
+            scene: rest
+                .into_iter()
+                .map(|(video_ms, name)| SceneKeyframe {
+                    video_ms,
+                    file: format!("{KEYFRAME_DIR}/{name}"),
+                })
+                .collect(),
+        })
+    }
+
+    fn write_package_inner(
+        &mut self,
+        report: &RunReport,
+        results: &[CaseResult],
+        run_passed: bool,
+        cancelled: bool,
+    ) -> Vec<String> {
+        let dir = self.package_dir();
+        let rel = self.package_rel();
+        let kdir = dir.join(KEYFRAME_DIR);
+        if let Err(e) = std::fs::create_dir_all(&kdir) {
+            // 原始录像仍按中断收尾的规则处理（有打码区域就删除）
+            self.parts.shutdown();
+            return vec![format!("无法创建过程包目录 {rel}：{e}")];
+        }
+        let mut notices = std::mem::take(&mut self.notices);
+
+        // 1. 视频：打码 → mode=failed
+        let (video_present, removed_reason) = self.finish_video(run_passed, &mut notices);
+
+        // 2. trace（数据源为导出层打码后的报告；所有字符串先打码再截断）
+        let masked = crate::mask::mask_for_export(report);
+        let secrets = crate::mask::report_secrets(results);
+        let artifacts_rel = self
+            .artifacts
+            .dir
+            .strip_prefix(&self.artifacts.root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| self.artifacts.dir.display().to_string());
+        let clocks: Vec<SegmentClock> = self.seg_clock().into_iter().collect();
+        let occlusions = self
+            .segment
+            .as_ref()
+            .map(|s| s.occlusions.clone())
+            .unwrap_or_default();
+        let gaps: Vec<GapWall> = self
+            .gaps
+            .iter()
+            .map(|g| GapWall {
+                reason: self.scrub(&g.reason),
+                ..g.clone()
+            })
+            .collect();
+        let mut events = package::build_trace(&TraceInput {
+            report: &masked,
+            artifacts_rel: &artifacts_rel,
+            clocks: &self.cases,
+            segments: &clocks,
+            recorded_sides: &[Side::Web],
+            gaps: &gaps,
+            occlusions: &occlusions,
+            masks: &self.masks,
+            secret_values: &self.secret_values,
+            secrets: &secrets,
+        });
+
+        // 3. 关键帧（D21）：从打码后的成片抽；被取消的运行、没有成片时不抽
+        let video = self.parts.video.clone();
+        let mut keyframes = ManifestKeyframes {
+            count: 0,
+            limit: KEYFRAME_LIMIT,
+            scene_threshold: SCENE_THRESHOLD,
+            truncated: false,
+            skipped_reason: None,
+            scene: vec![],
+        };
+        if cancelled {
+            keyframes.skipped_reason = Some("运行被取消，不抽关键帧".into());
+        } else if !video_present {
+            keyframes.skipped_reason = Some("没有视频".into());
+        } else {
+            match self.extract_keyframes(&mut events, &video, &kdir) {
+                Ok(k) => {
+                    keyframes.count = k.count;
+                    keyframes.truncated = k.truncated;
+                    keyframes.scene = k.scene;
+                }
+                Err(e) => {
+                    // 半成品与已挂上的引用一并撤掉
+                    let _ = std::fs::remove_dir_all(&kdir);
+                    let _ = std::fs::create_dir_all(&kdir);
+                    for ev in &mut events {
+                        if let TraceEvent::Step { keyframes, .. } = ev {
+                            keyframes.clear();
+                        }
+                    }
+                    let why = format!("关键帧抽取失败：{e:#}");
+                    keyframes.skipped_reason = Some(why.clone());
+                    self.notes.push(why);
+                }
+            }
+        }
+
+        // 4. manifest
+        if !self.masks.is_empty() {
+            self.notes.push(
+                "视频打码按元素在填写时的位置覆盖到用例结束：页面滚动 / 跳转使输入框移位、或页面在别处回显该值时，视频里仍可能看见".into(),
+            );
+        }
+        let mut manifest = self.manifest(
+            report,
+            &masked,
+            run_passed,
+            video_present,
+            removed_reason,
+            &clocks,
+            &gaps,
+            &occlusions,
+            keyframes,
+        );
+        package::sanitize_manifest(&mut manifest);
+
+        // 5. trace / md / vtt / ANALYZE（先打码后渲染；内部不变式被破坏时 panic 只让对应文件缺失）
+        let sv = self.secret_values.clone();
+        let mut failures: Vec<String> = vec![];
+        #[cfg(test)]
+        let inject = self.inject_render_panic;
+        #[cfg(not(test))]
+        let inject = false;
+        let guarded = |what: &str, f: &dyn Fn() -> String| -> Option<String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if inject {
+                    panic!("注入的渲染故障");
+                }
+                f()
+            }))
+            .map_err(|p| format!("{what} 生成失败（内部错误：{}）", panic_text(&p)))
+            .ok()
+        };
+        let trace_text = guarded(TRACE_FILE, &|| {
+            package::redact_events(&events, &sv, &secrets)
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("TraceEvent 可序列化") + "\n")
+                .collect()
+        });
+        let md = guarded(MARKDOWN_FILE, &|| {
+            package::render_markdown(&events, &manifest, &sv, &secrets)
+        });
+        let vtt = guarded(SUBTITLE_FILE, &|| {
+            package::render_vtt(&events, &sv, &secrets)
+        });
+        for (name, text) in [
+            (TRACE_FILE, trace_text),
+            (MARKDOWN_FILE, md),
+            (SUBTITLE_FILE, vtt),
+            (ANALYZE_FILE, Some(analyze::TEMPLATE.to_string())),
+        ] {
+            let Some(text) = text else {
+                failures.push(format!("{name} 生成失败（内部错误），过程包缺少该文件"));
+                continue;
+            };
+            if let Err(e) = std::fs::write(dir.join(name), text) {
+                failures.push(format!("写入 {name} 失败：{e}"));
+            }
+        }
+        for f in &failures {
+            notices.push(format!("过程包不完整：{f}"));
+        }
+        manifest.notes.extend(failures);
+
+        // 6. manifest.json 最后原子写入（完整性标记）
+        let mut value = serde_json::to_value(&manifest).expect("Manifest 可序列化");
+        package::redact_value(&mut value, &sv, &secrets);
+        let text = serde_json::to_string_pretty(&value).expect("JSON 值可序列化");
+        if let Err(e) = write_atomic(&dir.join(MANIFEST_FILE), text.as_bytes()) {
+            notices.push(format!("写入 {MANIFEST_FILE} 失败，过程包不完整：{e}"));
+        }
+
+        // 7. 结束提示（D22）
+        let video_line = if video_present {
+            format!("视频 {VIDEO_FILE}")
+        } else {
+            format!(
+                "没有视频：{}",
+                removed_reason.map(removed_text).unwrap_or("未知原因")
+            )
+        };
+        let mut out = vec![format!("过程包：{rel}/（{video_line}）")];
+        out.extend(notices);
+        if !manifest.gaps.is_empty() {
+            out.push(format!(
+                "录屏缺口 {} 处（这些时段的步骤没有视频时间）：{}",
+                manifest.gaps.len(),
+                manifest
+                    .gaps
+                    .iter()
+                    .map(|g| g.reason.as_str())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ));
+        }
+        if !manifest.occlusions.is_empty() {
+            out.push(format!(
+                "录制期间 Chrome 窗口被遮挡或不在前台 {} 段，见 process.md「遮挡时段」",
+                manifest.occlusions.len()
+            ));
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manifest(
+        &self,
+        report: &RunReport,
+        masked: &RunReport,
+        run_passed: bool,
+        video_present: bool,
+        removed_reason: Option<RemovedReason>,
+        clocks: &[SegmentClock],
+        gaps: &[GapWall],
+        occlusions: &[OcclusionWall],
+        keyframes: ManifestKeyframes,
+    ) -> Manifest {
+        let meta = masked.meta.as_ref();
+        let video_file = video_present.then(|| VIDEO_FILE.to_string());
+        let segments = match (&self.segment, clocks.first()) {
+            (Some(seg), Some(c)) => vec![ManifestSegment {
+                index: c.index,
+                side: seg.side,
+                recorder: seg.recorder.clone(),
+                file: video_file.clone(),
+                start_ms: 0,
+                end_ms: seg.duration_ms,
+                anchor_wall_ms: seg.anchor_wall_ms,
+                fps: seg.params.fps,
+                width: seg.params.width,
+                height: seg.params.height,
+                encoder: seg.params.encoder.clone(),
+                capture: seg.params.capture.clone(),
+                alignment: seg.alignment.clone(),
+            }],
+            _ => vec![],
+        };
+        let duration_ms = if video_present {
+            mp4::duration_ms(&self.parts.video)
+                .ok()
+                .or(self.segment.as_ref().map(|s| s.duration_ms))
+        } else {
+            None
+        };
+        Manifest {
+            format: FORMAT.into(),
+            codebaby_version: env!("CARGO_PKG_VERSION").into(),
+            run: ManifestRun {
+                id: meta.map(|m| m.id.clone()).unwrap_or_default(),
+                env: meta.map(|m| m.env.clone()).unwrap_or_default(),
+                command: meta.map(|m| m.command.clone()).unwrap_or_default(),
+                source: meta.map(|m| m.source.clone()).unwrap_or_default(),
+                started_wall_ms: meta.map_or(0, |m| m.started_at_ms),
+                finished_wall_ms: meta.map_or(0, |m| m.finished_at_ms),
+                cancelled: meta.is_some_and(|m| m.cancelled),
+                git: meta.and_then(|m| m.git.as_ref()).map(|g| ManifestGit {
+                    commit: (!g.commit.is_empty()).then(|| g.commit.clone()),
+                    branch: (!g.branch.is_empty()).then(|| g.branch.clone()),
+                    dirty: Some(g.dirty),
+                }),
+            },
+            result: ManifestResult {
+                total: report.total,
+                passed: report.passed,
+                failed: report.failed,
+                skipped: report.skipped,
+                run_passed,
+            },
+            video: ManifestVideo {
+                mode: self.mode,
+                file: video_file,
+                removed_reason,
+                duration_ms,
+            },
+            segments,
+            gaps: package::gaps_to_manifest(gaps, clocks),
+            occlusions: package::occlusions_to_manifest(occlusions, clocks),
+            masks: package::masks_to_manifest(
+                &self.masks,
+                clocks,
+                &package::case_index_by_dir(masked),
+            ),
+            keyframes,
+            notes: self.notes.iter().map(|n| self.scrub(n)).collect(),
+            files: ManifestFiles {
+                trace: TRACE_FILE.into(),
+                markdown: MARKDOWN_FILE.into(),
+                subtitles: SUBTITLE_FILE.into(),
+                analyze: ANALYZE_FILE.into(),
+                keyframes_dir: KEYFRAME_DIR.into(),
+            },
+        }
+    }
+}
+
+fn removed_text(r: RemovedReason) -> &'static str {
+    match r {
+        RemovedReason::AllPassed => "mode=failed 且本次运行全部通过，视频已删除",
+        RemovedReason::MaskFailed => "打码失败，视频已删除",
+        RemovedReason::Incomplete => "录屏文件不完整，已删除",
+        RemovedReason::NotStarted => "录屏没能开始",
+        RemovedReason::NoWebCases => "本次运行没有 Web 用例，没有启动录屏",
+        RemovedReason::Interrupted => "运行被中断",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Protocol;
+    use crate::engine::ui::{StepRecord, UiEvidence, UiStepStatus};
+    use crate::report::RunMeta;
+    use crate::runner::{RequestSnapshot, ResponseSnapshot};
+    use jsonschema::JSONSchema;
+    use serde_json::Value;
+
+    const TRACE_SCHEMA: &str = include_str!("../../../../docs/schema/process-trace.schema.json");
+    const MANIFEST_SCHEMA: &str =
+        include_str!("../../../../docs/schema/process-manifest.schema.json");
+    /// 合成墙钟（早于真实时间：停止录制时以真实「现在」收口的区间都落在它之后）
+    const T0: u64 = 1_000_000_000_000;
+    const RUN: &str = ".codebaby/runs/r1";
+    const KEY_A: &str = ".codebaby/runs/r1/web-a";
+    const KEY_B: &str = ".codebaby/runs/r1/web-b";
+    const SECRET: &str = "S3cr3t-Value-xyz";
+    const TOKEN: &str = "tok-abcdefgh12345678";
+
+    fn compile(text: &str) -> JSONSchema {
+        let v: Value = serde_json::from_str(text).unwrap();
+        JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft7)
+            .compile(&v)
+            .unwrap()
+    }
+
+    fn assert_valid(schema: &JSONSchema, v: &Value, what: &str) {
+        if let Err(errs) = schema.validate(v) {
+            let msgs: Vec<String> = errs
+                .map(|e| format!("{} @ {}", e, e.instance_path))
+                .collect();
+            panic!("{what} 不符合 schema：{msgs:?}\n{v:#}");
+        }
+    }
+
+    /// 最小 MP4：ftyp + moov/mvhd（timescale 1000）+ 空 mdat，与 Task 4 假 ffmpeg 写出的布局相同
+    fn write_mp4(path: &Path, duration_ms: u32) {
+        let mut b: Vec<u8> = vec![];
+        let be = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        be(&mut b, 20);
+        b.extend_from_slice(b"ftypisom");
+        be(&mut b, 512);
+        b.extend_from_slice(b"isom");
+        be(&mut b, 116);
+        b.extend_from_slice(b"moov");
+        be(&mut b, 108);
+        b.extend_from_slice(b"mvhd");
+        for v in [0, 0, 0, 1000, duration_ms] {
+            be(&mut b, v);
+        }
+        b.extend_from_slice(&[0u8; 80]);
+        be(&mut b, 8);
+        b.extend_from_slice(b"mdat");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        alive: bool,
+        started: bool,
+        stopped: bool,
+        start_err: Option<String>,
+        marks: Vec<String>,
+    }
+
+    /// 假录制器：start 只记状态；stop 在原始录像位置写一个最小 MP4，零点固定为 T0
+    struct FakeRecorder {
+        st: Arc<Mutex<FakeState>>,
+        raw: PathBuf,
+        duration_ms: u32,
+        occlusions: Vec<OcclusionWall>,
+    }
+
+    impl Recorder for FakeRecorder {
+        fn side(&self) -> Side {
+            Side::Web
+        }
+        fn preflight(&mut self) -> Vec<String> {
+            vec![]
+        }
+        fn start(&mut self, _: &CaptureTarget) -> Result<()> {
+            let mut st = lock(&self.st);
+            if let Some(e) = &st.start_err {
+                bail!("{e}");
+            }
+            st.started = true;
+            st.alive = true;
+            Ok(())
+        }
+        fn mark(&mut self, mark: RecorderMark) {
+            lock(&self.st).marks.push(format!("{mark:?}"));
+        }
+        fn alive(&mut self) -> bool {
+            lock(&self.st).alive
+        }
+        fn stop(&mut self) -> Result<RecordedSegment> {
+            let mut st = lock(&self.st);
+            if st.stopped {
+                bail!("录制已停止");
+            }
+            st.stopped = true;
+            write_mp4(&self.raw, self.duration_ms);
+            Ok(RecordedSegment {
+                side: Side::Web,
+                recorder: RECORDER_NAME.into(),
+                raw_file: Some(self.raw.clone()),
+                duration_ms: self.duration_ms as u64,
+                anchor_wall_ms: T0,
+                alignment: SegmentAlignment {
+                    method: AlignmentMethod::StopMinusDuration,
+                    error_ms: Some(120),
+                },
+                params: SegmentParams {
+                    fps: 10,
+                    width: 1280,
+                    height: 900,
+                    encoder: "libx264".into(),
+                    capture: Some(SegmentCapture::ScreenWindow {
+                        screen: ScreenInfo {
+                            device_index: 1,
+                            name: "Capture screen 0".into(),
+                            scale: 2.0,
+                        },
+                        window_pt: PtRect {
+                            x: 0.0,
+                            y: 25.0,
+                            w: 1280.0,
+                            h: 900.0,
+                        },
+                        content_origin_pt: PointPt { x: 0.0, y: 125.0 },
+                        crop_px: PxRect {
+                            x: 0,
+                            y: 50,
+                            w: 2560,
+                            h: 1800,
+                        },
+                    }),
+                },
+                occlusions: self.occlusions.clone(),
+                masks: vec![],
+                gaps: vec![],
+                cases: Default::default(),
+            })
+        }
+    }
+
+    fn display() -> Option<DisplayInfo> {
+        Some(DisplayInfo {
+            bounds_pt: PtRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1512.0,
+                h: 982.0,
+            },
+            pixel_w: 3024,
+            pixel_h: 1964,
+        })
+    }
+
+    fn fit() -> WindowFit {
+        WindowFit {
+            window: WindowBounds {
+                left: 0,
+                top: 25,
+                width: 1280,
+                height: 900,
+            },
+            content_origin: (0.0, 125.0),
+            clamped: false,
+        }
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        st: Arc<Mutex<FakeState>>,
+        h: VideoHandle,
+        #[allow(dead_code)]
+        ffmpeg: Option<ffmpeg::fake::FakeFfmpeg>,
+    }
+
+    impl Fixture {
+        fn pkg(&self) -> PathBuf {
+            self.dir.path().join(RUN).join(PACKAGE_DIR)
+        }
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.pkg().join(name)).unwrap_or_default()
+        }
+        fn manifest(&self) -> Value {
+            serde_json::from_str(&self.read(MANIFEST_FILE)).expect("manifest.json")
+        }
+        fn trace(&self) -> Vec<Value> {
+            self.read(TRACE_FILE)
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    /// `ffmpeg_mode`：Task 4 假 ffmpeg 的模式（打码 / 抽帧用）；None = 没有后处理工具
+    fn fixture(mode: VideoMode, ffmpeg_mode: Option<&str>) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = ArtifactsDir {
+            root: dir.path().to_path_buf(),
+            dir: dir.path().join(RUN),
+        };
+        let st = Arc::new(Mutex::new(FakeState::default()));
+        let rec = FakeRecorder {
+            st: st.clone(),
+            raw: artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE),
+            duration_ms: 60_000,
+            occlusions: vec![OcclusionWall {
+                start_wall_ms: T0 + 1_100,
+                end_wall_ms: T0 + 1_400,
+                kind: OcclusionKind::Occluded,
+                by: vec!["终端".into()],
+            }],
+        };
+        let ff = ffmpeg_mode
+            .filter(|_| ffmpeg::fake::available())
+            .map(ffmpeg::fake::FakeFfmpeg::new);
+        let tools = ff.as_ref().map(|f| (f.path.clone(), Encoder::X264));
+        let h = VideoHandle::with_recorder(
+            mode,
+            VideoConfig {
+                mode,
+                ..Default::default()
+            },
+            artifacts,
+            Box::new(rec),
+            tools,
+            display,
+            vec![SECRET.to_string()],
+        );
+        Fixture {
+            dir,
+            st,
+            h,
+            ffmpeg: ff,
+        }
+    }
+
+    fn step(index: usize, action: &str, title: &str, at: u64, dur: u64) -> StepRecord {
+        StepRecord {
+            index,
+            action: action.into(),
+            title: title.into(),
+            status: UiStepStatus::Passed,
+            at_ms: at,
+            duration_ms: dur,
+            screenshot: None,
+            detail: None,
+            video_ms: None,
+        }
+    }
+
+    fn ui_result(
+        rel: &str,
+        protocol: Protocol,
+        key: &str,
+        steps: Vec<StepRecord>,
+        finished: u64,
+        dur: u64,
+    ) -> CaseResult {
+        let mut r = CaseResult::placeholder(rel, rel, None);
+        r.protocol = protocol;
+        r.method = "WEB".into();
+        r.finished_at_ms = finished;
+        r.duration_ms = dur;
+        r.response_snapshot = Some(ResponseSnapshot {
+            status: 200,
+            headers: vec![],
+            body: String::new(),
+            stderr: String::new(),
+            duration_ms: dur,
+            truncated: false,
+            size: 0,
+            protocol,
+            frames: vec![],
+            evidence: Some(UiEvidence {
+                dir: key.into(),
+                steps,
+                environment: vec![],
+                artifacts: vec![],
+            }),
+        });
+        r
+    }
+
+    /// Web A（有时钟、第 2 步填 secret）+ HTTP（secret 与凭据在请求体 / 响应体 / 头里）+ exec + Android（无时钟）
+    fn mixed_results() -> Vec<CaseResult> {
+        let web_a = ui_result(
+            "collections/web/a.json",
+            Protocol::Web,
+            KEY_A,
+            vec![
+                step(0, "open", "打开 http://127.0.0.1:9/login", 0, 500),
+                step(1, "click", "点击 按钮「登录」", 1_000, 200),
+                step(
+                    2,
+                    "fill",
+                    &format!("填写 密码 = {SECRET}，令牌 {TOKEN}"),
+                    2_000,
+                    300,
+                ),
+            ],
+            T0 + 6_100,
+            6_000,
+        );
+        let mut http = CaseResult::placeholder("collections/api/login.json", "登录接口", None);
+        http.method = "POST".into();
+        http.url = "http://127.0.0.1:9/login".into();
+        http.status = 200;
+        http.duration_ms = 40;
+        http.finished_at_ms = T0 + 7_000;
+        http.request = Some(RequestSnapshot {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9/login".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
+            body: format!(r#"{{"password":"{SECRET}"}}"#),
+            truncated: false,
+            cwd: String::new(),
+        });
+        http.response_snapshot = Some(ResponseSnapshot {
+            status: 200,
+            headers: vec![("X-Echo".into(), SECRET.into())],
+            body: format!(r#"{{"echo":"{SECRET}","token":"{TOKEN}"}}"#),
+            stderr: String::new(),
+            duration_ms: 40,
+            truncated: false,
+            size: 10,
+            protocol: Protocol::Http,
+            frames: vec![],
+            evidence: None,
+        });
+        let mut ex = CaseResult::placeholder("collections/ex/a.json", "脚本", None);
+        ex.protocol = Protocol::Exec;
+        ex.method = "EXEC".into();
+        ex.finished_at_ms = T0 + 7_500;
+        ex.duration_ms = 100;
+        let android = ui_result(
+            "collections/and/a.json",
+            Protocol::Android,
+            ".codebaby/runs/r1/and-a",
+            vec![
+                step(0, "open", "启动应用", 0, 50),
+                step(1, "tap", "点按 首页", 500, 50),
+            ],
+            T0 + 9_000,
+            900,
+        );
+        vec![web_a, http, ex, android]
+    }
+
+    fn report_of(results: &[CaseResult]) -> RunReport {
+        let meta = RunMeta {
+            id: "r1".into(),
+            source: "cli".into(),
+            command: format!("codebaby run --video -e {SECRET}"),
+            env: "dev".into(),
+            started_at_ms: T0,
+            finished_at_ms: T0 + 10_000,
+            ..Default::default()
+        };
+        RunReport::new(results, true, Some(meta))
+    }
+
+    /// 录制 Web A：开窗（启动录制）→ 进入步骤 → 第 2 步登记 secret → 结束
+    fn record_web_a(h: &VideoHandle) {
+        assert_eq!(
+            h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        h.case_begin(KEY_A, T0 + 1_000);
+        h.secret(
+            KEY_A,
+            2,
+            Rect {
+                x: 100.0,
+                y: 200.0,
+                w: 300.0,
+                h: 40.0,
+            },
+            T0 + 3_000,
+        );
+        h.case_end(KEY_A, T0 + 6_000);
+    }
+
+    fn finish(
+        f: &Fixture,
+        results: &mut [CaseResult],
+        run_passed: bool,
+        cancelled: bool,
+    ) -> Vec<String> {
+        f.h.stop_and_annotate(results);
+        let mut report = report_of(results);
+        report.meta.as_mut().unwrap().cancelled = cancelled;
+        f.h.write_package(&report, results, run_passed, cancelled)
+    }
+
+    /// 过程包不变式（规范定稿）：逐行 schema、seq、首行 run、video_ms 与 segment 同空同不空、
+    /// case 行 estimated ⇔ 没有时钟；manifest schema、video.file 与 removed_reason 恰有一个为 null、
+    /// not_frontmost / missing 的 by 为空；manifest 最后原子写入（不留临时文件）
+    fn assert_invariants(f: &Fixture, clocked: &[usize]) {
+        let ts = compile(TRACE_SCHEMA);
+        let trace = f.trace();
+        assert!(!trace.is_empty());
+        for (i, row) in trace.iter().enumerate() {
+            assert_valid(&ts, row, &format!("trace 第 {} 行", i + 1));
+            assert_eq!(row["seq"], i as u64);
+            assert_eq!(row["type"] == "run", i == 0, "只有首行是 run：{row}");
+            if i > 0 {
+                assert_eq!(row["video_ms"].is_null(), row["segment"].is_null(), "{row}");
+            }
+            if row["type"] == "case" {
+                let case = row["case"].as_u64().unwrap() as usize;
+                assert_eq!(row["estimated"], !clocked.contains(&case), "{row}");
+            }
+        }
+        assert_eq!(trace[0]["format"], FORMAT);
+        let m = f.manifest();
+        assert_valid(&compile(MANIFEST_SCHEMA), &m, "manifest");
+        assert_eq!(m["format"], FORMAT);
+        assert_ne!(
+            m["video"]["file"].is_null(),
+            m["video"]["removed_reason"].is_null(),
+            "video.file 与 removed_reason 恰有一个为 null：{}",
+            m["video"]
+        );
+        for o in m["occlusions"].as_array().unwrap() {
+            if o["kind"] != "occluded" {
+                assert_eq!(o["by"], serde_json::json!([]));
+            }
+        }
+        assert_eq!(
+            std::fs::read(f.pkg().join(ANALYZE_FILE)).unwrap(),
+            analyze::TEMPLATE.as_bytes()
+        );
+        for name in [TRACE_FILE, MARKDOWN_FILE, SUBTITLE_FILE, ANALYZE_FILE] {
+            assert!(f.pkg().join(name).is_file(), "缺 {name}");
+        }
+        assert!(f.pkg().join(KEYFRAME_DIR).is_dir());
+        let leftovers: Vec<String> = std::fs::read_dir(f.pkg())
+            .unwrap()
+            .chain(std::fs::read_dir(f.pkg().join(KEYFRAME_DIR)).unwrap())
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "残留临时文件 / 原始录像：{leftovers:?}"
+        );
+    }
+
+    fn trace_step(trace: &[Value], case: usize, step: usize) -> &Value {
+        trace
+            .iter()
+            .find(|r| r["type"] == "step" && r["case"] == case && r["step"] == step)
+            .unwrap_or_else(|| panic!("trace 里没有 case {case} step {step}"))
+    }
+
+    fn evidence(r: &CaseResult) -> &UiEvidence {
+        r.response_snapshot
+            .as_ref()
+            .unwrap()
+            .evidence
+            .as_ref()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_package_is_written_and_consistent() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        let notices = finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let pkg = f.pkg();
+        // 成片：打过码（假 ffmpeg 复制输入），可解析；原始录像已删
+        assert!(mp4::duration_ms(&pkg.join(VIDEO_FILE)).is_ok());
+        assert!(!pkg.join(RAW_FILE).exists());
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE);
+        assert_eq!(m["video"]["duration_ms"], 60_000);
+        assert_eq!(m["segments"][0]["anchor_wall_ms"], T0);
+        assert_eq!(m["segments"][0]["file"], VIDEO_FILE);
+        assert_eq!(m["result"]["run_passed"], true);
+        // 打码登记：第 0 个用例第 2 步，从该步开始前 300 ms 到用例结束后 300 ms
+        let masks = m["masks"].as_array().unwrap();
+        assert_eq!(masks.len(), 1, "{m:#}");
+        assert_eq!(
+            (masks[0]["case"].as_u64(), masks[0]["step"].as_u64()),
+            (Some(0), Some(2))
+        );
+        assert_eq!(masks[0]["start_ms"], 2_700);
+        assert_eq!(masks[0]["end_ms"], 6_300);
+        // D14 残余风险写进 notes
+        assert!(m["notes"].to_string().contains("视频里仍可能看见"), "{m:#}");
+        // 遮挡：段内区间与遮挡者
+        assert_eq!(m["occlusions"][0]["by"], serde_json::json!(["终端"]));
+
+        let trace = f.trace();
+        // AC7：StepRecord.video_ms 与 trace 的 video_ms 相等；同一用例内单调不减
+        let ev = evidence(&results[0]);
+        let mut last = 0;
+        for s in &ev.steps {
+            let row = trace_step(&trace, 0, s.index);
+            assert_eq!(row["video_ms"].as_u64(), s.video_ms, "{row}");
+            let v = s.video_ms.expect("录到的 Web 步骤有视频时间");
+            assert!(v >= last);
+            last = v;
+            assert_eq!(row["recorded"], true);
+            assert_eq!(row["estimated"], false);
+        }
+        assert_eq!(ev.steps[1].video_ms, Some(2_000));
+        assert_eq!(trace_step(&trace, 0, 2)["masked"], true);
+        // 遮挡区间 [1100, 1400] 只与第 0 步（[1000, 1500]）重叠
+        assert_eq!(trace_step(&trace, 0, 0)["occluded"], true);
+        assert_eq!(trace_step(&trace, 0, 1)["occluded"], false);
+        // AC9：非录屏端进时间轴、不录屏；API 类带请求与响应摘要
+        let case_row = |i: usize| {
+            trace
+                .iter()
+                .find(|r| r["type"] == "case" && r["case"] == i)
+                .unwrap()
+                .clone()
+        };
+        let http = case_row(1);
+        assert_eq!(
+            (http["side"].as_str(), http["recorded"].as_bool()),
+            (Some("http"), Some(false))
+        );
+        assert_eq!(http["request"]["method"], "POST");
+        assert_eq!(http["response"]["status"], 200);
+        assert_eq!(case_row(2)["side"], "exec");
+        assert!(case_row(2)["video_ms"].is_null());
+        let and = trace_step(&trace, 3, 1);
+        assert_eq!(
+            (and["side"].as_str(), and["recorded"].as_bool()),
+            (Some("android"), Some(false))
+        );
+        assert_eq!(and["estimated"], true);
+        assert!(f.read(MARKDOWN_FILE).contains("未录屏"));
+        // 关键帧：步骤帧（假 ffmpeg 出 3 张）+ 场景帧，文件都在、引用都指向真实文件
+        let kdir = pkg.join(KEYFRAME_DIR);
+        let files: Vec<String> = std::fs::read_dir(&kdir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            m["keyframes"]["count"].as_u64(),
+            Some(files.len() as u64),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|n| n.ends_with("-c0-s1-start.jpg")),
+            "{files:?}"
+        );
+        assert!(files.iter().any(|n| n.ends_with("-scene.jpg")), "{files:?}");
+        for row in &trace {
+            for k in row["keyframes"].as_array().into_iter().flatten() {
+                assert!(pkg.join(k.as_str().unwrap()).is_file(), "{k}");
+            }
+        }
+        for s in m["keyframes"]["scene"].as_array().unwrap() {
+            assert!(pkg.join(s["file"].as_str().unwrap()).is_file());
+        }
+        // VTT 只含录到的步骤
+        let vtt = f.read(SUBTITLE_FILE);
+        assert!(vtt.starts_with("WEBVTT"));
+        assert_eq!(vtt.matches(" --> ").count(), 3, "{vtt}");
+        // 结束提示（D22）
+        assert!(
+            notices[0].starts_with(&format!("过程包：{RUN}/process/")),
+            "{notices:?}"
+        );
+        assert!(notices.iter().any(|n| n.contains("遮挡")), "{notices:?}");
+        // 录制器收到用例起止与敏感区域打点
+        let marks = lock(&f.st).marks.clone();
+        assert_eq!(marks.len(), 3, "{marks:?}");
+        // 写完后不再登记为活动会话
+        let parts = f.h.parts();
+        assert!(!lock(&ACTIVE)
+            .iter()
+            .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&parts))));
+    }
+
+    /// R-214a 成对断言：secret 值与只出现在 Authorization 头里的凭据，经步骤标题、请求体、响应体、命令行带进来
+    #[cfg(unix)]
+    #[test]
+    fn secrets_never_reach_text_outputs() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        let notices = finish(&f, &mut results, true, false);
+        for name in [TRACE_FILE, MARKDOWN_FILE, SUBTITLE_FILE, MANIFEST_FILE] {
+            let text = f.read(name);
+            assert!(!text.is_empty(), "{name}");
+            assert!(!text.contains(SECRET), "{name} 含 secret 原文");
+            assert!(!text.contains(TOKEN), "{name} 含凭据原文");
+            assert!(
+                text.contains(crate::mask::MASK),
+                "{name} 没有 ****（夹具没把敏感值带到这个出口）"
+            );
+        }
+        // trace 里四个出口确实带过敏感值
+        let trace = f.trace();
+        let title = trace_step(&trace, 0, 2)["title"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(title.contains("****"), "{title}");
+        let http = trace
+            .iter()
+            .find(|r| r["type"] == "case" && r["case"] == 1)
+            .unwrap();
+        assert!(http["request"]["body"].as_str().unwrap().contains("****"));
+        assert!(http["response"]["body"].as_str().unwrap().contains("****"));
+        assert!(f.manifest()["run"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("****"));
+        let all = notices.join("\n");
+        assert!(!all.contains(SECRET) && !all.contains(TOKEN));
+    }
+
+    /// AC10(c)：打码那一遍失败 → 两个视频文件都不存在，removed_reason = mask_failed，并给出提示
+    #[cfg(unix)]
+    #[test]
+    fn mask_failure_deletes_every_video_file() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("mask_fail"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        let notices = finish(&f, &mut results, false, false);
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(!f.pkg().join(RAW_FILE).exists());
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "mask_failed");
+        assert!(m["video"]["file"].is_null());
+        assert!(m["segments"][0]["file"].is_null());
+        assert_eq!(m["keyframes"]["count"], 0);
+        assert!(
+            notices.iter().any(|n| n.contains("打码失败")),
+            "{notices:?}"
+        );
+        assert_invariants(&f, &[0]);
+    }
+
+    /// AC12：录制器在第 2 个 Web 用例前退出 → 缺口、之后的步骤 video_ms 为 null、结论不变
+    #[test]
+    fn recorder_death_becomes_a_gap_and_keeps_conclusions() {
+        let f = fixture(VideoMode::Always, None);
+        let mut results = mixed_results();
+        results.push(ui_result(
+            "collections/web/b.json",
+            Protocol::Web,
+            KEY_B,
+            vec![
+                step(0, "open", "打开退出页", 0, 400),
+                step(1, "click", "点击 退出", 1_000, 100),
+            ],
+            T0 + 13_000,
+            2_000,
+        ));
+        assert_eq!(
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        lock(&f.st).alive = false;
+        f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "B");
+        f.h.case_begin(KEY_B, T0 + 11_000);
+        f.h.case_end(KEY_B, T0 + 12_500);
+        let before: Vec<bool> = results.iter().map(|r| r.passed()).collect();
+        let notices = finish(&f, &mut results, true, false);
+        let after: Vec<bool> = results.iter().map(|r| r.passed()).collect();
+        assert_eq!(before, after, "录制缺口不改变用例结论");
+        assert_invariants(&f, &[0, 4]);
+        let m = f.manifest();
+        let gaps = m["gaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 1, "{m:#}");
+        assert_eq!(
+            gaps[0]["start_wall_ms"],
+            T0 + 6_000,
+            "从上次确认存活的时刻起"
+        );
+        assert_eq!(gaps[0]["segment"], 0);
+        assert_eq!(gaps[0]["video_start_ms"], 6_000);
+        assert!(gaps[0]["reason"].as_str().unwrap().contains("意外退出"));
+        let trace = f.trace();
+        for s in &evidence(&results[0]).steps {
+            assert!(s.video_ms.is_some());
+            assert_eq!(trace_step(&trace, 0, s.index)["recorded"], true);
+        }
+        for s in &evidence(&results[4]).steps {
+            assert_eq!(s.video_ms, None);
+            let row = trace_step(&trace, 4, s.index);
+            assert!(row["video_ms"].is_null() && row["segment"].is_null());
+            assert_eq!(row["recorded"], false);
+            assert_eq!(row["estimated"], false, "有时钟的用例墙钟仍精确");
+        }
+        assert!(
+            notices.iter().any(|n| n.contains("录屏缺口 1 处")),
+            "{notices:?}"
+        );
+        // 视频本身（缺口之前的部分）仍保留
+        assert_eq!(m["video"]["file"], VIDEO_FILE);
+        assert!(f.read(MARKDOWN_FILE).contains("录制缺口"));
+    }
+
+    /// ffmpeg 没能启动：不是失败，只是缺口（没有段）与提示
+    #[test]
+    fn start_failure_is_recorded_as_a_gap_without_segment() {
+        let f = fixture(VideoMode::Always, None);
+        lock(&f.st).start_err = Some("ffmpeg 10 秒内没有出第一帧：stderr 末尾".into());
+        let mut results = mixed_results();
+        let msg =
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A");
+        assert!(
+            msg.as_deref().is_some_and(|m| m.contains("录屏没能开始")),
+            "{msg:?}"
+        );
+        assert_eq!(f.h.idle_bounds(), None);
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.secret(KEY_A, 2, Rect::default(), T0 + 3_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let notices = finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "not_started");
+        assert!(m["segments"].as_array().unwrap().is_empty());
+        assert!(m["gaps"][0]["segment"].is_null());
+        assert!(
+            m["masks"].as_array().unwrap().is_empty(),
+            "没在录就不登记打码"
+        );
+        for s in &evidence(&results[0]).steps {
+            assert_eq!(s.video_ms, None);
+        }
+        assert!(
+            notices.iter().any(|n| n.contains("录屏没能开始")),
+            "{notices:?}"
+        );
+        assert!(!lock(&f.st).stopped, "没开始的录制器不需要停");
+    }
+
+    /// AC13：mode=failed 三种结论
+    #[cfg(unix)]
+    #[test]
+    fn failed_mode_keeps_video_only_for_failed_or_cancelled_runs() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let run = |run_passed: bool, cancelled: bool| {
+            let f = fixture(VideoMode::Failed, Some("normal"));
+            let mut results = mixed_results();
+            assert_eq!(
+                f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            f.h.case_end(KEY_A, T0 + 6_000);
+            finish(&f, &mut results, run_passed, cancelled);
+            assert_invariants(&f, &[0]);
+            f
+        };
+        // 全部通过：删视频、不抽关键帧，其余文件保留
+        let f = run(true, false);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "all_passed");
+        assert!(m["video"]["file"].is_null());
+        assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
+        assert_eq!(m["keyframes"]["count"], 0);
+        assert!(m["keyframes"]["skipped_reason"].is_string());
+        assert_eq!(
+            std::fs::read_dir(f.pkg().join(KEYFRAME_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        // 有失败：视频保留、抽关键帧
+        let f = run(false, false);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE);
+        assert!(m["keyframes"]["count"].as_u64().unwrap() > 0);
+        // 被取消：视频保留，不抽关键帧
+        let f = run(false, true);
+        let m = f.manifest();
+        assert_eq!(m["video"]["file"], VIDEO_FILE);
+        assert!(f.pkg().join(VIDEO_FILE).is_file());
+        assert_eq!(m["keyframes"]["count"], 0);
+        assert!(m["keyframes"]["skipped_reason"]
+            .as_str()
+            .unwrap()
+            .contains("取消"));
+    }
+
+    #[test]
+    fn run_without_web_cases_never_starts_recorder() {
+        let f = fixture(VideoMode::Always, None);
+        let mut results: Vec<CaseResult> = mixed_results().into_iter().skip(1).collect();
+        let notices = finish(&f, &mut results, true, false);
+        assert!(!lock(&f.st).started);
+        assert_invariants(&f, &[]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "no_web_cases");
+        assert!(m["segments"].as_array().unwrap().is_empty());
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(notices[0].contains("没有 Web 用例"), "{notices:?}");
+    }
+
+    /// 用例视口与项目视口不同、后来的窗口与录制区域不同、窗口被屏幕限制：只记 notes
+    #[test]
+    fn window_mismatches_are_noted() {
+        let f = fixture(VideoMode::Always, None);
+        let mut clamped = fit();
+        clamped.clamped = true;
+        assert_eq!(
+            f.h.window_ready(1, &clamped, (1280, 800), (800, 600), "A"),
+            None
+        );
+        assert_eq!(f.h.idle_bounds(), Some(fit().window));
+        let mut moved = fit();
+        moved.window.left = 40;
+        assert_eq!(
+            f.h.window_ready(1, &moved, (1280, 800), (1280, 800), "B"),
+            None
+        );
+        let mut results = vec![];
+        finish(&f, &mut results, false, false);
+        let notes = f.manifest()["notes"].to_string();
+        assert!(notes.contains("「A」的视口 800×600"), "{notes}");
+        assert!(notes.contains("被屏幕限制"), "{notes}");
+        assert!(
+            notes.contains("「B」的窗口（40,25 1280×900）与录制区域不同"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn geometry_detects_partial_crop() {
+        let d = display().unwrap();
+        let inside = PtRect {
+            x: 0.0,
+            y: 25.0,
+            w: 1280.0,
+            h: 900.0,
+        };
+        let (g, note) = geometry_for(inside, (0.0, 125.0), d, 1280).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(
+            g.crop_px,
+            PxRect {
+                x: 0,
+                y: 50,
+                w: 2560,
+                h: 1800
+            }
+        );
+        assert_eq!(g.out, screen::output_size(g.crop_px, 1280));
+        let partial = PtRect {
+            x: 1000.0,
+            ..inside
+        };
+        let (g, note) = geometry_for(partial, (0.0, 125.0), d, 1280).unwrap();
+        assert!(note.unwrap().contains("有一部分在主显示器"));
+        assert_eq!(g.crop_px.w, 1024);
+        let outside = PtRect {
+            x: 2000.0,
+            ..inside
+        };
+        assert!(geometry_for(outside, (0.0, 0.0), d, 1280).is_err());
+    }
+
+    /// AC14（会话侧）：中断收尾时登记过打码区域 → 删除原始录像；没有 → 改名为成片
+    #[test]
+    fn shutdown_deletes_unmasked_recording_when_masks_registered() {
+        let f = fixture(VideoMode::Always, None);
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.secret(
+            KEY_A,
+            2,
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 100.0,
+                h: 20.0,
+            },
+            T0 + 2_000,
+        );
+        let parts = f.h.parts();
+        assert!(lock(&ACTIVE)
+            .iter()
+            .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&parts))));
+        parts.shutdown();
+        assert!(lock(&f.st).stopped, "录制器已按停止顺序收尾");
+        assert!(
+            !f.pkg().join(RAW_FILE).exists(),
+            "来不及打码的原始录像必须删除"
+        );
+        assert!(!f.pkg().join(VIDEO_FILE).exists());
+        assert!(
+            !f.pkg().join(MANIFEST_FILE).exists(),
+            "中断收尾不写其他文件"
+        );
+        parts.shutdown(); // 幂等
+
+        let f = fixture(VideoMode::Always, None);
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.parts().shutdown();
+        assert!(!f.pkg().join(RAW_FILE).exists());
+        assert!(
+            mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok(),
+            "没有打码区域：完整视频保留"
+        );
+        // 之后主线程再收尾：录制器已停，不再重复停止，结论照常写包
+        let mut results = vec![];
+        finish(&f, &mut results, false, false);
+        assert!(f.pkg().join(MANIFEST_FILE).is_file());
+    }
+
+    /// 入口出错提前返回（会话被丢弃）时同样收尾，不留在录的录制器
+    #[test]
+    fn dropping_a_recording_session_stops_the_recorder() {
+        let f = fixture(VideoMode::Always, None);
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        let st = f.st.clone();
+        let pkg = f.pkg();
+        let dir = f.dir;
+        drop(f.h);
+        assert!(lock(&st).stopped);
+        assert!(pkg.join(VIDEO_FILE).is_file());
+        drop(dir);
+    }
+
+    /// 写包内部 panic（如 redact_events 不变式被破坏）：结论不变，manifest 仍写出并记 notes，提示里说明
+    #[test]
+    fn internal_panic_while_rendering_only_degrades_the_package() {
+        let f = fixture(VideoMode::Always, None);
+        f.h.0.lock().unwrap().inject_render_panic = true;
+        let mut results = mixed_results();
+        assert_eq!(
+            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.case_end(KEY_A, T0 + 6_000);
+        let notices = finish(&f, &mut results, true, false);
+        assert!(!f.pkg().join(TRACE_FILE).exists());
+        let m = f.manifest();
+        assert!(
+            m["notes"].to_string().contains("trace.jsonl 生成失败"),
+            "{m:#}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("过程包不完整")),
+            "{notices:?}"
+        );
+        assert!(f.pkg().join(ANALYZE_FILE).is_file());
+    }
+
+    // ───── WebRecorder + Task 4 假 ffmpeg ─────
+
+    #[cfg(unix)]
+    fn web_recorder(ff: &ffmpeg::fake::FakeFfmpeg, raw: &Path) -> WebRecorder {
+        let caps = ffmpeg::FfmpegCaps {
+            version: "ffmpeg version 8.1.1-fake".into(),
+            encoders: ffmpeg::parse_encoders(ffmpeg::fake::ENCODERS),
+            screens: ffmpeg::parse_avfoundation_devices(ffmpeg::fake::DEVICES)
+                .into_iter()
+                .filter(|(_, n)| n.starts_with("Capture screen"))
+                .collect(),
+        };
+        let facts = PreflightFacts {
+            is_macos: true,
+            remote_browser: false,
+            headed_config: None,
+            in_project: true,
+            fps: 5,
+            max_width: 1280,
+            ffmpeg: Ok(ff.path.clone()),
+            caps: Some(caps),
+            permission: Some(true),
+        };
+        let mut r = WebRecorder::new(
+            facts,
+            VideoConfig {
+                mode: VideoMode::Always,
+                fps: 5,
+                max_width: 1280,
+            },
+            raw.to_path_buf(),
+        );
+        r.display = display;
+        r.windows = Vec::new;
+        r.ready_timeout = std::time::Duration::from_millis(3_000);
+        r.stop_timeouts = (
+            std::time::Duration::from_millis(2_000),
+            std::time::Duration::from_millis(500),
+        );
+        r
+    }
+
+    #[cfg(unix)]
+    fn target() -> CaptureTarget {
+        CaptureTarget::Window {
+            pid: 1,
+            window_pt: PtRect {
+                x: 0.0,
+                y: 25.0,
+                w: 1280.0,
+                h: 900.0,
+            },
+            content_origin_pt: (0.0, 125.0),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_recorder_records_and_anchors_by_stop_minus_duration() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let ff = ffmpeg::fake::FakeFfmpeg::new("normal");
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(PACKAGE_DIR).join(RAW_FILE);
+        let mut r = web_recorder(&ff, &raw);
+        assert!(r.preflight().is_empty());
+        r.start(&target()).unwrap();
+        let argv = ff.argv();
+        assert!(
+            argv.contains(&"1:none".to_string()),
+            "设备编号取 -list_devices 的序号：{argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .any(|a| a.starts_with("crop=2560:1800:0:50,scale=1280:900")),
+            "{argv:?}"
+        );
+        assert_eq!(argv.last(), Some(&raw.to_string_lossy().into_owned()));
+        assert!(r.alive());
+        r.mark(RecorderMark::CaseBegin {
+            key: "k".into(),
+            wall_ms: 0,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let before_stop = ffmpeg::now_wall_ms();
+        let seg = r.stop().unwrap();
+        ff.assert_reaped();
+        assert_eq!(seg.raw_file.as_deref(), Some(raw.as_path()));
+        assert_eq!(mp4::duration_ms(&raw).unwrap(), seg.duration_ms);
+        assert!(seg.duration_ms > 0);
+        assert!(seg.anchor_wall_ms + seg.duration_ms >= before_stop.saturating_sub(5));
+        assert!(seg.anchor_wall_ms + seg.duration_ms <= ffmpeg::now_wall_ms());
+        assert!(
+            seg.alignment.error_ms.is_some_and(|e| e >= 200),
+            "误差至少一帧：{:?}",
+            seg.alignment
+        );
+        assert!(seg.gaps.is_empty());
+        assert_eq!(
+            (seg.params.width, seg.params.height, seg.params.fps),
+            (1280, 900, 5)
+        );
+        assert_eq!(seg.params.encoder, "h264_videotoolbox");
+        match seg.params.capture {
+            Some(SegmentCapture::ScreenWindow {
+                screen, crop_px, ..
+            }) => {
+                assert_eq!((screen.device_index, screen.scale), (1, 2.0));
+                assert_eq!(
+                    crop_px,
+                    PxRect {
+                        x: 0,
+                        y: 50,
+                        w: 2560,
+                        h: 1800
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // 采样器在用例进行中工作：窗口列表为空 → 找不到 Chrome 窗口
+        assert!(seg
+            .occlusions
+            .iter()
+            .any(|o| o.kind == OcclusionKind::Missing));
+        assert!(r.stop().is_err(), "只停一次");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_recorder_death_and_start_timeout() {
+        if !ffmpeg::fake::available() {
+            return;
+        }
+        let ff = ffmpeg::fake::FakeFfmpeg::new("die_after_ready");
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(RAW_FILE);
+        let mut r = web_recorder(&ff, &raw);
+        r.start(&target()).unwrap();
+        let t = std::time::Instant::now();
+        while r.alive() {
+            assert!(t.elapsed().as_secs() < 5, "假 ffmpeg 应在就绪后退出");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let e = r.stop().unwrap_err().to_string();
+        assert!(
+            e.contains("中途退出") && e.contains("fake: encoder crashed"),
+            "{e}"
+        );
+        assert!(!raw.exists(), "不完整的录像删除");
+        ff.assert_reaped();
+
+        let ff = ffmpeg::fake::FakeFfmpeg::new("never_ready");
+        let mut r = web_recorder(&ff, &raw);
+        r.ready_timeout = std::time::Duration::from_millis(300);
+        let e = r.start(&target()).unwrap_err().to_string();
+        assert!(e.contains("没有出第一帧") || e.contains("退出"), "{e}");
+        assert!(!raw.exists(), "启动失败不留半成品");
+        // 就绪超时后的强杀回收由 Task 4 的 never_ready_times_out_and_reaps 覆盖
+    }
+
+    #[test]
+    fn prepare_off_does_nothing_and_problems_block_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = ArtifactsDir {
+            root: dir.path().to_path_buf(),
+            dir: dir.path().join(RUN),
+        };
+        preflight::GATHER_CALLS.with(|c| c.set(0));
+        let h = VideoHandle::prepare(VideoMode::Off, None, None, Some(&artifacts), &[]).unwrap();
+        assert!(h.is_none());
+        assert_eq!(preflight::GATHER_CALLS.with(|c| c.get()), 0);
+        let mut p = Project::default();
+        p.web.headed = Some(false);
+        let e = VideoHandle::prepare(
+            VideoMode::Always,
+            Some(&p),
+            Some(dir.path()),
+            Some(&artifacts),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.starts_with("无法录屏，运行未开始：\n- "), "{e}");
+        assert!(e.contains("web.headed 为 false"), "{e}");
+        assert!(e.ends_with("不想录屏可加 --video=off）"), "{e}");
+        assert!(!dir.path().join(RUN).exists(), "检查不通过时不建任何目录");
+    }
+}
