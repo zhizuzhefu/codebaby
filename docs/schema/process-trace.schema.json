@@ -30,7 +30,6 @@
   "oneOf": [
     {
       "type": "object",
-      "additionalProperties": false,
       "description": "运行头：整个运行的元信息",
       "required": [
         "type",
@@ -96,7 +95,6 @@
     },
     {
       "type": "object",
-      "additionalProperties": false,
       "description": "用例行",
       "required": [
         "type",
@@ -193,7 +191,6 @@
             },
             {
               "type": "object",
-              "additionalProperties": false,
               "description": "请求摘要；整个对象为 null 表示该用例没有请求",
               "required": [
                 "method",
@@ -233,7 +230,6 @@
             },
             {
               "type": "object",
-              "additionalProperties": false,
               "description": "响应摘要；整个对象为 null 表示该用例没有响应",
               "required": [
                 "status",
@@ -274,7 +270,6 @@
     },
     {
       "type": "object",
-      "additionalProperties": false,
       "description": "步骤行",
       "required": [
         "type",

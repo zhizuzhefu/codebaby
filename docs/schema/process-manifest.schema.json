@@ -20,7 +20,6 @@
     },
     "px_rect": {
       "type": "object",
-      "additionalProperties": false,
       "description": "像素矩形（左上原点）",
       "required": [
         "x",
@@ -53,7 +52,6 @@
     }
   },
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "format",
     "codebaby_version",
@@ -79,7 +77,6 @@
     },
     "run": {
       "type": "object",
-      "additionalProperties": false,
       "description": "运行元信息",
       "required": [
         "id",
@@ -129,7 +126,6 @@
             },
             {
               "type": "object",
-              "additionalProperties": false,
               "description": "git 信息",
               "required": [
                 "commit",
@@ -167,7 +163,6 @@
     },
     "result": {
       "type": "object",
-      "additionalProperties": false,
       "description": "运行结果汇总",
       "required": [
         "total",
@@ -205,7 +200,6 @@
     },
     "video": {
       "type": "object",
-      "additionalProperties": false,
       "description": "视频概况",
       "required": [
         "mode",
@@ -255,7 +249,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "description": "一段连续视频（第一期只有一段 web）",
         "required": [
           "index",
@@ -336,7 +329,6 @@
               },
               {
                 "type": "object",
-                "additionalProperties": false,
                 "description": "本机屏幕窗口录制的几何",
                 "required": [
                   "kind",
@@ -352,7 +344,6 @@
                   },
                   "screen": {
                     "type": "object",
-                    "additionalProperties": false,
                     "description": "屏幕设备",
                     "required": [
                       "device_index",
@@ -377,7 +368,6 @@
                   },
                   "window_pt": {
                     "type": "object",
-                    "additionalProperties": false,
                     "description": "屏幕点矩形（左上原点）",
                     "required": [
                       "x",
@@ -406,7 +396,6 @@
                   },
                   "content_origin_pt": {
                     "type": "object",
-                    "additionalProperties": false,
                     "description": "屏幕点坐标",
                     "required": [
                       "x",
@@ -451,7 +440,6 @@
           },
           "alignment": {
             "type": "object",
-            "additionalProperties": false,
             "description": "该段的时间对齐信息",
             "required": [
               "method",
@@ -483,7 +471,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "description": "录制缺口",
         "required": [
           "segment",
@@ -540,7 +527,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "description": "遮挡区间",
         "required": [
           "segment",
@@ -588,7 +574,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "description": "打码区域",
         "required": [
           "segment",
@@ -633,7 +618,6 @@
     },
     "keyframes": {
       "type": "object",
-      "additionalProperties": false,
       "description": "关键帧概况",
       "required": [
         "count",
@@ -673,7 +657,6 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "description": "场景帧",
             "required": [
               "video_ms",
@@ -704,7 +687,6 @@
     },
     "files": {
       "type": "object",
-      "additionalProperties": false,
       "description": "过程包内的文件名",
       "required": [
         "trace",

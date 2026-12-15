@@ -241,8 +241,8 @@ fn trace_schema_rejects_bad_rows() {
     v.as_object_mut().unwrap().remove("format");
     assert!(!schema.is_valid(&v), "缺 format 的 run 必须失败");
     let mut v = serde_json::to_value(&sample_trace()[3]).unwrap();
-    v["extra"] = Value::Bool(true);
-    assert!(!schema.is_valid(&v), "未知字段必须失败");
+    v.as_object_mut().unwrap().remove("keyframes");
+    assert!(!schema.is_valid(&v), "缺必填字段必须失败");
     let mut v = serde_json::to_value(&sample_trace()[0]).unwrap();
     v["format"] = Value::String("codebaby.process/2".into());
     assert!(!schema.is_valid(&v), "版本不符必须失败");
@@ -265,13 +265,13 @@ fn manifest_matches_the_schema() {
     let v2 = serde_json::to_value(&m2).unwrap();
     assert_eq!(v2["video"]["removed_reason"], "all_passed");
     assert!(schema.is_valid(&v2));
-    // 反例：缺 format、未知字段
+    // 反例：缺 format、缺必填字段
     let mut bad = v.clone();
     bad.as_object_mut().unwrap().remove("format");
     assert!(!schema.is_valid(&bad), "缺 format 必须失败");
     let mut bad = v;
-    bad["video"]["extra"] = Value::Null;
-    assert!(!schema.is_valid(&bad));
+    bad["video"].as_object_mut().unwrap().remove("mode");
+    assert!(!schema.is_valid(&bad), "缺必填字段必须失败");
 }
 
 #[test]
@@ -561,9 +561,6 @@ fn every_manifest_enum_value_and_nullable_branch_validates() {
         .unwrap()
         .remove("crop_px");
     assert!(!schema.is_valid(&bad), "screen_window 缺 crop_px 必须失败");
-    let mut bad = v;
-    bad["alignment"] = Value::Null;
-    assert!(!schema.is_valid(&bad), "顶层 alignment 已删除");
 }
 
 /// 契约 schema 每个字段都必须有 description（guide 的字段参考不遍历 oneOf / anyOf，这里自己走）
@@ -687,4 +684,129 @@ fn producer_samples_never_contain_unknown_values() {
     ] {
         assert_ne!(Side::from(p), Side::Unknown);
     }
+}
+
+/// 同主版本新增的可选字段：schema 放行，Rust 读侧忽略（面向读方、向前兼容）
+#[test]
+fn unknown_fields_pass_schema_and_deserialize() {
+    let schema = compile(MANIFEST_SCHEMA);
+    let mut v = serde_json::to_value(sample_manifest()).unwrap();
+    v["future"] = 1.into();
+    v["run"]["future"] = "x".into();
+    v["segments"][0]["future"] = true.into();
+    v["segments"][0]["capture"]["display_id"] = 7.into();
+    v["segments"][0]["alignment"]["future"] = Value::Null;
+    v["keyframes"]["scene"][0]["future"] = 1.into();
+    assert_valid(&schema, &v);
+    let m: Manifest = serde_json::from_value(v).unwrap();
+    assert_eq!(m, sample_manifest());
+
+    let trace = compile(TRACE_SCHEMA);
+    for e in sample_trace() {
+        let mut v = serde_json::to_value(&e).unwrap();
+        v["future"] = "x".into();
+        assert_valid(&trace, &v);
+        assert_eq!(serde_json::from_value::<TraceEvent>(v).unwrap(), e);
+    }
+    // 嵌套对象里的未知字段
+    let mut v = serde_json::to_value(&sample_trace()[1]).unwrap();
+    v["request"]["future"] = 1.into();
+    v["response"]["future"] = 1.into();
+    assert_valid(&trace, &v);
+    assert!(serde_json::from_value::<TraceEvent>(v).is_ok());
+}
+
+/// 防漂移：schema 里每个对象的 properties 键集合 == Rust 序列化该类型时输出的键集合。
+/// Rust 侧没有 skip_serializing_if，可空字段总是输出 null，所以样例里的键就是全量键。
+#[test]
+fn schema_properties_equal_rust_serialized_keys() {
+    use std::collections::BTreeSet;
+    fn resolve<'a>(root: &'a Value, n: &'a Value) -> &'a Value {
+        match n.get("$ref").and_then(Value::as_str) {
+            Some(r) => root.pointer(r.trim_start_matches('#')).unwrap(),
+            None => n,
+        }
+    }
+    fn walk(root: &Value, node: &Value, val: &Value, path: &str, seen: &mut usize) {
+        let node = resolve(root, node);
+        if val.is_null() {
+            return;
+        }
+        if let (Some(props), Some(obj)) = (
+            node.get("properties").and_then(Value::as_object),
+            val.as_object(),
+        ) {
+            let want: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+            let got: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            assert_eq!(
+                want, got,
+                "{path}：schema properties 与 Rust 输出的键不一致"
+            );
+            *seen += 1;
+            for (k, sub) in props {
+                walk(root, sub, &obj[k], &format!("{path}.{k}"), seen);
+            }
+        }
+        if let (Some(items), Some(arr)) = (node.get("items"), val.as_array()) {
+            let scalar = resolve(root, items).get("type").and_then(Value::as_str) == Some("string");
+            assert!(
+                scalar || !arr.is_empty(),
+                "{path}：样例数组为空，无法比对元素键"
+            );
+            for (i, el) in arr.iter().enumerate() {
+                walk(root, items, el, &format!("{path}[{i}]"), seen);
+            }
+        }
+        for key in ["oneOf", "anyOf"] {
+            let Some(branches) = node.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            let mut hit = 0;
+            for (i, b) in branches.iter().enumerate() {
+                let b = resolve(root, b);
+                let Some(props) = b.get("properties") else {
+                    continue;
+                };
+                // 用判别字段（const）选分支；没有 const 的「未知分支」只做占位，不比对
+                let disc = ["type", "kind"]
+                    .into_iter()
+                    .find_map(|d| props.get(d).and_then(|p| p.get("const")).map(|c| (d, c)));
+                match disc {
+                    Some((d, c)) if val.get(d) == Some(c) => {
+                        hit += 1;
+                        walk(root, b, val, &format!("{path}.{key}[{i}]"), seen);
+                    }
+                    Some(_) => {}
+                    None if props.get("kind").is_some() => {}
+                    None => {
+                        hit += 1;
+                        walk(root, b, val, &format!("{path}.{key}[{i}]"), seen);
+                    }
+                }
+            }
+            assert!(hit >= 1, "{path}：{key} 没有分支对应样例 {val}");
+        }
+    }
+    let manifest: Value = serde_json::from_str(MANIFEST_SCHEMA).unwrap();
+    let mut seen = 0;
+    walk(
+        &manifest,
+        &manifest,
+        &serde_json::to_value(sample_manifest()).unwrap(),
+        "manifest",
+        &mut seen,
+    );
+    assert!(seen >= 18, "manifest 只比对了 {seen} 个对象");
+    let trace: Value = serde_json::from_str(TRACE_SCHEMA).unwrap();
+    let mut seen = 0;
+    for e in sample_trace() {
+        walk(
+            &trace,
+            &trace,
+            &serde_json::to_value(&e).unwrap(),
+            "trace",
+            &mut seen,
+        );
+    }
+    assert!(seen >= 5, "trace 只比对了 {seen} 个对象");
 }
