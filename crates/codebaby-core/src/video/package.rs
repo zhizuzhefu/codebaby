@@ -212,7 +212,8 @@ pub fn build_trace(input: &TraceInput) -> Vec<TraceEvent> {
             status: case_status(c),
             wall_ms: case_wall,
             duration_ms: c.duration_ms,
-            estimated: false,
+            // 不变式：用例行 estimated = true 当且仅当该用例没有登记录制时钟
+            estimated: evidence.is_none_or(|ev| !input.clocks.contains_key(&ev.dir)),
             video_ms,
             segment,
             detail: case_detail(c).map(|d| rd(&d)),
@@ -1075,7 +1076,12 @@ pub fn occlusions_to_manifest(
                 start_ms,
                 end_ms,
                 kind: o.kind,
-                by: o.by.clone(),
+                // 不变式：只有 occluded 记遮挡者，not_frontmost / missing 的 by 为 []
+                by: if o.kind == OcclusionKind::Occluded {
+                    o.by.clone()
+                } else {
+                    vec![]
+                },
             })
         })
         .collect()
@@ -2554,6 +2560,102 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), plan.len());
+    }
+
+    // ───── 过程包不变式（规范定稿，产出 MUST 满足） ─────
+
+    #[test]
+    fn trace_invariants_video_ms_segment_and_case_estimated() {
+        let r = mixed_report();
+        let gap = GapWall {
+            start_wall_ms: 17_500,
+            end_wall_ms: 18_500,
+            reason: "x".into(),
+        };
+        let ev = trace_with(&r, &[gap], &[], &[]);
+        let mut with_video = 0;
+        let mut without = 0;
+        for e in &ev {
+            let (video_ms, segment) = match e {
+                TraceEvent::Case {
+                    video_ms, segment, ..
+                }
+                | TraceEvent::Step {
+                    video_ms, segment, ..
+                } => (video_ms, segment),
+                TraceEvent::Run { .. } => continue,
+            };
+            // video_ms 与 segment 同为 null 或同不为 null
+            assert_eq!(video_ms.is_some(), segment.is_some(), "{e:?}");
+            if video_ms.is_some() {
+                with_video += 1;
+            } else {
+                without += 1;
+            }
+        }
+        // 两种情形都真实出现过（否则上面的断言空转）
+        assert!(with_video > 0 && without > 0, "{with_video} {without}");
+
+        // case 行 estimated = true 当且仅当没有登记时钟
+        let clocks = clocks();
+        for e in &ev {
+            if let TraceEvent::Case {
+                case, estimated, ..
+            } = e
+            {
+                let dir = r.results[*case]
+                    .response
+                    .as_ref()
+                    .and_then(|x| x.evidence.as_ref())
+                    .map(|x| x.dir.clone());
+                let has_clock = dir.is_some_and(|d| clocks.contains_key(&d));
+                assert_eq!(*estimated, !has_clock, "case {case}");
+            }
+        }
+        // 肯定与否定各至少一例：登记了时钟的 web-a 为 false，其余（http / exec / 无时钟）为 true
+        let est = |idx: usize| {
+            ev.iter()
+                .find_map(|e| match e {
+                    TraceEvent::Case {
+                        case, estimated, ..
+                    } if *case == idx => Some(*estimated),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(!est(1));
+        assert!(est(0) && est(2) && est(3) && est(4));
+    }
+
+    #[test]
+    fn occlusion_by_is_empty_unless_occluded() {
+        let segs = [seg()];
+        let occ = occlusions_to_manifest(
+            &[
+                OcclusionWall {
+                    start_wall_ms: 15_000,
+                    end_wall_ms: 15_100,
+                    kind: OcclusionKind::Occluded,
+                    by: vec!["App".into()],
+                },
+                OcclusionWall {
+                    start_wall_ms: 16_000,
+                    end_wall_ms: 16_100,
+                    kind: OcclusionKind::NotFrontmost,
+                    by: vec!["App".into()],
+                },
+                OcclusionWall {
+                    start_wall_ms: 17_000,
+                    end_wall_ms: 17_100,
+                    kind: OcclusionKind::Missing,
+                    by: vec!["App".into()],
+                },
+            ],
+            &segs,
+        );
+        assert_eq!(occ.len(), 3);
+        assert_eq!(occ[0].by, vec!["App".to_string()]); // 肯定：occluded 保留遮挡者
+        assert!(occ[1].by.is_empty() && occ[2].by.is_empty());
     }
 
     // ───── 区间换算 ─────
