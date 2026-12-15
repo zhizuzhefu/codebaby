@@ -197,6 +197,9 @@ pub struct StepRecord {
     /// 失败原因 / 补充说明（选中的选项、捕获的值、被遮挡…）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 录屏视频里的时间（毫秒）；没录到 / 未开启录屏时缺省
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_ms: Option<u64>,
 }
 
 /// 附件：失败现场的页面结构、控制台、网络、logcat…
@@ -752,5 +755,22 @@ mod tests {
             "整段相等不应命中，用来证明本函数不读 exact"
         );
         assert_eq!(minimal_containers(&nodes, "week", None).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn step_record_video_ms_is_optional_on_the_wire() {
+        let old =
+            r#"{"index":1,"action":"click","title":"t","status":"passed","atMs":5,"durationMs":7}"#;
+        let rec: StepRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(rec.video_ms, None);
+        assert!(!serde_json::to_string(&rec).unwrap().contains("videoMs"));
+        let with = StepRecord {
+            video_ms: Some(1234),
+            ..rec
+        };
+        let text = serde_json::to_string(&with).unwrap();
+        assert!(text.contains(r#""videoMs":1234"#), "{text}");
+        let back: StepRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.video_ms, Some(1234));
     }
 }

@@ -37,5 +37,6 @@ pub mod validate;
 pub mod vars;
 pub mod varstore;
 pub mod verify;
+pub mod video;
 pub mod vnc;
 pub mod workflow;

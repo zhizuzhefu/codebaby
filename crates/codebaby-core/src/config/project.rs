@@ -39,6 +39,9 @@ pub struct Project {
     /// 远程桌面（VNC）：远端主机的地址、账号、键盘
     #[serde(default, skip_serializing_if = "is_default")]
     pub vnc: super::ui::VncConfig,
+    /// 真实录屏：模式、帧率、成片最大宽度（缺省关闭）
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub video: crate::video::VideoConfig,
     /// 屏幕文字识别（OCR）：识别语言
     #[serde(default, skip_serializing_if = "is_default")]
     pub ocr: super::ui::OcrConfig,
@@ -181,6 +184,7 @@ impl Default for Project {
             android: Default::default(),
             desktop: Default::default(),
             vnc: Default::default(),
+            video: Default::default(),
             ocr: Default::default(),
             notify: NotifyConfig::default(),
             proxy: None,
@@ -235,5 +239,31 @@ mod tests {
                 "应拒绝非法 remote 配置: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn project_video_defaults_roundtrip_and_strictness() {
+        use crate::video::{VideoMode, DEFAULT_FPS, DEFAULT_MAX_WIDTH};
+        let p: Project = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.video.mode, VideoMode::Off);
+        assert_eq!(p.video.fps, DEFAULT_FPS);
+        assert_eq!(p.video.max_width, DEFAULT_MAX_WIDTH);
+        // 缺省不写出 video
+        assert!(!serde_json::to_string(&p).unwrap().contains("video"));
+        let p: Project =
+            serde_json::from_str(r#"{"video":{"mode":"failed","fps":20,"maxWidth":800}}"#).unwrap();
+        assert_eq!(p.video.mode, VideoMode::Failed);
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(
+            text.contains(r#""video":{"mode":"failed","fps":20,"maxWidth":800}"#),
+            "{text}"
+        );
+        let back: Project = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.video, p.video);
+        // 只写 mode 时其余取缺省
+        let p: Project = serde_json::from_str(r#"{"video":{"mode":"always"}}"#).unwrap();
+        assert_eq!((p.video.fps, p.video.max_width), (10, 1280));
+        assert!(serde_json::from_str::<Project>(r#"{"video":{"mode":"on"}}"#).is_err());
+        assert!(serde_json::from_str::<Project>(r#"{"video":{"extra":1}}"#).is_err());
     }
 }

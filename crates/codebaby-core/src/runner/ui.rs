@@ -1194,6 +1194,7 @@ impl Runner {
             duration_ms: t_open,
             screenshot: shot,
             detail: None,
+            video_ms: None,
         };
         self.emit(RunEvent::Log {
             file: rel.clone(),
@@ -1328,6 +1329,7 @@ impl Runner {
                     duration_ms: lp.started.elapsed().as_millis() as u64,
                     screenshot: shot,
                     detail: None,
+                    video_ms: None,
                 };
                 self.emit_ui_step(&rel, &ev.dir, &rec);
                 ev.steps.push(rec);
@@ -2060,6 +2062,7 @@ impl Runner {
                 duration_ms: duration,
                 screenshot: shot,
                 detail,
+                video_ms: None,
             };
             // 循环里的步骤只写日志：实时面板每轮都追加会越跑越长；通知命令和失败照常推送
             if !in_loop || rec.action == "notify" || rec.status == UiStepStatus::Failed {
@@ -2081,6 +2084,7 @@ impl Runner {
                             duration_ms: lp.started.elapsed().as_millis() as u64,
                             screenshot: None,
                             detail: None,
+                            video_ms: None,
                         };
                         self.emit_ui_step(&rel, &ev.dir, &rec);
                         ev.steps.push(rec);
@@ -2118,6 +2122,7 @@ impl Runner {
                 duration_ms: 0,
                 screenshot: shot,
                 detail: None,
+                video_ms: None,
             };
             self.emit_ui_step(&rel, &ev.dir, &rec);
             ev.steps.push(rec);
@@ -2216,6 +2221,7 @@ impl Runner {
                     duration_ms: t0.elapsed().as_millis() as u64,
                     screenshot: None,
                     detail,
+                    video_ms: None,
                 };
                 self.emit_ui_step(&rel, &ev.dir, &rec);
                 ev.steps.push(rec);
@@ -2429,6 +2435,7 @@ mod tests {
             duration_ms: 0,
             screenshot: shot.map(String::from),
             detail: None,
+            video_ms: None,
         }
     }
 

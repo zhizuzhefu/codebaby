@@ -1,0 +1,610 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "codebaby_version",
+    "run",
+    "result",
+    "video",
+    "segments",
+    "alignment",
+    "gaps",
+    "occlusions",
+    "masks",
+    "keyframes",
+    "notes",
+    "files"
+  ],
+  "properties": {
+    "format": {
+      "const": "codebaby.process/1"
+    },
+    "codebaby_version": {
+      "type": "string"
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "env",
+        "command",
+        "source",
+        "started_wall_ms",
+        "finished_wall_ms",
+        "cancelled",
+        "git"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "env": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "started_wall_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "finished_wall_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "git": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "commit",
+                "branch",
+                "dirty"
+              ],
+              "properties": {
+                "commit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dirty": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "passed",
+        "failed",
+        "skipped",
+        "run_passed"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "run_passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "video": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "file",
+        "removed_reason",
+        "duration_ms"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "off",
+            "always",
+            "failed"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "removed_reason": {
+          "enum": [
+            "all_passed",
+            "mask_failed",
+            "incomplete",
+            "not_started",
+            "no_web_cases",
+            "interrupted",
+            null
+          ]
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "index",
+          "side",
+          "recorder",
+          "file",
+          "start_ms",
+          "end_ms",
+          "anchor_wall_ms",
+          "fps",
+          "width",
+          "height",
+          "encoder",
+          "screen",
+          "window_pt",
+          "content_origin_pt",
+          "crop_px"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "side": {
+            "enum": [
+              "web",
+              "android",
+              "desktop",
+              "vnc",
+              "http",
+              "grpc",
+              "ws",
+              "exec"
+            ]
+          },
+          "recorder": {
+            "type": "string"
+          },
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "anchor_wall_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fps": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "encoder": {
+            "type": "string"
+          },
+          "screen": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "device_index",
+              "name",
+              "scale"
+            ],
+            "properties": {
+              "device_index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "name": {
+                "type": "string"
+              },
+              "scale": {
+                "type": "number"
+              }
+            }
+          },
+          "window_pt": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x",
+              "y",
+              "w",
+              "h"
+            ],
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "w": {
+                "type": "number"
+              },
+              "h": {
+                "type": "number"
+              }
+            }
+          },
+          "content_origin_pt": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x",
+              "y"
+            ],
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            }
+          },
+          "crop_px": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x",
+              "y",
+              "w",
+              "h"
+            ],
+            "properties": {
+              "x": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "y": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "w": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "h": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "alignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "error_ms"
+      ],
+      "properties": {
+        "method": {
+          "const": "stop_minus_duration"
+        },
+        "error_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment",
+          "start_wall_ms",
+          "end_wall_ms",
+          "video_start_ms",
+          "video_end_ms",
+          "reason"
+        ],
+        "properties": {
+          "segment": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "start_wall_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_wall_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "video_start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "video_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "occlusions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment",
+          "start_ms",
+          "end_ms",
+          "kind",
+          "by"
+        ],
+        "properties": {
+          "segment": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "enum": [
+              "occluded",
+              "not_frontmost",
+              "missing"
+            ]
+          },
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "masks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment",
+          "case",
+          "step",
+          "start_ms",
+          "end_ms",
+          "rect_px"
+        ],
+        "properties": {
+          "segment": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "case": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rect_px": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x",
+              "y",
+              "w",
+              "h"
+            ],
+            "properties": {
+              "x": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "y": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "w": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "h": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "keyframes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "limit",
+        "scene_threshold",
+        "truncated",
+        "skipped_reason",
+        "scene"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scene_threshold": {
+          "type": "number"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "skipped_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scene": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "video_ms",
+              "file"
+            ],
+            "properties": {
+              "video_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "file": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trace",
+        "markdown",
+        "subtitles",
+        "analyze",
+        "keyframes_dir"
+      ],
+      "properties": {
+        "trace": {
+          "type": "string"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "subtitles": {
+          "type": "string"
+        },
+        "analyze": {
+          "type": "string"
+        },
+        "keyframes_dir": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "codebaby 过程包 manifest.json（codebaby.process/1）",
+  "description": "过程包清单：运行元信息、录制参数、段、对齐误差、缺口、遮挡、打码区域与关键帧。时间一律为整数毫秒。"
+}

@@ -293,6 +293,7 @@ mod tests {
                         duration_ms: 10,
                         screenshot: None,
                         detail: None,
+                        video_ms: None,
                     })
                     .collect(),
                 environment: vec![],

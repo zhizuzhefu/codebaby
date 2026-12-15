@@ -192,6 +192,29 @@
         }
       }
     },
+    "video": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "真实录屏：本机有界面的 Chrome 跑 Web 用例时由 ffmpeg 录屏并产出过程包（process/）；缺省关闭",
+      "properties": {
+        "mode": {
+          "enum": ["off", "always", "failed"],
+          "description": "录屏模式：off（缺省，不录）/ always（总是保留视频）/ failed（运行通过时删除视频）；命令行 --video 优先"
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "description": "帧率（1–60，缺省 10）"
+        },
+        "maxWidth": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 3840,
+          "description": "成片最大宽度（像素，320–3840，缺省 1280）；窗口更宽时等比缩小"
+        }
+      }
+    },
     "desktop": {
       "type": "object",
       "additionalProperties": false,

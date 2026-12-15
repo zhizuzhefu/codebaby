@@ -731,6 +731,7 @@ pub fn canonical_project_text(d: &serde_json::Value) -> String {
             "android",
             "desktop",
             "vnc",
+            "video",
             "workflows",
         ],
     );
@@ -1072,5 +1073,18 @@ mod tests {
         let cleaned: serde_json::Value =
             serde_json::from_str(&canonical_project_text(&empty_opt)).unwrap();
         assert_eq!(cleaned["remote"], json!({"address": "test-host"}));
+    }
+
+    /// video 排在 vnc 之后、workflows 之前
+    #[test]
+    fn project_video_key_goes_after_vnc() {
+        let d = json!({"workflows": {"w": {"steps": []}}, "video": {"mode": "always"}, "vnc": {"hosts": {"a": {"address": "127.0.0.1"}}}, "version": 1});
+        let v: serde_json::Value = serde_json::from_str(&canonical_project_text(&d)).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let pos = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert!(
+            pos("vnc") < pos("video") && pos("video") < pos("workflows"),
+            "{keys:?}"
+        );
     }
 }
