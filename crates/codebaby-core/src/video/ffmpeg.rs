@@ -132,14 +132,22 @@ fn run_capture(ffmpeg: &Path, args: &[&str], timeout: Duration) -> Result<String
     run_bounded(ffmpeg, &args, timeout, true, None).map(|(_, text)| text)
 }
 
-/// 子进程运行期间把 pid 登记在槽里，返回时（已回收）清零：中断收尾据此杀掉后处理子进程
+/// 子进程运行期间把 pid 登记在槽里：中断收尾据此杀掉后处理子进程。
+/// 槽非零即表示该 pid 尚未被回收（Task 8 N5）：`run_bounded` 回收后立即清零，不等读线程结束；
+/// Drop 只是兜底（例如 spawn 之后的 panic）
 struct PidSlot<'a>(Option<&'a AtomicI32>);
 
-impl Drop for PidSlot<'_> {
-    fn drop(&mut self) {
+impl PidSlot<'_> {
+    fn clear(&self) {
         if let Some(s) = self.0 {
             s.store(0, Ordering::SeqCst);
         }
+    }
+}
+
+impl Drop for PidSlot<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -164,7 +172,7 @@ fn run_bounded(
         .spawn()
         .with_context(|| format!("无法运行 ffmpeg：{}", ffmpeg.display()))?;
     // 声明在 child 之后：先于 child 析构，但所有返回路径在此之前都已 wait 回收
-    let _slot = PidSlot(pid_slot);
+    let slot = PidSlot(pid_slot);
     if let Some(s) = pid_slot {
         s.store(child.id() as i32, Ordering::SeqCst);
     }
@@ -183,16 +191,23 @@ fn run_bounded(
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(st)) => {
+                // 已回收：立即清零，读线程可能还要等管道 EOF（孙进程拖着）
+                slot.clear();
+                break st;
+            }
             Ok(None) => {}
             Err(e) => {
                 let _ = child.kill();
+                // 强杀之后、回收之前清零：此刻 pid 仍属于它，中断收尾不会再去杀
+                slot.clear();
                 let _ = child.wait();
                 return Err(e.into());
             }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
+            slot.clear();
             let _ = child.wait();
             let log = collect(readers);
             bail!(
@@ -1581,6 +1596,60 @@ frame=2 fps=0.0 size=N/A
             let e = run_to_completion(&f.path, &["-i".into(), "x".into(), "o".into()], SHORT);
             assert!(e.is_err());
             assert!(t.elapsed() < Duration::from_secs(3));
+        }
+
+        /// Task 8 N5：子进程一被回收，pid 槽就要清零。读线程要等管道 EOF 才结束（这里由后台进程拖住 stderr），
+        /// 槽若等到读线程结束才清零，期间被回收的 pid 可能被复用，中断收尾的 kill_post 会误杀无关进程
+        #[test]
+        fn pid_slot_clears_as_soon_as_child_is_reaped() {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::Arc;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ffmpeg");
+            // 后台 sleep 继承 stderr，主进程退出后管道仍开着 2 s
+            std::fs::write(&path, "#!/bin/sh\nsleep 2 >&2 &\nsleep 0.3\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let slot = Arc::new(AtomicI32::new(0));
+            let run = {
+                let (path, slot) = (path.clone(), slot.clone());
+                std::thread::spawn(move || {
+                    run_to_completion_log_tracked(&path, &[], Duration::from_secs(10), &slot)
+                })
+            };
+            let t = Instant::now();
+            let pid = loop {
+                let p = slot.load(Ordering::SeqCst);
+                if p > 0 {
+                    break p;
+                }
+                assert!(t.elapsed() < Duration::from_secs(5), "子进程没有登记 pid");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            // 等到子进程被回收（kill(pid, 0) 报 ESRCH；僵尸仍返回 0）
+            let reaped = || {
+                // SAFETY: 信号 0 只探测进程是否存在，不发信号
+                let r = unsafe { libc::kill(pid, 0) };
+                r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            };
+            let t = Instant::now();
+            while !reaped() {
+                assert!(t.elapsed() < Duration::from_secs(5), "子进程没有被回收");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let t = Instant::now();
+            while slot.load(Ordering::SeqCst) != 0 && t.elapsed() < Duration::from_millis(300) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                slot.load(Ordering::SeqCst),
+                0,
+                "子进程已被回收，槽里仍是它的 pid"
+            );
+            assert!(
+                !run.is_finished(),
+                "读线程还在等管道 EOF：这时 run 尚未返回"
+            );
+            run.join().unwrap().unwrap();
         }
 
         #[test]

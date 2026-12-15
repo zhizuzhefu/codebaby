@@ -439,12 +439,13 @@ impl Parts {
     /// 杀掉正在运行的后处理 ffmpeg，并等持有它的线程回收（槽清零，至多 2 s）；
     /// 否则进程退出后它会作为孤儿继续跑到输入结束
     fn kill_post(&self) {
+        // 杀前核对：槽非零才杀。槽非零即该 pid 尚未被回收（`ffmpeg::run_bounded` 回收后立即清零，Task 8 N5）
         let pid = self.post_pid.load(Ordering::SeqCst);
         if pid <= 0 {
             return;
         }
         #[cfg(unix)]
-        // SAFETY: kill(2) 只读整数参数；pid 来自仍未被回收的子进程（回收后槽才清零）
+        // SAFETY: kill(2) 只读整数参数；pid 来自仍未被回收的子进程（见上）
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
