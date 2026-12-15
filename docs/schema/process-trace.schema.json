@@ -5,7 +5,8 @@
   "description": "trace.jsonl 每行一个对象；type 取 run / case / step，首行且只有首行是 run，seq 从 0 递增且等于行号 − 1。时间一律为整数毫秒。",
   "definitions": {
     "side": {
-      "enum": [
+      "type": "string",
+      "examples": [
         "web",
         "android",
         "desktop",
@@ -15,7 +16,7 @@
         "ws",
         "exec"
       ],
-      "description": "事件所属的端（由用例协议映射）；以后可新增取值"
+      "description": "事件所属的端（由用例协议映射）。已知取值：web / android / desktop / vnc / http / grpc / ws / exec；以后可新增取值，消费者 MUST 忽略未知取值而不是报错"
     },
     "status": {
       "enum": [

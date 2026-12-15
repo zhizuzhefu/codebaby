@@ -5,7 +5,8 @@
   "description": "过程包清单：运行元信息、录制参数、段、缺口、遮挡、打码区域与关键帧。时间一律为整数毫秒；新增字段只增不改，枚举可新增取值。",
   "definitions": {
     "side": {
-      "enum": [
+      "type": "string",
+      "examples": [
         "web",
         "android",
         "desktop",
@@ -15,7 +16,7 @@
         "ws",
         "exec"
       ],
-      "description": "事件所属的端（由用例协议映射）；以后可新增取值"
+      "description": "事件所属的端（由用例协议映射）。已知取值：web / android / desktop / vnc / http / grpc / ws / exec；以后可新增取值，消费者 MUST 忽略未知取值而不是报错"
     },
     "px_rect": {
       "type": "object",
@@ -282,7 +283,10 @@
           },
           "recorder": {
             "type": "string",
-            "description": "录制器标识（如 ffmpeg-avfoundation）；以后可新增取值"
+            "examples": [
+              "ffmpeg-avfoundation"
+            ],
+            "description": "录制器标识。已知取值：ffmpeg-avfoundation；以后可新增取值，消费者 MUST 忽略未知取值"
           },
           "file": {
             "type": [
@@ -344,7 +348,7 @@
                 "properties": {
                   "kind": {
                     "const": "screen_window",
-                    "description": "几何类型：本机屏幕上的一个窗口；以后可新增取值，消费者忽略未知 kind"
+                    "description": "几何类型：本机屏幕上的一个窗口"
                   },
                   "screen": {
                     "type": "object",
@@ -423,9 +427,27 @@
                     "$ref": "#/definitions/px_rect"
                   }
                 }
+              },
+              {
+                "type": "object",
+                "description": "未知 kind 的几何（本版本之后新增）：只要求 kind 是字符串，其余字段不限制，消费者 MUST 忽略",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "not": {
+                      "enum": [
+                        "screen_window"
+                      ]
+                    },
+                    "description": "几何类型（未知取值）"
+                  }
+                }
               }
             ],
-            "description": "与录制方式相关的几何；该段没有对应几何时为 null"
+            "description": "与录制方式相关的几何，按 kind 区分；该段没有对应几何时为 null。已知 kind：screen_window；以后可新增 kind，消费者 MUST 忽略未知 kind 的几何而不是报错"
           },
           "alignment": {
             "type": "object",
@@ -437,10 +459,11 @@
             ],
             "properties": {
               "method": {
-                "enum": [
+                "type": "string",
+                "examples": [
                   "stop_minus_duration"
                 ],
-                "description": "对齐方法：stop_minus_duration = 发出停止指令的墙钟 − 成片时长；以后可新增取值"
+                "description": "对齐方法。已知取值：stop_minus_duration（零点 = 发出停止指令的墙钟 − 成片时长）；以后可新增取值，消费者 MUST 忽略未知取值"
               },
               "error_ms": {
                 "type": [

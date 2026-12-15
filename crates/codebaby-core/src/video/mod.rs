@@ -131,6 +131,9 @@ pub enum Side {
     Grpc,
     Ws,
     Exec,
+    /// 读侧：遇到本版本不认识的端时落到这里（消费者 MUST 忽略未知取值）；写侧永不产出
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<Protocol> for Side {
@@ -253,6 +256,9 @@ pub enum SegmentCapture {
         content_origin_pt: PointPt,
         crop_px: PxRect,
     },
+    /// 读侧：遇到本版本不认识的 `kind` 时落到这里（消费者 MUST 忽略未知取值）；写侧永不产出
+    #[serde(other)]
+    Unknown,
 }
 
 /// 一段录制的参数（manifest `segments[]` 的录制部分）
@@ -273,6 +279,9 @@ pub struct SegmentParams {
 pub enum AlignmentMethod {
     /// 零点 = 发出停止指令的墙钟 − 成片时长
     StopMinusDuration,
+    /// 读侧：遇到本版本不认识的方法时落到这里（消费者 MUST 忽略未知取值）；写侧永不产出
+    #[serde(other)]
+    Unknown,
 }
 
 /// 遮挡种类
@@ -328,7 +337,8 @@ pub struct RecordedSegment {
     pub raw_file: Option<PathBuf>,
     pub duration_ms: u64,
     pub anchor_wall_ms: u64,
-    pub alignment_error_ms: Option<u64>,
+    /// 该段的对齐方法与误差；不同录制器可以报告各自的方法
+    pub alignment: SegmentAlignment,
     pub params: SegmentParams,
     pub occlusions: Vec<OcclusionWall>,
     pub masks: Vec<MaskWall>,

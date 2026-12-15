@@ -343,6 +343,8 @@ fn all_sides() -> Vec<Side> {
             | Side::Grpc
             | Side::Ws
             | Side::Exec => {}
+            // 读侧兜底变体：写侧永不产出，不进「全量已知取值」列表
+            Side::Unknown => unreachable!(),
         }
     }
     all
@@ -552,9 +554,13 @@ fn every_manifest_enum_value_and_nullable_branch_validates() {
         v["segments"][0]["alignment"]["method"],
         "stop_minus_duration"
     );
+    // 已知 kind 缺字段仍然失败（未知 kind 分支不能吞掉它）
     let mut bad = v.clone();
-    bad["segments"][0]["capture"]["kind"] = "device".into();
-    assert!(!schema.is_valid(&bad), "未知 kind 在 v1 schema 里被拒绝");
+    bad["segments"][0]["capture"]
+        .as_object_mut()
+        .unwrap()
+        .remove("crop_px");
+    assert!(!schema.is_valid(&bad), "screen_window 缺 crop_px 必须失败");
     let mut bad = v;
     bad["alignment"] = Value::Null;
     assert!(!schema.is_valid(&bad), "顶层 alignment 已删除");
@@ -624,4 +630,61 @@ fn pt_rect_finiteness() {
         ..ok
     }
     .is_finite());
+}
+
+/// 契约的开放枚举：同主版本后续新增的取值必须能过 v1 schema，Rust 读侧落到 Unknown，不报错
+#[test]
+fn unknown_enum_values_pass_schema_and_deserialize_to_unknown() {
+    let schema = compile(MANIFEST_SCHEMA);
+    let mut v = serde_json::to_value(sample_manifest()).unwrap();
+    v["segments"][0]["side"] = "tablet".into();
+    v["segments"][0]["recorder"] = "scrcpy".into();
+    v["segments"][0]["alignment"]["method"] = "frame_marker".into();
+    v["segments"][0]["capture"] = serde_json::json!({"kind": "device", "serial": "x", "w": 1080});
+    assert_valid(&schema, &v);
+    let m: Manifest = serde_json::from_value(v).unwrap();
+    let seg = &m.segments[0];
+    assert_eq!(seg.side, Side::Unknown);
+    assert_eq!(seg.recorder, "scrcpy");
+    assert_eq!(seg.alignment.method, AlignmentMethod::Unknown);
+    assert_eq!(seg.capture, Some(SegmentCapture::Unknown));
+
+    let trace = compile(TRACE_SCHEMA);
+    let mut ev = serde_json::to_value(step_with(Side::Web, TraceStatus::Passed, false)).unwrap();
+    ev["side"] = "tablet".into();
+    assert_valid(&trace, &ev);
+    let back: TraceEvent = serde_json::from_value(ev).unwrap();
+    assert!(matches!(
+        back,
+        TraceEvent::Step {
+            side: Side::Unknown,
+            ..
+        }
+    ));
+}
+
+/// codebaby 自己写出的样例只含已知取值（Unknown 只用于读侧）
+#[test]
+fn producer_samples_never_contain_unknown_values() {
+    let text = serde_json::to_string(&sample_manifest()).unwrap();
+    assert!(!text.contains("unknown"), "{text}");
+    for e in sample_trace() {
+        assert!(!serde_json::to_string(&e).unwrap().contains("unknown"));
+    }
+    for side in all_sides() {
+        assert_ne!(side, Side::Unknown);
+        assert_ne!(serde_json::to_value(side).unwrap(), "unknown");
+    }
+    for p in [
+        Protocol::Http,
+        Protocol::Grpc,
+        Protocol::Ws,
+        Protocol::Web,
+        Protocol::Android,
+        Protocol::Desktop,
+        Protocol::Vnc,
+        Protocol::Exec,
+    ] {
+        assert_ne!(Side::from(p), Side::Unknown);
+    }
 }
