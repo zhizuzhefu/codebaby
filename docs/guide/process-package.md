@@ -31,7 +31,7 @@
 - **完整性**：写方 **MUST** 在其他文件都写完之后最后写 `manifest.json`，并以「写临时文件 + 改名」原子落盘；`manifest.json` 存在即表示包已完整。`process/` 下没有 `manifest.json` 的是**不完整包**（例如运行被强制中断、来不及写包，目录里可能只剩 `process.mp4` 或为空；此时视频要么没有需要打码的区域，要么已被删除）。读方 **MUST** 把它当作不完整包处理：**MUST NOT** 报格式错误，也 **MUST NOT** 按本规范解读其中视频的时间。
 - 包内一切路径（`manifest.video.file`、`segments[].file`、step 行的 `screenshot` / `keyframes`、`manifest.keyframes.scene[].file`）**MUST** 相对 `process/`，用 `/` 分隔。`screenshot` 可以用 `../` 指向同一证据目录下的用例截图；读方 **MUST NOT** 跟随解析到证据目录之外的路径。
 - 文件名在本主版本内固定，`manifest.files` 再给一遍；读方 **SHOULD** 以 manifest 为准。
-- `.recording.mp4` 是录制中的中间文件：正常收尾（含 Ctrl-C）后写方 **MUST NOT** 留下它；读方 **MUST** 忽略它，也 **MUST** 忽略 `process/` 里其他不认识的文件。
+- `.recording.mp4` 是录制中的中间文件：正常收尾（含一次 Ctrl-C 的收尾）后写方 **MUST NOT** 留下它。收尾期间再次收到中断信号时写方立即退出，**MAY** 留下它，但登记过打码区域、尚未打码时 **MUST** 先删除它（因此留下的只会是不需要打码的录像）。读方 **MUST** 忽略它，也 **MUST** 忽略 `process/` 里其他不认识的文件。
 - 文本文件为 UTF-8（无 BOM）。`trace.jsonl` 每行一个 JSON 对象，行间以 LF 分隔，末尾可以有一个换行；`manifest.json` 是一个 JSON 对象。
 - 过程包含屏幕画面，属于敏感产物：把视频或关键帧交给外部模型分析前，读方 **SHOULD** 确认该模型服务在团队的数据许可范围内。
 
