@@ -34,6 +34,8 @@ pub struct WorkflowSpec {
     /// 别的流程已经跑好的同一组依赖留下的登录态（verify 里依赖相同的业务流程共用同一次登录）。
     /// 只有依赖的流程集合完全一致才会采用，否则本流程从零开始自己跑依赖
     pub base: Option<SessionBase>,
+    /// 录屏模式覆盖；None = 按 codebaby.json 的 video
+    pub video: Option<crate::video::VideoMode>,
 }
 
 /// 一组依赖流程跑完之后的登录态：`satisfied` 是这组依赖（含间接依赖）

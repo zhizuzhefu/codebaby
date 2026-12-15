@@ -12,6 +12,7 @@ use tools::*;
 
 use clap::{Args, Parser, Subcommand};
 use codebaby_core::varstore::{self, VarDef, VarScope};
+use codebaby_core::video::VideoMode;
 use codebaby_core::{
     config, envs, fmt, guide, history, importer, inspect, protocols, remote, report, runner,
     scaffold, session, validate, verify, workflow,
@@ -204,11 +205,13 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             no_needs,
+            video,
             remote,
             local,
             remote_token_env,
         } => cmd_workflow(
             WorkflowArgs {
+                video: parse_video(video.as_deref()),
                 no_needs,
                 name,
                 env,
@@ -234,10 +237,12 @@ fn main() -> ExitCode {
             output,
             json_stream,
             no_history,
+            video,
             remote,
             local,
             remote_token_env,
         } => {
+            let video = parse_video(video.as_deref());
             let selection = verify::Selection {
                 workflow,
                 required_cases,
@@ -262,6 +267,7 @@ fn main() -> ExitCode {
                     output,
                     json_stream,
                     no_history,
+                    video,
                     selection,
                     remote_opts,
                     proxy_override,
@@ -289,6 +295,7 @@ fn main() -> ExitCode {
             json_stream,
             no_history,
             headed,
+            video,
             remote,
             local,
             remote_token_env,
@@ -305,6 +312,7 @@ fn main() -> ExitCode {
                 parallel,
                 output,
                 headed,
+                video: parse_video(video.as_deref()),
             };
             cmd_run(
                 req,
@@ -358,6 +366,29 @@ struct RemoteCliOpts {
     remote: Option<String>,
     local: bool,
     remote_token_env: Option<String>,
+}
+
+/// `--video[=MODE]` 的值（clap 已限定为 off / always / failed）→ 模式
+fn parse_video(v: Option<&str>) -> Option<VideoMode> {
+    v.and_then(|s| s.parse().ok())
+}
+
+/// 有效录屏模式：命令行 `--video` → 项目 `codebaby.json` 的 `video.mode`（宽松读取，读不到当 off）
+fn effective_video(cli: Option<VideoMode>, root: Option<&Path>) -> VideoMode {
+    if let Some(v) = cli {
+        return v;
+    }
+    root.and_then(runner::discover::project_file)
+        .and_then(|pf| std::fs::read_to_string(pf).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("video")?.get("mode")?.as_str()?.parse().ok())
+        .unwrap_or_default()
+}
+
+/// 录屏只支持本机：有效模式非 off 且目标是远端时拒绝（退出 2）
+fn reject_remote_video(cli: Option<VideoMode>, root: Option<&Path>) -> Option<u8> {
+    (effective_video(cli, root) != VideoMode::Off)
+        .then(|| fatal("录屏（video）只支持本机执行：加 --local 在本机跑，或加 --video=off"))
 }
 
 fn load_project_for_remote(
@@ -514,6 +545,9 @@ fn cmd_run(
         Err(e) => return fatal(format!("{e:#}")),
     };
     if let Some(target) = target {
+        if let Some(code) = reject_remote_video(req.video, root.as_deref()) {
+            return code;
+        }
         let local_root = root
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -594,6 +628,7 @@ struct WorkflowArgs {
     report: Option<String>,
     json_stream: bool,
     no_history: bool,
+    video: Option<VideoMode>,
 }
 
 fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Option<String>) -> u8 {
@@ -621,6 +656,9 @@ fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Opt
         Err(e) => return fatal(format!("{e:#}")),
     };
     if let Some(target) = target {
+        if let Some(code) = reject_remote_video(a.video, Some(&root)) {
+            return code;
+        }
         let mut rspec =
             remote::client::RemoteExecSpec::new(target, root, remote::JobKind::Workflow);
         rspec.env = a.env;
@@ -649,6 +687,7 @@ fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Opt
         artifacts: None,
         skip_needs: a.no_needs,
         base: None,
+        video: a.video,
     };
     let is_term = fmt == "term" && !a.json_stream;
     let hook = run_hook(a.json_stream, fmt == "term");
@@ -787,6 +826,7 @@ fn cmd_verify(
     output: Option<String>,
     json_stream: bool,
     no_history: bool,
+    video: Option<VideoMode>,
     selection: verify::Selection,
     remote_opts: RemoteCliOpts,
     proxy_override: Option<String>,
@@ -815,6 +855,9 @@ fn cmd_verify(
         Err(e) => return fatal(format!("{e:#}")),
     };
     if let Some(target) = target {
+        if let Some(code) = reject_remote_video(video, Some(&root)) {
+            return code;
+        }
         let mut rspec = remote::client::RemoteExecSpec::new(target, root, remote::JobKind::Verify);
         rspec.env = env;
         rspec.workflow = selection.workflow;
@@ -840,6 +883,7 @@ fn cmd_verify(
         source: run_source().into(),
         record_history: !no_history,
         cancel: interrupt_cancel(),
+        video,
     };
     let is_term = fmt == "term" && !json_stream;
     let outcome = verify::run(&spec, run_hook(json_stream, is_term), |phase| {

@@ -8,6 +8,7 @@ use crate::report::{RunMeta, RunReport};
 use crate::runner::{
     self, discover, CancelToken, CaseResult, EventHook, RunEvent, RunOptions, Runner, SessionState,
 };
+use crate::video::VideoMode;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,8 @@ pub struct RunRequest {
     pub failed: bool,
     /// Web 用例显示浏览器窗口
     pub headed: bool,
+    /// 录屏模式覆盖；None = 按 codebaby.json 的 video
+    pub video: Option<VideoMode>,
 }
 
 impl RunRequest {
@@ -85,6 +88,9 @@ impl RunRequest {
         if let Some(o) = self.output.as_ref().filter(|o| !o.is_empty()) {
             parts.push(format!("-o {}", quote(o)));
         }
+        if let Some(v) = self.video {
+            parts.push(format!("--video={}", v.as_str()));
+        }
         parts.join(" ")
     }
 
@@ -130,6 +136,7 @@ impl RunRequest {
             seed: None,
             only_failed: self.failed,
             prerequisites: false,
+            video: self.video,
         }
     }
 }
@@ -160,6 +167,7 @@ pub fn send_spec(
         seed: None,
         only_failed: false,
         prerequisites: true,
+        video: Some(VideoMode::Off),
     }
 }
 
@@ -193,6 +201,8 @@ pub struct SessionSpec {
     pub only_failed: bool,
     /// 单发：用到的运行时变量（如 token）会话里还没有时，先运行捕获它的前置用例
     pub prerequisites: bool,
+    /// 录屏模式覆盖；None = 按 codebaby.json 的 video（send 固定 Off）
+    pub video: Option<VideoMode>,
 }
 
 pub struct SessionOutcome {
@@ -394,15 +404,40 @@ mod tests {
             fail_fast: true,
             parallel: Some(4),
             output: Some("out dir".into()),
+            headed: true,
+            video: Some(VideoMode::Failed),
             ..Default::default()
         };
         assert_eq!(
             r.command_line(),
-            "codebaby run collections/core -e dev --tag smoke,auth --name login --fail-fast --parallel 4 -o 'out dir'"
+            "codebaby run collections/core -e dev --tag smoke,auth --name login --fail-fast --parallel 4 --headed -o 'out dir' --video=failed"
+        );
+        let always = RunRequest {
+            video: Some(VideoMode::Always),
+            ..Default::default()
+        };
+        assert_eq!(
+            always.command_line(),
+            "codebaby run collections --video=always"
         );
         assert_eq!(
             RunRequest::default().command_line(),
             "codebaby run collections"
         );
+    }
+
+    #[test]
+    fn video_passes_through_to_spec_and_send_never_records() {
+        let r = RunRequest {
+            video: Some(VideoMode::Always),
+            ..Default::default()
+        };
+        let spec = r.to_spec(Path::new("."), "cli", false, None);
+        assert_eq!(spec.video, Some(VideoMode::Always));
+        assert_eq!(spec.command, "codebaby run collections --video=always");
+        let none = RunRequest::default().to_spec(Path::new("."), "cli", false, None);
+        assert_eq!(none.video, None);
+        let send = send_spec(PathBuf::from("a.json"), "a.json", None, "cli", None);
+        assert_eq!(send.video, Some(VideoMode::Off));
     }
 }

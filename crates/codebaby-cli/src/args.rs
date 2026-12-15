@@ -251,6 +251,16 @@ pub(crate) enum Cmd {
         /// 不运行依赖的流程（needs）：只跑本流程自己的步骤
         #[arg(long)]
         no_needs: bool,
+        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
+        #[arg(
+            long,
+            value_name = "MODE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "always",
+            value_parser = ["off", "always", "failed"]
+        )]
+        video: Option<String>,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local", requires = "name")]
         remote: Option<String>,
@@ -301,6 +311,16 @@ pub(crate) enum Cmd {
         /// 不写入运行历史
         #[arg(long)]
         no_history: bool,
+        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
+        #[arg(
+            long,
+            value_name = "MODE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "always",
+            value_parser = ["off", "always", "failed"]
+        )]
+        video: Option<String>,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local")]
         remote: Option<String>,
@@ -364,6 +384,16 @@ pub(crate) enum Cmd {
         /// Web 用例显示浏览器窗口（缺省无界面运行；也可设 CODEBABY_HEADED=1）
         #[arg(long)]
         headed: bool,
+        /// 录屏模式：缺省按 codebaby.json 的 video；单写 --video 等于 always；带值须写 --video=always|failed|off（off 用于覆盖配置）
+        #[arg(
+            long,
+            value_name = "MODE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "always",
+            value_parser = ["off", "always", "failed"]
+        )]
+        video: Option<String>,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
         #[arg(long, value_name = "ADDR", conflicts_with = "local")]
         remote: Option<String>,

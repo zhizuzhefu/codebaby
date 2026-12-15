@@ -835,6 +835,7 @@ fn local_command_line(spec: &RemoteExecSpec, deps: &CollectedDeps) -> String {
                     .map(|p| p.to_string_lossy().into_owned()),
                 failed: spec.failed,
                 headed: spec.headed,
+                video: None,
             }
             .command_line()
         }

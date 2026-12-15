@@ -35,6 +35,8 @@ pub struct VerifySpec {
     pub source: String,
     pub record_history: bool,
     pub cancel: Option<CancelToken>,
+    /// 录屏模式覆盖；None = 按 codebaby.json 的 video
+    pub video: Option<crate::video::VideoMode>,
 }
 
 #[derive(Debug, Default)]
@@ -558,6 +560,7 @@ pub fn run(
                 let req = RunRequest {
                     env: Some(env.clone()),
                     output: spec.output.clone(),
+                    video: spec.video,
                     ..Default::default()
                 };
                 let mut s = req.to_spec(
@@ -592,6 +595,7 @@ pub fn run(
                     artifacts: Some(history::artifacts_for(&spec.root, &id, spec.record_history)),
                     skip_needs: false,
                     base,
+                    video: spec.video,
                 };
                 match workflow::run(&ws, inner_hook.clone(), |_| {}) {
                     Ok(o) => {

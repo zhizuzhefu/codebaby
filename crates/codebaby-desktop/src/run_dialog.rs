@@ -170,6 +170,7 @@ impl RunOptionsPanel {
             parallel: s(&self.parallel).parse().ok().filter(|n: &usize| *n > 0),
             output: opt(s(&self.output)),
             headed: false,
+            video: None,
         }
     }
 }

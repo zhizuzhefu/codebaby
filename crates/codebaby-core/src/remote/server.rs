@@ -1241,6 +1241,7 @@ pub(crate) fn build_worker_args(spec: &RemoteJobSpec) -> Result<Vec<String>> {
         JobKind::Run => {
             args.push("run".into());
             args.push("--local".into());
+            args.push("--video=off".into());
             if let Some(env) = &spec.env {
                 args.push("--env".into());
                 args.push(env.clone());
@@ -1292,6 +1293,7 @@ pub(crate) fn build_worker_args(spec: &RemoteJobSpec) -> Result<Vec<String>> {
             args.push("workflow".into());
             args.push(wf.to_string());
             args.push("--local".into());
+            args.push("--video=off".into());
             if let Some(env) = &spec.env {
                 args.push("--env".into());
                 args.push(env.clone());
@@ -1319,6 +1321,9 @@ pub(crate) fn build_worker_args(spec: &RemoteJobSpec) -> Result<Vec<String>> {
         JobKind::Verify => {
             args.push("verify".into());
             args.push("--local".into());
+            if !spec.plan {
+                args.push("--video=off".into());
+            }
             if let Some(env) = &spec.env {
                 args.push("--env".into());
                 args.push(env.clone());
@@ -2092,6 +2097,7 @@ exit 1
             vec![
                 "run",
                 "--local",
+                "--video=off",
                 "--env",
                 "test",
                 "--tag",
@@ -2129,6 +2135,7 @@ exit 1
                 "workflow",
                 "checkout",
                 "--local",
+                "--video=off",
                 "--no-needs",
                 "--proxy",
                 "http://127.0.0.1:8888",
@@ -2155,6 +2162,11 @@ exit 1
                 ".codebaby-remote-out",
             ]
         );
+
+        // 非 plan 的 verify 固定带 --video=off（紧跟 --local）；plan 是静态预览，不带
+        verify_spec.plan = false;
+        let verify_args = build_worker_args(&verify_spec).unwrap();
+        assert_eq!(&verify_args[..3], ["verify", "--local", "--video=off"]);
     }
 
     #[test]

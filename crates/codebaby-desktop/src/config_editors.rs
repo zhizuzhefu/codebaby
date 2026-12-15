@@ -583,7 +583,7 @@ impl Render for CollectionEditor {
 // ------------------------------------------------------------------ codebaby.json
 
 /// `ProjectEditor::save` 写入时由其他专用入口或文本维护的字段以磁盘为准
-const PROJECT_DISK_FIELDS: &[&str] = &["vars", "workflows", "remote"];
+const PROJECT_DISK_FIELDS: &[&str] = &["vars", "workflows", "remote", "video"];
 
 pub struct ProjectEditor {
     file: FileState,
@@ -972,6 +972,7 @@ mod tests {
   "defaultEnv": "dev",
   "vars": { "baseUrl": "http://127.0.0.1:8080" },
   "remote": { "address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN" },
+  "video": { "mode": "failed", "fps": 15 },
   "workflows": { "smoke": { "steps": [{ "run": "collections" }] } }
 }
 "#,
@@ -990,6 +991,7 @@ mod tests {
             json!({ "address": "runner.example:17420", "tokenEnv": "CODEBABY_TOKEN" })
         );
         assert_eq!(merged["vars"]["baseUrl"], "http://127.0.0.1:8080");
+        assert_eq!(merged["video"], json!({ "mode": "failed", "fps": 15 }));
         assert_eq!(
             merged["workflows"]["smoke"]["steps"][0]["run"],
             "collections"

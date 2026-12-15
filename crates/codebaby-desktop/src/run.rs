@@ -421,6 +421,7 @@ impl RunState {
                         artifacts: None,
                         skip_needs: false,
                         base: None,
+                        video: None,
                     };
                     workflow::run(&spec, Some(hook), |_| {})
                         .map(|o| (o.results, o.report, Some(o.state)))
@@ -435,6 +436,7 @@ impl RunState {
                         source: "desktop".into(),
                         record_history: true,
                         cancel: Some(cancel),
+                        video: None,
                     };
                     verify::run(&spec, Some(hook), |_| {}).map(|o| (o.results, o.report, None))
                 }
