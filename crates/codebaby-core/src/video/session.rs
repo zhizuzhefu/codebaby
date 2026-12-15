@@ -2595,6 +2595,63 @@ mod tests {
         }
     }
 
+    /// 审查 Minor 13：被取消时打码超过时限（1.5 s）→ 删除视频、记 interrupted、打码子进程已回收，提示按实际时长写「1.5 秒」
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_mask_timeout_deletes_video_and_reaps_child() {
+        if !fake_ready() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture(VideoMode::Always, None);
+        // 慢打码的假 ffmpeg：记下自己的 pid 后 exec sleep（被杀的就是这个 pid，没有孙进程）
+        let bin = f.dir.path().join("slow-ffmpeg");
+        let pid_file = f.dir.path().join("mask.pid");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/bash\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        let t = std::time::Instant::now();
+        let notices = finish(&f, &mut results, false, true);
+        let took = t.elapsed();
+        assert!(
+            took >= CANCEL_MASK_TIMEOUT
+                && took < CANCEL_MASK_TIMEOUT + std::time::Duration::from_secs(2),
+            "打码按取消时限结束：{took:?}"
+        );
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["video"]["removed_reason"], "interrupted");
+        assert!(m["video"]["file"].is_null() && m["video"]["duration_ms"].is_null());
+        assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: 信号 0 只探测进程是否存在（僵尸仍返回 0，所以 ESRCH 证明已回收）
+        let r = unsafe { libc::kill(pid, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            r == -1 && err == Some(libc::ESRCH),
+            "打码子进程 {pid} 未回收"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("来不及打码") && n.contains("超过 1.5 秒")),
+            "{notices:?}"
+        );
+    }
+
     /// 审查 I6：对齐误差未知（first_progress）时按 1000 ms 计入打码时间窗
     #[cfg(unix)]
     #[test]

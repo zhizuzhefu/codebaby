@@ -142,7 +142,7 @@ fn run_bounded(
             let log = collect(readers);
             bail!(
                 "ffmpeg 超过 {} 秒没有结束：{}",
-                timeout.as_secs(),
+                secs_text(timeout),
                 tail_text(&log)
             );
         }
@@ -492,6 +492,18 @@ pub fn run_to_completion_log(ffmpeg: &Path, args: &[String], timeout: Duration) 
     Ok(log)
 }
 
+/// 时长按实际秒数显示（1.5 s 不显示成「1 秒」）：整秒不带小数，其余保留到毫秒、去掉末尾的 0
+fn secs_text(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms.is_multiple_of(1000) {
+        (ms / 1000).to_string()
+    } else {
+        format!("{}.{:03}", ms / 1000, ms % 1000)
+            .trim_end_matches('0')
+            .to_string()
+    }
+}
+
 fn tail_text(log: &str) -> String {
     let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
     let from = lines.len().saturating_sub(STDERR_TAIL_LINES);
@@ -574,7 +586,7 @@ impl FfmpegProcess {
                 break format!("ffmpeg 在出第一帧前就退出了（{st}）");
             }
             if Instant::now() >= deadline {
-                break format!("ffmpeg {} 秒内没有出第一帧", ready_timeout.as_secs());
+                break format!("ffmpeg {} 秒内没有出第一帧", secs_text(ready_timeout));
             }
             std::thread::sleep(POLL);
         };
@@ -1493,6 +1505,14 @@ frame=2 fps=0.0 size=N/A
             let e = run_to_completion(&f.path, &["-i".into(), "x".into(), "o".into()], SHORT);
             assert!(e.is_err());
             assert!(t.elapsed() < Duration::from_secs(3));
+        }
+
+        #[test]
+        fn timeout_text_shows_actual_seconds() {
+            assert_eq!(secs_text(Duration::from_millis(1_500)), "1.5");
+            assert_eq!(secs_text(Duration::from_millis(300)), "0.3");
+            assert_eq!(secs_text(Duration::from_millis(1_250)), "1.25");
+            assert_eq!(secs_text(Duration::from_secs(10)), "10");
         }
 
         #[test]
