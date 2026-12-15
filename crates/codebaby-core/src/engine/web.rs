@@ -131,6 +131,9 @@ pub struct WindowFit {
     /// 读回的窗口外框
     pub window: WindowBounds,
     pub content_origin: (f64, f64),
+    /// 页面内容区（视口）的宽高：清除模拟后实测的 innerWidth / innerHeight（CSS px = 屏幕点）。
+    /// 录屏只裁这一块，不含标签栏和地址栏
+    pub content_size: (f64, f64),
     /// 读回的窗口小于目标（被屏幕限制）
     pub clamped: bool,
 }
@@ -488,6 +491,7 @@ impl<'b> WebPage<'b> {
         Ok(WindowFit {
             window,
             content_origin: content_origin(&m),
+            content_size: (m.inner_w, m.inner_h),
             clamped,
         })
     }
@@ -3084,6 +3088,7 @@ mod tests {
         assert!(oy > fit.window.top as f64, "{fit:?}");
         // 内容区原点与实测几何一致：外框宽 - 内容宽 = 两侧边框；顶部偏移 = 外框高 - 内容高 - 边框
         assert_eq!(content_origin(&m), fit.content_origin, "{m:?} {fit:?}");
+        assert_eq!(fit.content_size, (800.0, 600.0), "{fit:?}");
         assert_eq!(
             fit.content_origin.1 - fit.window.top as f64,
             m.outer_h - m.inner_h - (m.outer_w - m.inner_w) / 2.0,

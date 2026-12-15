@@ -1367,6 +1367,12 @@ fn real_web_recording_package() {
         let mid_ms = wait["video_ms"].as_u64().unwrap() + wait["duration_ms"].as_u64().unwrap() / 2;
         let mid = frame_at(&tools, &video, n_of(mid_ms), size);
         let magenta = count(&mid, is_magenta) as f64 / (w * h) as f64;
+        // 录像只裁页面内容区（项目视口 1280×800），不含标签栏和地址栏：宽高比等于视口
+        // （裁整个窗口时约 1280×887）。品红块 1180×300 占内容区约 35%，阈值 15% 不变（只更宽松）
+        assert!(
+            (h as f64 / w as f64 - 800.0 / 1280.0).abs() < 0.01,
+            "成片 {w}×{h} 不是视口的宽高比：裁进了标签栏 / 地址栏？"
+        );
         println!("AC6 duration ffprobe={probe_ms} mvhd={mvhd_ms} span={span} diff={} size={w}x{h} magenta@{mid_ms}={magenta:.3}", probe_ms.abs_diff(span));
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

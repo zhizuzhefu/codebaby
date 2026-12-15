@@ -34,31 +34,44 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ───────────────────────── 几何 ─────────────────────────
 
+/// 页面内容区（视口）的屏幕点矩形：录制裁剪区域，也是遮挡判定的区域
+fn content_rect(origin: (f64, f64), size: (f64, f64)) -> PtRect {
+    PtRect {
+        x: origin.0,
+        y: origin.1,
+        w: size.0,
+        h: size.1,
+    }
+}
+
 /// 窗口点矩形 → 录制几何（D9）。返回的说明非空表示窗口有一部分在屏幕外（裁剪只含屏幕内部分）。
 pub(crate) fn geometry_for(
     window_pt: PtRect,
     content_origin_pt: (f64, f64),
+    content_size_pt: (f64, f64),
     display: DisplayInfo,
     max_width: u32,
 ) -> Result<(CaptureGeometry, Option<String>)> {
-    let crop = screen::crop_px(window_pt, &display).ok_or_else(|| {
+    // 只裁页面内容区：标签栏、地址栏不进视频（URL 里的 token、GET 提交的表单值打码覆盖不到）
+    let content = content_rect(content_origin_pt, content_size_pt);
+    let crop = screen::crop_px(content, &display).ok_or_else(|| {
         anyhow!(
-            "录制窗口不在主显示器内（窗口 {:.0},{:.0} {:.0}×{:.0} 点）",
-            window_pt.x,
-            window_pt.y,
-            window_pt.w,
-            window_pt.h
+            "录制区域（页面内容区 {:.0},{:.0} {:.0}×{:.0} 点）不在主显示器内",
+            content.x,
+            content.y,
+            content.w,
+            content.h
         )
     })?;
     let d = display.bounds_pt;
-    let inside = window_pt.x >= d.x
-        && window_pt.y >= d.y
-        && window_pt.x + window_pt.w <= d.x + d.w
-        && window_pt.y + window_pt.h <= d.y + d.h;
+    let inside = content.x >= d.x
+        && content.y >= d.y
+        && content.x + content.w <= d.x + d.w
+        && content.y + content.h <= d.y + d.h;
     let partial = (!inside).then(|| {
         format!(
-            "录制窗口（{:.0},{:.0} {:.0}×{:.0} 点）有一部分在主显示器（{:.0}×{:.0} 点）之外，视频只含屏幕内的部分",
-            window_pt.x, window_pt.y, window_pt.w, window_pt.h, d.w, d.h
+            "录制区域（页面内容区 {:.0},{:.0} {:.0}×{:.0} 点）有一部分在主显示器（{:.0}×{:.0} 点）之外，视频只含屏幕内的部分",
+            content.x, content.y, content.w, content.h, d.w, d.h
         )
     });
     Ok((
@@ -152,7 +165,7 @@ struct Started {
     encoder: Encoder,
 }
 
-/// Web 录制器：ffmpeg avfoundation 录主显示器并裁剪到 Chrome 窗口 + 遮挡采样
+/// Web 录制器：ffmpeg avfoundation 录主显示器并裁剪到 Chrome 的页面内容区（不含标签栏、地址栏）+ 遮挡采样
 pub struct WebRecorder {
     facts: PreflightFacts,
     config: VideoConfig,
@@ -203,12 +216,13 @@ impl Recorder for WebRecorder {
         if self.proc.is_some() || self.stopped {
             bail!("录制器只能启动一次");
         }
-        let (pid, window_pt, content_origin_pt) = match target {
+        let (pid, window_pt, content_origin_pt, content_size_pt) = match target {
             CaptureTarget::Window {
                 pid,
                 window_pt,
                 content_origin_pt,
-            } => (*pid, *window_pt, *content_origin_pt),
+                content_size_pt,
+            } => (*pid, *window_pt, *content_origin_pt, *content_size_pt),
         };
         let ffmpeg_path = self.facts.ffmpeg.clone().map_err(|e| anyhow!(e))?;
         let caps = self
@@ -221,8 +235,13 @@ impl Recorder for WebRecorder {
         let encoder = ffmpeg::pick_encoder(caps)
             .ok_or_else(|| anyhow!("ffmpeg 没有 h264_videotoolbox 或 libx264 编码器"))?;
         let display = (self.display)().ok_or_else(|| anyhow!("读不到主显示器信息"))?;
-        let (geometry, _) =
-            geometry_for(window_pt, content_origin_pt, display, self.config.max_width)?;
+        let (geometry, _) = geometry_for(
+            window_pt,
+            content_origin_pt,
+            content_size_pt,
+            display,
+            self.config.max_width,
+        )?;
         if let Some(dir) = self.raw.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -241,9 +260,11 @@ impl Recorder for WebRecorder {
                 return Err(e);
             }
         };
+        // 遮挡看录制区域（内容区）；窗口外框只用来检测窗口移动
         self.sampler = Some(OcclusionSampler::start_with(
             self.windows,
             pid as i32,
+            content_rect(content_origin_pt, content_size_pt),
             window_pt,
             SAMPLE_PERIOD,
         ));
@@ -1343,6 +1364,7 @@ impl VideoSession {
         let (g, partial) = match geometry_for(
             window_pt,
             fit.content_origin,
+            fit.content_size,
             display,
             self.config.max_width,
         ) {
@@ -1356,6 +1378,7 @@ impl VideoSession {
                 pid,
                 window_pt,
                 content_origin_pt: fit.content_origin,
+                content_size_pt: fit.content_size,
             });
             if r.is_err() {
                 self.parts.phase.store(PHASE_IDLE, Ordering::SeqCst);
@@ -2279,7 +2302,7 @@ mod tests {
                 params: SegmentParams {
                     fps: 10,
                     width: 1280,
-                    height: 900,
+                    height: 800,
                     encoder: "libx264".into(),
                     capture: Some(SegmentCapture::ScreenWindow {
                         screen: ScreenInfo {
@@ -2296,9 +2319,9 @@ mod tests {
                         content_origin_pt: PointPt { x: 0.0, y: 125.0 },
                         crop_px: PxRect {
                             x: 0,
-                            y: 50,
+                            y: 250,
                             w: 2560,
-                            h: 1800,
+                            h: 1600,
                         },
                     }),
                 },
@@ -2333,6 +2356,7 @@ mod tests {
                 height: 900,
             },
             content_origin: (0.0, 125.0),
+            content_size: (1280.0, 800.0),
             clamped: false,
         }
     }
@@ -2852,14 +2876,14 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0].0, 2);
         assert_eq!(rows[1].0, 2);
-        // 几何：css → 输出像素为 (x, y + 100)，外扩 6
+        // 几何：裁剪从内容区原点开始，css → 输出像素为 (x, y)（Retina 2 倍裁剪、缩到一半），外扩 6
         assert_eq!(
             rows[0].2,
-            serde_json::json!({"x": 94, "y": 294, "w": 312, "h": 52})
+            serde_json::json!({"x": 94, "y": 194, "w": 312, "h": 52})
         );
         assert_eq!(
             rows[1].2,
-            serde_json::json!({"x": 94, "y": 354, "w": 312, "h": 52})
+            serde_json::json!({"x": 94, "y": 254, "w": 312, "h": 52})
         );
         // 新位置从上一次看到旧位置（3500）起算，早于本次测量（4500）
         assert!(rows[1].1 < 3_500, "{rows:?}");
@@ -3019,10 +3043,10 @@ mod tests {
         let mut rows: Vec<(u64, Value)> = mask_rows(&f).into_iter().map(|r| (r.0, r.2)).collect();
         rows.sort_by_key(|r| (r.0, r.1["y"].as_u64()));
         let px = |y: u64| serde_json::json!({"x": 94, "y": y, "w": 312, "h": 52});
-        // css y → 输出 y + 100，外扩 6
+        // css y → 输出 y（裁剪从内容区原点开始），外扩 6
         assert_eq!(
             rows,
-            vec![(1, px(194)), (1, px(244)), (2, px(294)), (2, px(344))]
+            vec![(1, px(94)), (1, px(144)), (2, px(194)), (2, px(244))]
         );
         assert_invariants(&f, &[0]);
     }
@@ -3077,7 +3101,7 @@ mod tests {
         // 窗口下移 40 点 → 输出下移 40 像素
         assert_eq!(
             rows[1].2,
-            serde_json::json!({"x": 94, "y": 334, "w": 312, "h": 52})
+            serde_json::json!({"x": 94, "y": 234, "w": 312, "h": 52})
         );
         assert_invariants(&f, &[0]);
 
@@ -4166,39 +4190,95 @@ exit 0
         );
     }
 
+    /// 隐私（最终修复轮）：录制裁剪区域是页面内容区，不含标签栏和地址栏——裁剪顶边 = 内容区原点，
+    /// 在窗口顶边之下；尺寸 = 视口。打码换算以内容区为原点
+    #[test]
+    fn crop_is_content_area_below_window_top() {
+        let d = display().unwrap();
+        let s = screen::scale_of(&d);
+        let f = fit();
+        let (g, note) = geometry_for(
+            window_pt_of(&f.window),
+            f.content_origin,
+            f.content_size,
+            d,
+            1280,
+        )
+        .unwrap();
+        assert_eq!(note, None);
+        assert_eq!(g.crop_px.x as f64, f.content_origin.0 * s);
+        assert_eq!(g.crop_px.y as f64, f.content_origin.1 * s, "{g:?}");
+        assert!(
+            g.crop_px.y as f64 > f.window.top as f64 * s,
+            "裁剪顶边必须在窗口顶边之下：{g:?}"
+        );
+        assert_eq!((g.crop_px.w, g.crop_px.h), (2560, 1600), "{g:?}");
+        assert_eq!(g.out, (1280, 800));
+        // 内容区左上角的元素落在成片左上角（外扩 MASK_PAD_PX 后裁到画面内）
+        let r = screen::viewport_rect_to_output(
+            &Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 20.0,
+            },
+            &g,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            PxRect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 20
+            }
+        );
+    }
+
     #[test]
     fn geometry_detects_partial_crop() {
         let d = display().unwrap();
-        let inside = PtRect {
+        let window = PtRect {
             x: 0.0,
             y: 25.0,
             w: 1280.0,
             h: 900.0,
         };
-        let (g, note) = geometry_for(inside, (0.0, 125.0), d, 1280).unwrap();
+        let size = (1280.0, 800.0);
+        let (g, note) = geometry_for(window, (0.0, 125.0), size, d, 1280).unwrap();
         assert_eq!(note, None);
+        // 裁剪的是内容区（原点 125 点 × 2 = 250 px），不是窗口外框（25 点）
         assert_eq!(
             g.crop_px,
             PxRect {
                 x: 0,
-                y: 50,
+                y: 250,
                 w: 2560,
-                h: 1800
+                h: 1600
             }
         );
         assert_eq!(g.out, screen::output_size(g.crop_px, 1280));
-        let partial = PtRect {
-            x: 1000.0,
-            ..inside
-        };
-        let (g, note) = geometry_for(partial, (0.0, 125.0), d, 1280).unwrap();
+        assert_eq!(g.window_pt, window, "外框照记，用来检测窗口移动");
+        // 内容区有一部分在屏幕外：只裁屏幕内部分，并给出说明
+        let (g, note) = geometry_for(
+            PtRect {
+                x: 1000.0,
+                ..window
+            },
+            (1000.0, 125.0),
+            size,
+            d,
+            1280,
+        )
+        .unwrap();
         assert!(note.unwrap().contains("有一部分在主显示器"));
         assert_eq!(g.crop_px.w, 1024);
-        let outside = PtRect {
-            x: 2000.0,
-            ..inside
-        };
-        assert!(geometry_for(outside, (0.0, 0.0), d, 1280).is_err());
+        // 窗口在屏幕内、内容区高出屏幕底边：按内容区判定
+        let (_, note) = geometry_for(window, (0.0, 300.0), size, d, 1280).unwrap();
+        assert!(note.unwrap().contains("页面内容区"));
+        assert!(geometry_for(window, (2000.0, 125.0), size, d, 1280).is_err());
     }
 
     /// AC14（会话侧）：中断收尾时登记过打码区域 → 删除原始录像；没有 → 改名为成片
@@ -4636,6 +4716,7 @@ exit 0
                 h: 900.0,
             },
             content_origin_pt: (0.0, 125.0),
+            content_size_pt: (1280.0, 800.0),
         }
     }
 
@@ -4658,7 +4739,7 @@ exit 0
         );
         assert!(
             argv.iter()
-                .any(|a| a.starts_with("crop=2560:1800:0:50,scale=1280:900")),
+                .any(|a| a.starts_with("crop=2560:1600:0:250,scale=1280:800")),
             "{argv:?}"
         );
         assert_eq!(argv.last(), Some(&raw.to_string_lossy().into_owned()));
@@ -4685,7 +4766,7 @@ exit 0
         assert_eq!(seg.alignment.method, AlignmentMethod::StopMinusDuration);
         assert_eq!(
             (seg.params.width, seg.params.height, seg.params.fps),
-            (1280, 900, 5)
+            (1280, 800, 5)
         );
         assert_eq!(seg.params.encoder, "h264_videotoolbox");
         match seg.params.capture {
@@ -4693,13 +4774,14 @@ exit 0
                 screen, crop_px, ..
             }) => {
                 assert_eq!((screen.device_index, screen.scale), (1, 2.0));
+                // 裁剪的是内容区（原点 125 点），不是窗口外框（25 点）：标签栏、地址栏不进视频
                 assert_eq!(
                     crop_px,
                     PxRect {
                         x: 0,
-                        y: 50,
+                        y: 250,
                         w: 2560,
-                        h: 1800
+                        h: 1600
                     }
                 );
             }

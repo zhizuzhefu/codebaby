@@ -181,11 +181,13 @@ pub struct PxRect {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CaptureTarget {
-    /// 浏览器窗口：进程号、窗口外框（屏幕点）、内容区原点（屏幕点）
+    /// 浏览器窗口：进程号、窗口外框（屏幕点，只用来检测窗口移动）、内容区原点与宽高（屏幕点）。
+    /// 录制只裁内容区，不含标签栏和地址栏
     Window {
         pid: u32,
         window_pt: PtRect,
         content_origin_pt: (f64, f64),
+        content_size_pt: (f64, f64),
     },
 }
 

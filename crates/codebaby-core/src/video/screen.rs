@@ -31,7 +31,7 @@ fn even_floor(v: f64) -> u32 {
     ((v.floor().max(0.0) as u32) / 2) * 2
 }
 
-/// D9：窗口点矩形 ∩ 显示器点矩形，减显示器原点，乘缩放，x / y / w / h 向下取偶数。
+/// D9：录制区域（页面内容区）点矩形 ∩ 显示器点矩形，减显示器原点，乘缩放，x / y / w / h 向下取偶数。
 /// 交集为空、不足 2 px 或几何非有限时返回 None（不产生 NaN 坐标）。
 pub fn crop_px(window: PtRect, display: &DisplayInfo) -> Option<PxRect> {
     if !window.is_finite() || !display.bounds_pt.is_finite() {
@@ -65,7 +65,8 @@ pub fn output_size(crop: PxRect, max_width: u32) -> (u32, u32) {
     (w, (h / 2 * 2).max(2))
 }
 
-/// 一段录制的几何：从窗口点矩形到输出像素的全部中间量
+/// 一段录制的几何：从屏幕点到输出像素的全部中间量。`crop_px` 是页面内容区（不含标签栏、地址栏），
+/// `window_pt` 是窗口外框，只用来检测窗口移动
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaptureGeometry {
     pub window_pt: PtRect,
@@ -202,7 +203,7 @@ pub fn chrome_window(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Optio
         .map(|w| w.bounds)
 }
 
-/// 外框与录制区域在 1 点以内视为没动
+/// 外框与录制开始时的外框在 1 点以内视为没动
 fn same_frame(a: &PtRect, b: &PtRect) -> bool {
     (a.x - b.x).abs() <= 1.0
         && (a.y - b.y).abs() <= 1.0
@@ -210,7 +211,7 @@ fn same_frame(a: &PtRect, b: &PtRect) -> bool {
         && (a.h - b.h).abs() <= 1.0
 }
 
-/// Chrome 窗口外框样本 → 偏离 `expected`（录制区域）的区间：同一外框的连续样本合并，止点 = 最后样本 + 周期；
+/// Chrome 窗口外框样本 → 偏离 `expected`（录制开始时的窗口外框）的区间：同一外框的连续样本合并，止点 = 最后样本 + 周期；
 /// 找不到窗口的样本不算偏离（已作为「missing」遮挡记录）
 pub fn merge_moves(
     samples: &[(u64, Option<PtRect>)],
@@ -299,15 +300,17 @@ pub struct OcclusionSampler {
     stop_tx: mpsc::Sender<()>,
     handle: Option<JoinHandle<Samples>>,
     period_ms: u64,
-    region: PtRect,
+    /// 录制开始时的窗口外框：偏离它即窗口移动
+    frame: PtRect,
 }
 
 /// 采样线程的结果：遮挡判定与 Chrome 窗口外框
 type Samples = (Vec<(u64, Visibility)>, Vec<(u64, Option<PtRect>)>);
 
 impl OcclusionSampler {
-    pub fn start(chrome_pid: i32, region: PtRect, period: Duration) -> Self {
-        Self::start_with(window_list, chrome_pid, region, period)
+    /// `region`：录制区域（页面内容区），判定遮挡、找 Chrome 窗口；`frame`：录制开始时的窗口外框，检测窗口移动
+    pub fn start(chrome_pid: i32, region: PtRect, frame: PtRect, period: Duration) -> Self {
+        Self::start_with(window_list, chrome_pid, region, frame, period)
     }
 
     /// 采样函数可注入（单测用）
@@ -315,6 +318,7 @@ impl OcclusionSampler {
         sample: fn() -> Vec<WinInfo>,
         chrome_pid: i32,
         region: PtRect,
+        frame: PtRect,
         period: Duration,
     ) -> Self {
         let active = Arc::new(AtomicBool::new(false));
@@ -348,7 +352,7 @@ impl OcclusionSampler {
             stop_tx,
             handle: Some(handle),
             period_ms: period.as_millis() as u64,
-            region,
+            frame,
         }
     }
 
@@ -371,7 +375,7 @@ impl OcclusionSampler {
             .unwrap_or_default();
         (
             merge_samples(&samples, self.period_ms),
-            merge_moves(&frames, self.region, self.period_ms),
+            merge_moves(&frames, self.frame, self.period_ms),
         )
     }
 }
@@ -628,23 +632,29 @@ mod tests {
         assert_eq!(output_size(px(0, 0, 3000, 2000), 1280), (1280, 852));
     }
 
+    /// 窗口外框 (100,50) 800×600 点；标签栏 / 工具栏占 80 点，内容区（视口）(100,130) 800×520 点。
+    /// 录制区域是内容区：裁剪 (200,260) 1600×1040 px，输出 800×520，比例 0.5
     fn geom() -> CaptureGeometry {
         let display = disp(1512.0, 982.0, 3024, 1964);
         let window_pt = pt(100.0, 50.0, 800.0, 600.0);
-        let crop = crop_px(window_pt, &display).unwrap(); // (200,100,1600,1200)
+        let content = pt(100.0, 130.0, 800.0, 520.0);
+        let crop = crop_px(content, &display).unwrap();
+        assert_eq!(crop, px(200, 260, 1600, 1040));
         CaptureGeometry {
             window_pt,
-            content_origin_pt: (100.0, 130.0), // 标签栏 / 工具栏占 80 点
+            content_origin_pt: (content.x, content.y),
             display,
             crop_px: crop,
-            out: output_size(crop, 800), // (800,600)，比例 0.5
+            out: output_size(crop, 800),
         }
     }
 
     #[test]
     fn viewport_rect_maps_to_expected_pixels() {
         let g = geom();
-        // 视口 (10,20) 100x40 → 屏幕点 (110,150) → 像素 (220,300) → 减裁剪原点 (20,200) → ×0.5 = (10,100)，尺寸 200x80 → 100x40
+        assert_eq!(g.out, (800, 520));
+        // 视口 (10,20) 100x40 → 屏幕点 (110,150) → 像素 (220,300) → 减裁剪原点 (200,260) = (20,40) → ×0.5 = (10,20)，
+        // 尺寸 200x80 → 100x40：裁剪从内容区原点开始，视口坐标与成片坐标只差缩放
         let r = Rect {
             x: 10.0,
             y: 20.0,
@@ -653,10 +663,10 @@ mod tests {
         };
         assert_eq!(
             viewport_rect_to_output(&r, &g, 0),
-            Some(px(10, 100, 100, 40))
+            Some(px(10, 20, 100, 40))
         );
         // 外扩 6 px
-        assert_eq!(viewport_rect_to_output(&r, &g, 6), Some(px(4, 94, 112, 52)));
+        assert_eq!(viewport_rect_to_output(&r, &g, 6), Some(px(4, 14, 112, 52)));
     }
 
     #[test]
@@ -671,7 +681,7 @@ mod tests {
         };
         let got = viewport_rect_to_output(&r, &g, 6).unwrap();
         assert_eq!((got.x, got.y), (0, 0));
-        // 贴右下角：窗口右下对应视口 (800,520)，外扩后裁到 800x600
+        // 贴右下角：视口右下 (800,520)，外扩后裁到 800x520
         let r = Rect {
             x: 790.0,
             y: 510.0,
@@ -679,8 +689,7 @@ mod tests {
             h: 10.0,
         };
         let got = viewport_rect_to_output(&r, &g, 6).unwrap();
-        assert!(got.x + got.w <= 800 && got.y + got.h <= 600, "{got:?}");
-        assert_eq!((got.x + got.w, got.y + got.h), (800, 600));
+        assert_eq!((got.x + got.w, got.y + got.h), (800, 520), "{got:?}");
     }
 
     #[test]
@@ -903,6 +912,7 @@ mod tests {
             always_occluded,
             CHROME,
             region(),
+            region(),
             Duration::from_millis(10),
         );
         std::thread::sleep(Duration::from_millis(80));
@@ -914,6 +924,7 @@ mod tests {
         let sm = OcclusionSampler::start_with(
             always_occluded,
             CHROME,
+            region(),
             region(),
             Duration::from_millis(10),
         );
@@ -934,8 +945,13 @@ mod tests {
     #[test]
     fn sampler_alternating_list_yields_multiple_intervals() {
         CALLS.store(0, Ordering::SeqCst);
-        let sm =
-            OcclusionSampler::start_with(fake_list, CHROME, region(), Duration::from_millis(10));
+        let sm = OcclusionSampler::start_with(
+            fake_list,
+            CHROME,
+            region(),
+            region(),
+            Duration::from_millis(10),
+        );
         sm.set_active(true);
         std::thread::sleep(Duration::from_millis(150));
         let walls = sm.stop();
@@ -943,11 +959,49 @@ mod tests {
         assert!(walls.iter().all(|w| w.by == ["Notes"]));
     }
 
+    /// 录制区域是内容区（窗口外框之内、标签栏 / 地址栏之下）：遮挡按内容区判定，窗口移动按外框判定。
+    /// 窗口没动时不能因为「外框 ≠ 内容区」被当成移动；只盖住标签栏的窗口不算遮挡
+    fn chrome_at_frame_with_toolbar_cover() -> Vec<WinInfo> {
+        vec![
+            // 浮在最上层、只盖住窗口顶部标签栏 / 地址栏（y 33..93）的面板，不碰内容区
+            win(200, "Notes", 3, 1.0, pt(0.0, 33.0, 400.0, 60.0)),
+            win(
+                CHROME,
+                "Google Chrome",
+                0,
+                1.0,
+                pt(0.0, 33.0, 1280.0, 887.0),
+            ),
+        ]
+    }
+
+    #[test]
+    fn sampler_judges_occlusion_on_content_and_moves_on_frame() {
+        let frame = pt(0.0, 33.0, 1280.0, 887.0);
+        let content = pt(0.0, 120.0, 1280.0, 800.0);
+        let sm = OcclusionSampler::start_with(
+            chrome_at_frame_with_toolbar_cover,
+            CHROME,
+            content,
+            frame,
+            Duration::from_millis(10),
+        );
+        sm.set_active(true);
+        std::thread::sleep(Duration::from_millis(80));
+        let (occlusions, moves) = sm.stop_full();
+        assert!(moves.is_empty(), "窗口没动：{moves:?}");
+        assert!(
+            occlusions.is_empty(),
+            "只盖住地址栏不算遮挡：{occlusions:?}"
+        );
+    }
+
     #[test]
     fn sampler_stop_returns_promptly_with_long_period() {
         let sm = OcclusionSampler::start_with(
             always_occluded,
             CHROME,
+            region(),
             region(),
             Duration::from_secs(30),
         );

@@ -115,7 +115,7 @@
 | `segment` | 整数或 null | 所在段，`manifest.segments` 的下标 |
 | `detail` | 字符串或 null | case 行：错误或首个失败断言；step 行：失败原因或补充说明（已打码） |
 
-`recorded: false` 而 `video_ms` 非 null 的事件（如 API 用例）表示它发生时视频在录，但画面里看不到这一端的操作（画面通常是空闲的 Chrome 窗口）。
+`recorded: false` 而 `video_ms` 非 null 的事件（如 API 用例）表示它发生时视频在录，但画面里看不到这一端的操作（画面通常是空闲的空白页面）。
 
 **case 行另有**
 
@@ -198,11 +198,11 @@
 
 `capture` 的已知 `kind`：
 
-- `screen_window`（本机屏幕上的一个窗口，裁剪录制）：
+- `screen_window`（本机屏幕上一个浏览器窗口的页面内容区，裁剪录制）：
   - `screen`：`{device_index, name, scale}`——ffmpeg avfoundation 的屏幕设备序号与设备名（如 `Capture screen 0`），`scale` = 物理像素 / 屏幕点
-  - `window_pt`：`{x, y, w, h}`，录制窗口外框（屏幕点，主显示器左上为原点）
-  - `content_origin_pt`：`{x, y}`，页面内容区左上角（屏幕点）
-  - `crop_px`：`{x, y, w, h}`，在屏幕物理像素上的裁剪矩形；成片由它缩放到 `width × height`
+  - `window_pt`：`{x, y, w, h}`，录制开始时的浏览器窗口外框（屏幕点，主显示器左上为原点，含标签栏、地址栏）。**不是**录制区域，只用来检测录制期间窗口是否移动或改变尺寸
+  - `content_origin_pt`：`{x, y}`，页面内容区（视口）左上角（屏幕点），即录制区域的原点
+  - `crop_px`：`{x, y, w, h}`，录制区域在屏幕物理像素上的矩形：页面内容区（视口），**不含**标签栏和地址栏；原点 = `content_origin_pt` × `scale`，宽高 = 视口宽高 × `scale`（与显示器求交，各值向下取偶数）。成片由它缩放到 `width × height`，`masks[].rect_px` 与遮挡判定都以它为准
 
 **`gaps[]`**：录制缺口（启动失败、中途意外退出）。`segment`（所在段，没有段时为 null）、`start_wall_ms` / `end_wall_ms`（墙钟起止）、`video_start_ms` / `video_end_ms`（能换算到视频时间时给出，否则为 null）、`reason`（原因，含 ffmpeg 报错末尾若干行，已打码且去掉了证据目录的绝对路径前缀）。缺口不改变任何用例的结论；缺口内的步骤 `video_ms` 为 null、`recorded` 为 false。录制中途退出后本次运行不再重启录制。
 
@@ -210,11 +210,11 @@
 
 | `kind` | 含义 | `by` |
 |---|---|---|
-| `occluded` | 其他应用的窗口与录制区域相交且在 Chrome 之上 | 遮挡者的**应用名**（去重；不记窗口标题） |
+| `occluded` | 其他应用的窗口与录制区域（页面内容区）相交且在 Chrome 之上 | 遮挡者的**应用名**（去重；不记窗口标题） |
 | `not_frontmost` | Chrome 不是最前面的应用 | `[]` |
 | `missing` | 找不到 Chrome 窗口 | `[]` |
 
-**`masks[]`**：视频里的打码区域（第 6 节）。`segment`、`case`（用例下标）、`step`（触发打码的步号）、`start_ms` / `end_ms`（视频时间）、`rect_px`（`{x, y, w, h}`，成片像素坐标）。
+**`masks[]`**：视频里的打码区域（第 6 节）。`segment`、`case`（用例下标）、`step`（触发打码的步号）、`start_ms` / `end_ms`（视频时间）、`rect_px`（`{x, y, w, h}`，成片像素坐标，原点是页面内容区左上角）。
 
 **`keyframes`**：`count`（`keyframes/` 下的帧总数）、`limit`（上限，300）、`scene_threshold`（场景变化阈值）、`truncated`（是否因上限截断）、`skipped_reason`（没有抽帧的原因，自由文本；抽了为 null）、`scene[]`（没有挂到任何步骤上的场景帧 `{video_ms, file}`）。
 
@@ -238,13 +238,13 @@
   {
     "index": 0, "side": "web", "recorder": "ffmpeg-avfoundation", "file": "process.mp4",
     "start_ms": 0, "end_ms": 2100, "anchor_wall_ms": 1797300001200,
-    "fps": 10, "width": 1280, "height": 886, "encoder": "h264_videotoolbox",
+    "fps": 10, "width": 1280, "height": 800, "encoder": "h264_videotoolbox",
     "capture": {
       "kind": "screen_window",
       "screen": { "device_index": 1, "name": "Capture screen 0", "scale": 2.0 },
       "window_pt": { "x": 0, "y": 33, "w": 1280, "h": 887 },
       "content_origin_pt": { "x": 0, "y": 120 },
-      "crop_px": { "x": 0, "y": 66, "w": 2560, "h": 1774 }
+      "crop_px": { "x": 0, "y": 240, "w": 2560, "h": 1600 }
     },
     "alignment": { "method": "stop_minus_duration", "error_ms": 140 }
   }
@@ -274,7 +274,7 @@
 
 - 触发：Web 用例里 `fill` / `select` 步骤的目标是密码框，或填入 / 选择的值含任一 secret 变量值。两种步骤用同一个判定、同一套元素登记。
 - 源头不渲染：录屏期间向这类输入框 `fill` 之前，写方 **MUST** 先让它按圆点绘制文字（Web：在元素自身上设内联 `-webkit-text-security: disc`，不受页面 CSP 的 `style-src` 限制，Shadow DOM 里的元素同样生效），并读回计算样式确认已生效；确认不了 **MUST** 视同没有保护，删除视频（`mask_failed`）。密码框同样施加（浏览器本身已按圆点显示），以便统一登记与跟踪。`select` 的选中项不是文本输入，只登记位置。明文从一开始就不出现在屏幕上；下面的黑框是第二层。
-- 位置跟踪：登记过的元素按登记时拿到的元素本身（不是按文档级查询）在其后每一步结束时重新测量，录制窗口外框变化也要换算；每出现一个新位置，写方 **MUST** 按它的时间窗追加一条 `masks[]`（同一 `case` / `step`）。元素所在的文档已被替换（跳转）或标签页已关闭时不再绘制，不必追加。位置无法界定（测量失败、找不到已登记的元素、元素在同一文档里被移出——页面可能重建了输入框而新节点不带保护、圆点保护被页面去掉、元素在 iframe 里、窗口位移无法换算）时 **MUST** 删除视频，`removed_reason` 为 `mask_failed`。
+- 位置跟踪：登记过的元素按登记时拿到的元素本身（不是按文档级查询）在其后每一步结束时重新测量，浏览器窗口外框（`window_pt`）移动也要换算；每出现一个新位置，写方 **MUST** 按它的时间窗追加一条 `masks[]`（同一 `case` / `step`）。元素所在的文档已被替换（跳转）或标签页已关闭时不再绘制，不必追加。位置无法界定（测量失败、找不到已登记的元素、元素在同一文档里被移出——页面可能重建了输入框而新节点不带保护、圆点保护被页面去掉、元素在 iframe 里、窗口位移无法换算）时 **MUST** 删除视频，`removed_reason` 为 `mask_failed`。
 - 区域：该步定位到的元素矩形，从页面视口坐标换算到屏幕点、再到物理像素、再到成片像素，四周外扩 6 px 后裁到画面内；登记在 `masks[].rect_px`。
 - 时间窗：从该步开始前到该用例结束后，两端各外扩 300 ms + 该段 `alignment.error_ms` + 一帧时长（`error_ms` 为 null 时按 1000 ms 计），以吸收对齐误差；登记在 `masks[].start_ms` / `end_ms`（裁到段内）。
 - 写方 **MUST** 用实心黑框覆盖该区域重新编码出成片，关键帧 **MUST** 从打码后的成片抽取。对应 step 行 `masked: true`。
@@ -284,7 +284,7 @@
 
 ## 7. 段与多端接入
 
-- 一段（segment）是一条有统一换算关系（同一个 `anchor_wall_ms`）的连续录像。第一期一次运行至多一段 Web 录像：从第一个 Web 用例的窗口摆好后开始，到整次运行结束停止；两个 Web 用例之间（跑 API 等用例时）也在录，画面是固定位置的空白 Chrome 窗口。
+- 一段（segment）是一条有统一换算关系（同一个 `anchor_wall_ms`）的连续录像。第一期一次运行至多一段 Web 录像：从第一个 Web 用例的窗口摆好后开始，到整次运行结束停止；两个 Web 用例之间（跑 API 等用例时）也在录，画面是固定位置的空白页面。
 - 以后接入 Android / 桌面 / 远程桌面录制时：新增段，`side` 为该端，`recorder` 为新的录制器标识，`capture` 用新的 `kind` 描述该端的几何，`alignment.method` 可以是新方法；该端事件的 `segment` 指向它的段、`recorded` 按同一规则计算。多段 **MAY** 各自一个文件，也 **MAY** 拼进同一文件（同一文件内各段的 `[start_ms, end_ms]` 不重叠）。这些都不改变任何已有字段的语义，属于同一主版本内的扩展。
 - 读方按事件的 `segment` 找到段，再按段的 `file` 打开文件、按 `video_ms` 定位；**MUST NOT** 假设只有一段或文件名总是 `process.mp4`。
 

@@ -368,7 +368,7 @@
                   },
                   "window_pt": {
                     "type": "object",
-                    "description": "屏幕点矩形（左上原点）",
+                    "description": "录制开始时的浏览器窗口外框（屏幕点矩形，左上原点，含标签栏、地址栏）；不是录制区域，只用来检测窗口移动",
                     "required": [
                       "x",
                       "y",
@@ -396,7 +396,7 @@
                   },
                   "content_origin_pt": {
                     "type": "object",
-                    "description": "屏幕点坐标",
+                    "description": "页面内容区（视口）左上角（屏幕点），录制区域的原点",
                     "required": [
                       "x",
                       "y"
