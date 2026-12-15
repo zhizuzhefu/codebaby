@@ -790,12 +790,15 @@ pub struct PlannedFrame {
     pub video_ms: u64,
     /// `<video_ms 8 位>-c<用例>-s<步号>-start|end.jpg`
     pub name: String,
-    /// trace 事件序号
+    /// 第一个引用该帧的 trace 事件序号
     pub seq: usize,
+    /// 引用该帧的全部 trace 事件序号（含 `seq`，升序无重复）：同一帧只抽一个文件，但每个引用它的步骤都要列出它
+    pub seqs: Vec<usize>,
 }
 
-/// 每个录到的步骤的开始 / 结束各一帧。帧号 = floor(video_ms × fps / 1000)，晚于段末的步骤不计划，
-/// 同帧只留第一个（先开始帧），按帧号升序，超过 `limit` 时保留靠前的
+/// 每个录到的步骤的开始 / 结束各一帧。帧号 = floor(video_ms × fps / 1000)，晚于段末的步骤不计划。
+/// 同帧只抽一个文件（去重针对文件，不针对引用）：文件名取第一个引用者的，`seqs` 记下全部引用者；
+/// 按帧号升序，超过 `limit` 时保留靠前的
 pub fn plan_step_frames(
     events: &[TraceEvent],
     fps: u32,
@@ -825,13 +828,33 @@ pub fn plan_step_frames(
                 video_ms: ms,
                 name: format!("{ms:08}-c{case}-s{step}-{tag}.jpg"),
                 seq,
+                seqs: vec![seq],
             });
         }
     }
     plan.sort_by_key(|p| p.frame); // 稳定排序：同帧保持构造顺序
-    plan.dedup_by_key(|p| p.frame);
-    plan.truncate(limit);
-    plan
+    let mut merged: Vec<PlannedFrame> = vec![];
+    for p in plan {
+        match merged.last_mut() {
+            Some(last) if last.frame == p.frame => {
+                for q in p.seqs {
+                    if !last.seqs.contains(&q) {
+                        last.seqs.push(q);
+                    }
+                }
+            }
+            _ => merged.push(p),
+        }
+    }
+    merged.truncate(limit);
+    merged
+}
+
+/// 计划展开成 `attach_keyframes` 的 `(事件序号, 文件名)`：共享同一帧的每个步骤都得到该文件
+pub fn frame_refs(plan: &[PlannedFrame]) -> Vec<(usize, String)> {
+    plan.iter()
+        .flat_map(|p| p.seqs.iter().map(|q| (*q, p.name.clone())))
+        .collect()
 }
 
 /// 把步骤帧与场景帧的相对路径（`keyframes/<名>`）挂到对应步骤；返回没挂到任何步骤的场景帧
@@ -2128,6 +2151,65 @@ mod tests {
             TraceEvent::Step { keyframes, .. } => assert!(keyframes.is_empty()),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn adjacent_steps_share_one_frame_file_and_both_reference_it() {
+        // 第 1 步 [1000, 1500]，第 2 步 [1500, 2000] @10fps：第 1 步结束帧与第 2 步开始帧同为第 15 帧
+        let r = report(vec![ui_case(
+            "w",
+            Protocol::Web,
+            WEB_A,
+            vec![
+                step(1, "click", "甲", 0, 500),
+                step(2, "click", "乙", 500, 500),
+            ],
+            20_000,
+            6_000,
+        )]);
+        let clocks = BTreeMap::from([(
+            WEB_A.to_string(),
+            CaseClock {
+                steps_started_wall_ms: 15_500,
+                ended_wall_ms: 15_700,
+            },
+        )]);
+        let mut ev = build_trace(&TraceInput {
+            report: &r,
+            artifacts_rel: ART,
+            clocks: &clocks,
+            segments: &[seg()],
+            recorded_sides: &[Side::Web],
+            gaps: &[],
+            occlusions: &[],
+            masks: &[],
+        });
+        let plan = plan_step_frames(&ev, 10, 8_000, 300);
+        // 帧号 15 在计划里只出现一次，但被两个步骤引用
+        let shared: Vec<&PlannedFrame> = plan.iter().filter(|p| p.frame == 15).collect();
+        assert_eq!(shared.len(), 1, "{plan:?}");
+        assert_eq!(shared[0].seqs.len(), 2);
+        let file = shared[0].name.clone();
+        attach_keyframes(&mut ev, &frame_refs(&plan), &[]);
+        let kf = |step: usize| match step_ev(&ev, 0, step) {
+            TraceEvent::Step { keyframes, .. } => keyframes.clone(),
+            _ => unreachable!(),
+        };
+        let want = format!("{KEYFRAME_DIR}/{file}");
+        // 每一步都有开始与结束两张画面证据：两步都列出共享的那个文件
+        assert!(
+            kf(1).contains(&want) && kf(2).contains(&want),
+            "{:?} {:?}",
+            kf(1),
+            kf(2)
+        );
+        assert_eq!(kf(1).len(), 2);
+        assert_eq!(kf(2).len(), 2);
+        // 磁盘上要抽的文件名不重复
+        let mut names: Vec<_> = plan.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), plan.len());
     }
 
     // ───── 区间换算 ─────
