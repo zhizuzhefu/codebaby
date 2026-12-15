@@ -1,1 +1,908 @@
-//! macOS 屏幕几何、权限与遮挡采样（Task 5 实现）
+//! 屏幕几何、录屏权限与遮挡采样（D9 / D14 / D20）。
+//!
+//! 纯函数部分（换算、判定、合并）不依赖平台；系统调用（主显示器、权限、窗口列表）只在 macOS 实现，
+//! 其他平台返回 None / 空。不读取、不记录窗口标题（`kCGWindowName`）。
+use super::{OcclusionKind, OcclusionWall, PtRect, PxRect};
+use crate::engine::ui::Rect;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// 主显示器：点坐标边界与物理像素尺寸
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayInfo {
+    pub bounds_pt: PtRect,
+    pub pixel_w: u32,
+    pub pixel_h: u32,
+}
+
+/// 物理像素 / 屏幕点（按宽度算；边界宽非正或非有限时按 1.0）
+pub fn scale_of(d: &DisplayInfo) -> f64 {
+    let w = d.bounds_pt.w;
+    if w.is_finite() && w > 0.0 && d.pixel_w > 0 {
+        d.pixel_w as f64 / w
+    } else {
+        1.0
+    }
+}
+
+fn even_floor(v: f64) -> u32 {
+    ((v.floor().max(0.0) as u32) / 2) * 2
+}
+
+/// D9：窗口点矩形 ∩ 显示器点矩形，减显示器原点，乘缩放，x / y / w / h 向下取偶数。
+/// 交集为空、不足 2 px 或几何非有限时返回 None（不产生 NaN 坐标）。
+pub fn crop_px(window: PtRect, display: &DisplayInfo) -> Option<PxRect> {
+    if !window.is_finite() || !display.bounds_pt.is_finite() {
+        return None;
+    }
+    let d = display.bounds_pt;
+    let x0 = window.x.max(d.x);
+    let y0 = window.y.max(d.y);
+    let x1 = (window.x + window.w).min(d.x + d.w);
+    let y1 = (window.y + window.h).min(d.y + d.h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let s = scale_of(display);
+    let c = PxRect {
+        x: even_floor((x0 - d.x) * s),
+        y: even_floor((y0 - d.y) * s),
+        w: even_floor((x1 - x0) * s),
+        h: even_floor((y1 - y0) * s),
+    };
+    (c.w >= 2 && c.h >= 2).then_some(c)
+}
+
+/// D9：输出宽 = min(max_width, 裁剪宽) 取偶数；输出高 = 裁剪高 × 输出宽 / 裁剪宽 四舍五入后取偶数（至少 2）
+pub fn output_size(crop: PxRect, max_width: u32) -> (u32, u32) {
+    if crop.w == 0 || crop.h == 0 {
+        return (2, 2);
+    }
+    let w = (crop.w.min(max_width) / 2 * 2).max(2);
+    let h = (crop.h as f64 * w as f64 / crop.w as f64).round() as u32;
+    (w, (h / 2 * 2).max(2))
+}
+
+/// 一段录制的几何：从窗口点矩形到输出像素的全部中间量
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureGeometry {
+    pub window_pt: PtRect,
+    pub content_origin_pt: (f64, f64),
+    pub display: DisplayInfo,
+    pub crop_px: PxRect,
+    pub out: (u32, u32),
+}
+
+/// D14：视口 CSS px 矩形 → 输出像素矩形。视口 CSS px 等于屏幕点（页面缩放 100%）。
+/// 外扩 `pad` 像素后裁到输出画面内；几何非有限或裁完为空时返回 None。
+pub fn viewport_rect_to_output(rect_css: &Rect, g: &CaptureGeometry, pad: u32) -> Option<PxRect> {
+    let vals = [
+        rect_css.x,
+        rect_css.y,
+        rect_css.w,
+        rect_css.h,
+        g.content_origin_pt.0,
+        g.content_origin_pt.1,
+    ];
+    if vals.iter().any(|v| !v.is_finite()) || !g.display.bounds_pt.is_finite() {
+        return None;
+    }
+    if g.crop_px.w == 0 || g.crop_px.h == 0 {
+        return None;
+    }
+    let s = scale_of(&g.display);
+    let k_x = g.out.0 as f64 / g.crop_px.w as f64;
+    let k_y = g.out.1 as f64 / g.crop_px.h as f64;
+    let px = |pt: f64, origin_pt: f64, crop_origin: u32, k: f64| {
+        ((pt - origin_pt) * s - crop_origin as f64) * k
+    };
+    let d = g.display.bounds_pt;
+    let sx = g.content_origin_pt.0 + rect_css.x;
+    let sy = g.content_origin_pt.1 + rect_css.y;
+    let pad = pad as f64;
+    let x0 = (px(sx, d.x, g.crop_px.x, k_x) - pad).floor().max(0.0);
+    let y0 = (px(sy, d.y, g.crop_px.y, k_y) - pad).floor().max(0.0);
+    let x1 = (px(sx + rect_css.w, d.x, g.crop_px.x, k_x) + pad)
+        .ceil()
+        .min(g.out.0 as f64);
+    let y1 = (px(sy + rect_css.h, d.y, g.crop_px.y, k_y) + pad)
+        .ceil()
+        .min(g.out.1 as f64);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(PxRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
+}
+
+// ───────────────────────── 遮挡判定 ─────────────────────────
+
+/// 窗口列表的一项（只含判定所需字段；不含窗口标题）
+#[derive(Debug, Clone, PartialEq)]
+pub struct WinInfo {
+    pub pid: i32,
+    pub layer: i32,
+    pub alpha: f64,
+    pub bounds: PtRect,
+    pub owner: String,
+}
+
+/// 一次采样的判定
+#[derive(Debug, Clone, PartialEq)]
+pub enum Visibility {
+    Clear,
+    NotFrontmost,
+    /// 遮挡者应用名（去重，按前后顺序）
+    Occluded(Vec<String>),
+    Missing,
+}
+
+/// 系统窗口忽略名单：这些进程的窗口是菜单栏、Dock、窗口服务的全屏透明覆盖层等，
+/// 不是用户会感知为「挡住了画面」的应用窗口（依据见 Task 5 报告的真机窗口列表校准）。
+pub const IGNORED_OWNERS: &[&str] = &["Window Server", "Dock", "SystemUIServer", "Control Center"];
+
+fn intersects(a: &PtRect, b: &PtRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// 按列表前后顺序（前 = 上层）判定。跳过 alpha ≤ 0.01、忽略名单内的窗口；
+/// 遇到第一个与区域相交且属于 chrome 的窗口即停，之前相交的他人窗口为遮挡者；
+/// 无遮挡时若第一个 layer = 0 的窗口不属于 chrome 则 NotFrontmost；没有任何 chrome 窗口与区域相交则 Missing。
+pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility {
+    let mut occluders: Vec<String> = Vec::new();
+    let mut first_normal: Option<i32> = None;
+    for w in wins {
+        if w.alpha.is_nan() || w.alpha <= 0.01 || !w.bounds.is_finite() {
+            continue;
+        }
+        if IGNORED_OWNERS.contains(&w.owner.as_str()) {
+            continue;
+        }
+        if w.layer == 0 && first_normal.is_none() {
+            first_normal = Some(w.pid);
+        }
+        if !intersects(&w.bounds, &region) {
+            continue;
+        }
+        if w.pid == chrome_pid {
+            if !occluders.is_empty() {
+                return Visibility::Occluded(occluders);
+            }
+            return match first_normal {
+                Some(pid) if pid != chrome_pid => Visibility::NotFrontmost,
+                _ => Visibility::Clear,
+            };
+        }
+        if !occluders.contains(&w.owner) {
+            occluders.push(w.owner.clone());
+        }
+    }
+    Visibility::Missing
+}
+
+fn kind_of(v: &Visibility) -> Option<OcclusionKind> {
+    match v {
+        Visibility::Clear => None,
+        Visibility::NotFrontmost => Some(OcclusionKind::NotFrontmost),
+        Visibility::Occluded(_) => Some(OcclusionKind::Occluded),
+        Visibility::Missing => Some(OcclusionKind::Missing),
+    }
+}
+
+/// 同类连续样本合并为区间；Clear 不产出区间；区间止 = 最后一个同类样本时刻 + period。
+/// `by` 为区间内出现过的遮挡者并集（按首次出现顺序）。
+pub fn merge_samples(samples: &[(u64, Visibility)], period_ms: u64) -> Vec<OcclusionWall> {
+    let mut out: Vec<OcclusionWall> = Vec::new();
+    let mut open = false;
+    for (t, v) in samples {
+        let Some(kind) = kind_of(v) else {
+            open = false;
+            continue;
+        };
+        let by: &[String] = match v {
+            Visibility::Occluded(b) => b,
+            _ => &[],
+        };
+        match out.last_mut() {
+            Some(last) if open && last.kind == kind => {
+                last.end_wall_ms = t + period_ms;
+                for b in by {
+                    if !last.by.contains(b) {
+                        last.by.push(b.clone());
+                    }
+                }
+            }
+            _ => {
+                out.push(OcclusionWall {
+                    start_wall_ms: *t,
+                    end_wall_ms: t + period_ms,
+                    kind,
+                    by: by.to_vec(),
+                });
+                open = true;
+            }
+        }
+    }
+    out
+}
+
+// ───────────────────────── 采样器 ─────────────────────────
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 后台按周期采样窗口列表；仅在 `set_active(true)` 期间记样本
+pub struct OcclusionSampler {
+    active: Arc<AtomicBool>,
+    stop_tx: mpsc::Sender<()>,
+    handle: Option<JoinHandle<Vec<(u64, Visibility)>>>,
+    period_ms: u64,
+}
+
+impl OcclusionSampler {
+    pub fn start(chrome_pid: i32, region: PtRect, period: Duration) -> Self {
+        Self::start_with(window_list, chrome_pid, region, period)
+    }
+
+    /// 采样函数可注入（单测用）
+    pub fn start_with(
+        sample: fn() -> Vec<WinInfo>,
+        chrome_pid: i32,
+        region: PtRect,
+        period: Duration,
+    ) -> Self {
+        let active = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let flag = active.clone();
+        let handle = std::thread::spawn(move || {
+            let mut samples: Vec<(u64, Visibility)> = Vec::new();
+            let mut was_active = false;
+            loop {
+                if flag.load(Ordering::SeqCst) {
+                    samples.push((now_ms(), classify(&sample(), chrome_pid, region)));
+                    was_active = true;
+                } else if was_active {
+                    // 非活动期间不采样：落一个 Clear 把前后的区间隔开，避免跨用例合并
+                    samples.push((now_ms(), Visibility::Clear));
+                    was_active = false;
+                }
+                match stop_rx.recv_timeout(period) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+            samples
+        });
+        Self {
+            active,
+            stop_tx,
+            handle: Some(handle),
+            period_ms: period.as_millis() as u64,
+        }
+    }
+
+    pub fn set_active(&self, on: bool) {
+        self.active.store(on, Ordering::SeqCst);
+    }
+
+    /// 线程退出并合并
+    pub fn stop(mut self) -> Vec<OcclusionWall> {
+        let _ = self.stop_tx.send(());
+        let samples = self
+            .handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        merge_samples(&samples, self.period_ms)
+    }
+}
+
+impl Drop for OcclusionSampler {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ───────────────────────── 系统调用 ─────────────────────────
+
+/// 主显示器的点边界与物理像素尺寸
+#[cfg(target_os = "macos")]
+pub fn main_display() -> Option<DisplayInfo> {
+    use objc2_core_graphics::{
+        CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID,
+    };
+    let id = CGMainDisplayID();
+    let b = CGDisplayBounds(id);
+    let mode = CGDisplayCopyDisplayMode(id)?;
+    let pw = CGDisplayMode::pixel_width(Some(&mode));
+    let ph = CGDisplayMode::pixel_height(Some(&mode));
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let bounds_pt = PtRect {
+        x: b.origin.x,
+        y: b.origin.y,
+        w: b.size.width,
+        h: b.size.height,
+    };
+    (bounds_pt.is_finite() && bounds_pt.w > 0.0 && bounds_pt.h > 0.0).then_some(DisplayInfo {
+        bounds_pt,
+        pixel_w: pw as u32,
+        pixel_h: ph as u32,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn main_display() -> Option<DisplayInfo> {
+    None
+}
+
+/// 屏幕录制权限（只查询，不弹窗）
+#[cfg(target_os = "macos")]
+pub fn screen_capture_allowed() -> Option<bool> {
+    Some(objc2_core_graphics::CGPreflightScreenCaptureAccess())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn screen_capture_allowed() -> Option<bool> {
+    None
+}
+
+/// D20：`CGWindowListCopyWindowInfo(OnScreenOnly | ExcludeDesktopElements)`，按前后顺序。
+/// 只读 owner pid / layer / alpha / bounds / owner name，不读窗口标题。
+#[cfg(target_os = "macos")]
+pub fn window_list() -> Vec<WinInfo> {
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
+    use objc2_core_graphics::{
+        kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
+        CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    };
+    use std::ffi::c_void;
+
+    let opt = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(arr) = CGWindowListCopyWindowInfo(opt, 0) else {
+        return Vec::new();
+    };
+    let n = arr.count();
+    let mut out = Vec::with_capacity(n.max(0) as usize);
+    for i in 0..n {
+        // SAFETY: 数组元素是 CFDictionary（CGWindowListCopyWindowInfo 的文档契约）；
+        // 字典值的类型按各键的文档断言：pid / layer 为 CFNumber，alpha 为 CFNumber，bounds 为 CFDictionary，owner 为 CFString。
+        unsafe {
+            let dp = arr.value_at_index(i) as *const CFDictionary;
+            let Some(d) = dp.as_ref() else { continue };
+            let get = |key: &CFString| -> *const c_void {
+                d.value(key as *const CFString as *const c_void)
+            };
+            let num = |p: *const c_void, ty: CFNumberType, buf: *mut c_void| -> bool {
+                match (p as *const CFNumber).as_ref() {
+                    Some(n) => n.value(ty, buf),
+                    None => false,
+                }
+            };
+            let mut pid: i32 = 0;
+            let mut layer: i32 = 0;
+            let mut alpha: f64 = 1.0;
+            if !num(
+                get(kCGWindowOwnerPID),
+                CFNumberType::IntType,
+                &mut pid as *mut i32 as *mut c_void,
+            ) {
+                continue;
+            }
+            num(
+                get(kCGWindowLayer),
+                CFNumberType::IntType,
+                &mut layer as *mut i32 as *mut c_void,
+            );
+            num(
+                get(kCGWindowAlpha),
+                CFNumberType::Float64Type,
+                &mut alpha as *mut f64 as *mut c_void,
+            );
+            let mut r = CGRect::default();
+            let bd = (get(kCGWindowBounds) as *const CFDictionary).as_ref();
+            if !CGRectMakeWithDictionaryRepresentation(bd, &mut r) {
+                continue;
+            }
+            let owner = (get(kCGWindowOwnerName) as *const CFString)
+                .as_ref()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            out.push(WinInfo {
+                pid,
+                layer,
+                alpha,
+                bounds: PtRect {
+                    x: r.origin.x,
+                    y: r.origin.y,
+                    w: r.size.width,
+                    h: r.size.height,
+                },
+                owner,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn window_list() -> Vec<WinInfo> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn pt(x: f64, y: f64, w: f64, h: f64) -> PtRect {
+        PtRect { x, y, w, h }
+    }
+    fn disp(w: f64, h: f64, pw: u32, ph: u32) -> DisplayInfo {
+        DisplayInfo {
+            bounds_pt: pt(0.0, 0.0, w, h),
+            pixel_w: pw,
+            pixel_h: ph,
+        }
+    }
+    fn px(x: u32, y: u32, w: u32, h: u32) -> PxRect {
+        PxRect { x, y, w, h }
+    }
+
+    #[test]
+    fn scale_of_retina_plain_fractional() {
+        assert_eq!(scale_of(&disp(1512.0, 982.0, 3024, 1964)), 2.0);
+        assert_eq!(scale_of(&disp(1920.0, 1080.0, 1920, 1080)), 1.0);
+        assert_eq!(scale_of(&disp(1710.0, 1107.0, 3420, 2214)), 2.0);
+        let s = scale_of(&disp(1440.0, 900.0, 2880, 1800));
+        assert_eq!(s, 2.0);
+        let f = scale_of(&disp(1000.0, 600.0, 1500, 900));
+        assert!((f - 1.5).abs() < 1e-9);
+        // 退化输入不产生 NaN / inf
+        assert_eq!(scale_of(&disp(0.0, 0.0, 100, 100)), 1.0);
+        assert_eq!(scale_of(&disp(f64::NAN, 1.0, 100, 100)), 1.0);
+    }
+
+    #[test]
+    fn crop_px_retina_window() {
+        let d = disp(1512.0, 982.0, 3024, 1964);
+        // 点 (100,50) 800x600 → 像素 (200,100) 1600x1200
+        assert_eq!(
+            crop_px(pt(100.0, 50.0, 800.0, 600.0), &d),
+            Some(px(200, 100, 1600, 1200))
+        );
+    }
+
+    #[test]
+    fn crop_px_scale_one() {
+        let d = disp(1920.0, 1080.0, 1920, 1080);
+        assert_eq!(
+            crop_px(pt(10.0, 20.0, 800.0, 600.0), &d),
+            Some(px(10, 20, 800, 600))
+        );
+    }
+
+    #[test]
+    fn crop_px_fractional_scale_floors_each_to_even() {
+        // 缩放 1.5：x=101*1.5=151.5→150，w=801*1.5=1201.5→1200
+        let d = disp(1000.0, 600.0, 1500, 900);
+        assert_eq!(
+            crop_px(pt(101.0, 51.0, 801.0, 401.0), &d),
+            Some(px(150, 76, 1200, 600))
+        );
+    }
+
+    #[test]
+    fn crop_px_odd_alignment() {
+        let d = disp(1920.0, 1080.0, 1920, 1080);
+        assert_eq!(
+            crop_px(pt(11.0, 13.0, 801.0, 601.0), &d),
+            Some(px(10, 12, 800, 600))
+        );
+    }
+
+    #[test]
+    fn crop_px_clips_to_display_bottom_right() {
+        let d = disp(1000.0, 800.0, 2000, 1600);
+        // 窗口 (900,700) 400x400，只剩 100x100 点在屏内 → 200x200 像素
+        assert_eq!(
+            crop_px(pt(900.0, 700.0, 400.0, 400.0), &d),
+            Some(px(1800, 1400, 200, 200))
+        );
+    }
+
+    #[test]
+    fn crop_px_clips_negative_origin_and_display_offset() {
+        let mut d = disp(1000.0, 800.0, 1000, 800);
+        d.bounds_pt.x = 100.0;
+        // 窗口左边在显示器外 50 点
+        assert_eq!(
+            crop_px(pt(50.0, 10.0, 300.0, 100.0), &d),
+            Some(px(0, 10, 250, 100))
+        );
+    }
+
+    #[test]
+    fn crop_px_outside_or_tiny_or_nonfinite_is_none() {
+        let d = disp(1000.0, 800.0, 1000, 800);
+        assert_eq!(crop_px(pt(1000.0, 0.0, 100.0, 100.0), &d), None); // 刚好贴边外
+        assert_eq!(crop_px(pt(-500.0, -500.0, 100.0, 100.0), &d), None);
+        assert_eq!(crop_px(pt(10.0, 10.0, 1.0, 100.0), &d), None); // 宽不足 2 px
+        assert_eq!(crop_px(pt(f64::NAN, 0.0, 100.0, 100.0), &d), None);
+        assert_eq!(crop_px(pt(0.0, 0.0, f64::INFINITY, 100.0), &d), None);
+    }
+
+    #[test]
+    fn output_size_examples() {
+        assert_eq!(output_size(px(0, 0, 1600, 1200), 1280), (1280, 960));
+        assert_eq!(output_size(px(0, 0, 800, 600), 1280), (800, 600)); // 不放大
+                                                                       // 1710 点 ↔ 3420 像素：裁剪宽 3420 → 输出 1280，高 2214*1280/3420=828.6→829→828
+        assert_eq!(output_size(px(0, 0, 3420, 2214), 1280), (1280, 828));
+        // 奇数 max_width 取偶数
+        assert_eq!(output_size(px(0, 0, 1600, 1200), 1001), (1000, 750));
+        assert_eq!(output_size(px(0, 0, 0, 0), 1280), (2, 2));
+        // 裁决：先四舍五入再向下取偶数（2000*1280/3000=853.33→853→852），与 Task 4 fit_long_side 一致
+        assert_eq!(output_size(px(0, 0, 3000, 2000), 1280), (1280, 852));
+    }
+
+    fn geom() -> CaptureGeometry {
+        let display = disp(1512.0, 982.0, 3024, 1964);
+        let window_pt = pt(100.0, 50.0, 800.0, 600.0);
+        let crop = crop_px(window_pt, &display).unwrap(); // (200,100,1600,1200)
+        CaptureGeometry {
+            window_pt,
+            content_origin_pt: (100.0, 130.0), // 标签栏 / 工具栏占 80 点
+            display,
+            crop_px: crop,
+            out: output_size(crop, 800), // (800,600)，比例 0.5
+        }
+    }
+
+    #[test]
+    fn viewport_rect_maps_to_expected_pixels() {
+        let g = geom();
+        // 视口 (10,20) 100x40 → 屏幕点 (110,150) → 像素 (220,300) → 减裁剪原点 (20,200) → ×0.5 = (10,100)，尺寸 200x80 → 100x40
+        let r = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        assert_eq!(
+            viewport_rect_to_output(&r, &g, 0),
+            Some(px(10, 100, 100, 40))
+        );
+        // 外扩 6 px
+        assert_eq!(viewport_rect_to_output(&r, &g, 6), Some(px(4, 94, 112, 52)));
+    }
+
+    #[test]
+    fn viewport_rect_padding_clamped_to_frame() {
+        let g = geom();
+        // 贴左上角
+        let r = Rect {
+            x: 0.0,
+            y: -80.0,
+            w: 20.0,
+            h: 90.0,
+        };
+        let got = viewport_rect_to_output(&r, &g, 6).unwrap();
+        assert_eq!((got.x, got.y), (0, 0));
+        // 贴右下角：窗口右下对应视口 (800,520)，外扩后裁到 800x600
+        let r = Rect {
+            x: 790.0,
+            y: 510.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        let got = viewport_rect_to_output(&r, &g, 6).unwrap();
+        assert!(got.x + got.w <= 800 && got.y + got.h <= 600, "{got:?}");
+        assert_eq!((got.x + got.w, got.y + got.h), (800, 600));
+    }
+
+    #[test]
+    fn viewport_rect_outside_or_nonfinite_is_none() {
+        let g = geom();
+        let far = Rect {
+            x: 5000.0,
+            y: 5000.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        assert_eq!(viewport_rect_to_output(&far, &g, 6), None);
+        let nan = Rect {
+            x: f64::NAN,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        assert_eq!(viewport_rect_to_output(&nan, &g, 6), None);
+        let mut bad = g;
+        bad.content_origin_pt = (f64::INFINITY, 0.0);
+        let r = Rect {
+            x: 1.0,
+            y: 1.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        assert_eq!(viewport_rect_to_output(&r, &bad, 0), None);
+    }
+
+    fn win(pid: i32, owner: &str, layer: i32, alpha: f64, b: PtRect) -> WinInfo {
+        WinInfo {
+            pid,
+            layer,
+            alpha,
+            bounds: b,
+            owner: owner.to_string(),
+        }
+    }
+    const CHROME: i32 = 100;
+    fn region() -> PtRect {
+        pt(100.0, 100.0, 800.0, 600.0)
+    }
+    fn chrome_win() -> WinInfo {
+        win(
+            CHROME,
+            "Google Chrome",
+            0,
+            1.0,
+            pt(100.0, 100.0, 800.0, 600.0),
+        )
+    }
+
+    #[test]
+    fn classify_table() {
+        let other_over = win(200, "Notes", 0, 1.0, pt(300.0, 300.0, 200.0, 200.0));
+        let other_away = win(201, "Mail", 0, 1.0, pt(2000.0, 0.0, 200.0, 200.0));
+        let ghost = win(202, "Overlay", 0, 0.0, pt(0.0, 0.0, 3000.0, 3000.0));
+        let dock = win(300, "Dock", 20, 1.0, pt(0.0, 0.0, 3000.0, 3000.0));
+        let chrome_popup = win(
+            CHROME,
+            "Google Chrome",
+            3,
+            1.0,
+            pt(200.0, 200.0, 100.0, 100.0),
+        );
+        let cases: Vec<(&str, Vec<WinInfo>, Visibility)> = vec![
+            (
+                "无遮挡",
+                vec![chrome_win(), other_away.clone()],
+                Visibility::Clear,
+            ),
+            (
+                "他人窗口在上且相交",
+                vec![other_over.clone(), chrome_win()],
+                Visibility::Occluded(vec!["Notes".into()]),
+            ),
+            (
+                "他人窗口在下不算遮挡",
+                vec![chrome_win(), other_over.clone()],
+                Visibility::Clear,
+            ),
+            (
+                "遮挡者去重且保持顺序",
+                vec![
+                    other_over.clone(),
+                    win(203, "Notes", 0, 1.0, pt(310.0, 310.0, 50.0, 50.0)),
+                    win(204, "Slack", 0, 1.0, pt(320.0, 320.0, 50.0, 50.0)),
+                    chrome_win(),
+                ],
+                Visibility::Occluded(vec!["Notes".into(), "Slack".into()]),
+            ),
+            (
+                "Chrome 自己的弹出窗口在上",
+                vec![chrome_popup, chrome_win()],
+                Visibility::Clear,
+            ),
+            (
+                "透明窗口被跳过",
+                vec![ghost, chrome_win()],
+                Visibility::Clear,
+            ),
+            (
+                "忽略名单内的覆盖层被跳过",
+                vec![dock, chrome_win()],
+                Visibility::Clear,
+            ),
+            (
+                "Chrome 不在列表",
+                vec![other_over.clone(), other_away.clone()],
+                Visibility::Missing,
+            ),
+            ("空列表", vec![], Visibility::Missing),
+            (
+                "Chrome 窗口不与区域相交",
+                vec![win(
+                    CHROME,
+                    "Google Chrome",
+                    0,
+                    1.0,
+                    pt(5000.0, 0.0, 10.0, 10.0),
+                )],
+                Visibility::Missing,
+            ),
+            (
+                "最前窗口不是 Chrome 且不相交 → 不在最前",
+                vec![other_away, chrome_win()],
+                Visibility::NotFrontmost,
+            ),
+        ];
+        for (name, wins, want) in cases {
+            assert_eq!(classify(&wins, CHROME, region()), want, "{name}");
+        }
+    }
+
+    fn s(t: u64, v: Visibility) -> (u64, Visibility) {
+        (t, v)
+    }
+    fn wall(a: u64, b: u64, kind: OcclusionKind, by: &[&str]) -> OcclusionWall {
+        OcclusionWall {
+            start_wall_ms: a,
+            end_wall_ms: b,
+            kind,
+            by: by.iter().map(|x| x.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn merge_samples_cases() {
+        use Visibility::*;
+        assert!(merge_samples(&[], 250).is_empty());
+        assert!(merge_samples(&[s(0, Clear), s(250, Clear)], 250).is_empty());
+        // 抖动：Clear 把两段隔开
+        let v = vec![
+            s(0, Occluded(vec!["A".into()])),
+            s(250, Occluded(vec!["A".into(), "B".into()])),
+            s(500, Clear),
+            s(750, Occluded(vec!["A".into()])),
+        ];
+        assert_eq!(
+            merge_samples(&v, 250),
+            vec![
+                wall(0, 500, OcclusionKind::Occluded, &["A", "B"]),
+                wall(750, 1000, OcclusionKind::Occluded, &["A"]),
+            ]
+        );
+        // 不同类相邻：各自成段
+        let v = vec![s(0, NotFrontmost), s(250, Missing), s(500, Missing)];
+        assert_eq!(
+            merge_samples(&v, 250),
+            vec![
+                wall(0, 250, OcclusionKind::NotFrontmost, &[]),
+                wall(250, 750, OcclusionKind::Missing, &[]),
+            ]
+        );
+        // 首尾开区间：从第一个样本就遮挡、到最后一个样本仍遮挡
+        let v = vec![s(1000, Missing), s(1250, Missing)];
+        assert_eq!(
+            merge_samples(&v, 250),
+            vec![wall(1000, 1500, OcclusionKind::Missing, &[])]
+        );
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn fake_list() -> Vec<WinInfo> {
+        // 偶数次调用被遮挡，奇数次干净
+        let n = CALLS.fetch_add(1, Ordering::SeqCst);
+        let chrome = win(
+            CHROME,
+            "Google Chrome",
+            0,
+            1.0,
+            pt(100.0, 100.0, 800.0, 600.0),
+        );
+        if n.is_multiple_of(2) {
+            vec![
+                win(200, "Notes", 0, 1.0, pt(300.0, 300.0, 50.0, 50.0)),
+                chrome,
+            ]
+        } else {
+            vec![chrome]
+        }
+    }
+    fn always_occluded() -> Vec<WinInfo> {
+        vec![
+            win(200, "Notes", 0, 1.0, pt(300.0, 300.0, 50.0, 50.0)),
+            win(
+                CHROME,
+                "Google Chrome",
+                0,
+                1.0,
+                pt(100.0, 100.0, 800.0, 600.0),
+            ),
+        ]
+    }
+
+    #[test]
+    fn sampler_inactive_records_nothing() {
+        let sm = OcclusionSampler::start_with(
+            always_occluded,
+            CHROME,
+            region(),
+            Duration::from_millis(10),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(sm.stop().is_empty());
+    }
+
+    #[test]
+    fn sampler_records_only_while_active_and_separates_spans() {
+        let sm = OcclusionSampler::start_with(
+            always_occluded,
+            CHROME,
+            region(),
+            Duration::from_millis(10),
+        );
+        sm.set_active(true);
+        std::thread::sleep(Duration::from_millis(100));
+        sm.set_active(false);
+        std::thread::sleep(Duration::from_millis(60));
+        sm.set_active(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let walls = sm.stop();
+        assert_eq!(walls.len(), 2, "{walls:?}");
+        assert!(walls
+            .iter()
+            .all(|w| w.kind == OcclusionKind::Occluded && w.by == ["Notes"]));
+        assert!(walls[0].end_wall_ms <= walls[1].start_wall_ms);
+    }
+
+    #[test]
+    fn sampler_alternating_list_yields_multiple_intervals() {
+        CALLS.store(0, Ordering::SeqCst);
+        let sm =
+            OcclusionSampler::start_with(fake_list, CHROME, region(), Duration::from_millis(10));
+        sm.set_active(true);
+        std::thread::sleep(Duration::from_millis(150));
+        let walls = sm.stop();
+        assert!(walls.len() >= 3, "{walls:?}");
+        assert!(walls.iter().all(|w| w.by == ["Notes"]));
+    }
+
+    #[test]
+    fn sampler_stop_returns_promptly_with_long_period() {
+        let sm = OcclusionSampler::start_with(
+            always_occluded,
+            CHROME,
+            region(),
+            Duration::from_secs(30),
+        );
+        let t = std::time::Instant::now();
+        let _ = sm.stop();
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_main_display_and_window_list() {
+        let d = main_display().expect("main display");
+        assert!(scale_of(&d) >= 1.0, "{d:?}");
+        assert!(d.bounds_pt.is_finite());
+        let wins = window_list(); // 不断言内容，只要不 panic
+        assert!(wins.iter().all(|w| w.bounds.is_finite()));
+        assert!(screen_capture_allowed().is_some());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_returns_none_or_empty() {
+        assert!(main_display().is_none());
+        assert!(screen_capture_allowed().is_none());
+        assert!(window_list().is_empty());
+    }
+}

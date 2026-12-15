@@ -64,6 +64,8 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-vision = "0.3"
 objc2-core-foundation = "0.3"
+# 屏幕几何、录屏权限（只查询不弹窗）与窗口列表（遮挡检测）：只读系统窗口服务，不读窗口标题
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay", "CGWindow", "CGGeometry"] }
 # 本机通知：进程内调用系统自带的 UserNotifications 框架（仅在有 bundle ID 的 .app 内触发）
 objc2-user-notifications = { version = "0.3", default-features = false, features = [
     "std",
