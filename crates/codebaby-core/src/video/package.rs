@@ -2187,7 +2187,7 @@ mod tests {
         assert!(a.contains(r#"{"user":"u1"}"#));
     }
 
-    /// m-5：录屏开启且有涂黑区间时 process.md 有「涂黑时段」节，落在区间内的步骤标「该步画面已部分或全部涂黑」；
+    /// m-5：录屏开启且有涂黑区间时 process.md 有「涂黑时段」节，与区间有重叠（两端各放宽一帧）的步骤标「该步画面已部分或全部涂黑」；
     /// 区间为空或录屏关闭时没有该节、没有标注
     #[test]
     fn markdown_lists_blackouts_and_marks_blacked_steps() {
