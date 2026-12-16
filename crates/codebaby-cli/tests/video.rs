@@ -784,6 +784,121 @@ fn leak_scan_ignores_occluded_frames_only() {
     }
 }
 
+/// 离线（AC1 / AC2 / D1 / D4）：真实 ffmpeg 按 codebaby 的涂黑计划与打码参数重编码一段合成白画面
+/// （lavfi，不碰屏幕，320×240、10 fps、3 s）。用例区间覆盖 [0, 2600] ms，occluded [500, 1000]、
+/// not_frontmost [1500, 2000]、missing [2300, 2400]，外扩 100 ms：
+/// 涂黑区间内的帧均值 ≈ 0；区间外（含 not_frontmost 时段）保持白色；时长、帧率、尺寸不变。
+/// 没有 ffmpeg / ffprobe 时跳过
+#[test]
+fn blackout_reencode_blacks_only_planned_spans() {
+    use codebaby_core::video::ffmpeg::{self, Encoder};
+    use codebaby_core::video::package::{self, SegmentClock};
+    use codebaby_core::video::{CaseClock, OcclusionKind, OcclusionWall};
+    let Ok(ff) = ffmpeg::locate() else {
+        println!("跳过：找不到 ffmpeg");
+        return;
+    };
+    let ffprobe = ff.with_file_name("ffprobe");
+    if !ffprobe.is_file() {
+        println!("跳过：ffmpeg 旁边没有 ffprobe");
+        return;
+    }
+    let tools = RealTools {
+        ffmpeg: ff.clone(),
+        ffprobe,
+    };
+    let encoders = Command::new(&ff)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .unwrap();
+    let encoders = ffmpeg::parse_encoders(&String::from_utf8_lossy(&encoders.stdout));
+    let encoder = if encoders.iter().any(|e| e == "libx264") {
+        Encoder::X264
+    } else if encoders.iter().any(|e| e == "h264_videotoolbox") {
+        Encoder::VideoToolbox
+    } else {
+        println!("跳过：ffmpeg 没有 libx264 / h264_videotoolbox");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let raw = dir.path().join("raw.mp4");
+    let st = Command::new(&ff)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=c=white:s=320x240:r=10:d=3")
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(&raw)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    const A: u64 = 1_000_000;
+    let seg = SegmentClock {
+        index: 0,
+        anchor_wall_ms: A,
+        end_ms: 3_000,
+    };
+    let occ = |s: u64, e: u64, kind| OcclusionWall {
+        start_wall_ms: A + s,
+        end_wall_ms: A + e,
+        kind,
+        by: vec![],
+    };
+    let blackouts = package::plan_blackouts(
+        &[CaseClock {
+            steps_started_wall_ms: A,
+            ended_wall_ms: A + 2_600,
+        }],
+        &[
+            occ(500, 1_000, OcclusionKind::Occluded),
+            occ(1_500, 2_000, OcclusionKind::NotFrontmost),
+            occ(2_300, 2_400, OcclusionKind::Missing),
+        ],
+        &seg,
+        100,
+    );
+    let spans = package::blackout_union(&blackouts);
+    assert_eq!(spans, vec![(400, 1_100), (2_200, 3_000)], "{blackouts:?}");
+    let out = dir.path().join("process.mp4");
+    let args = ffmpeg::mask_args(&raw, &out, &[], &spans, encoder, 10);
+    let st = Command::new(&ff).args(&args).status().unwrap();
+    assert!(st.success(), "{args:?}");
+
+    // D4：尺寸、帧率、帧数不变
+    let probe = ffprobe_json(&tools, &out);
+    assert_eq!(probe["streams"][0]["avg_frame_rate"], "10/1");
+    let size = probe_size(&tools, &out);
+    assert_eq!(size, (320, 240));
+    let mut means = vec![];
+    let frames = scan_frames(&tools, &out, size, |_, px| {
+        means.push(px.iter().map(|v| *v as f64).sum::<f64>() / px.len() as f64);
+    });
+    assert_eq!(frames, 30);
+    let mut black = 0;
+    let mut kept = 0;
+    for (n, mean) in means.iter().enumerate() {
+        let t = n as u64 * 100;
+        // 边界各让一帧（cfr 重采样时边界帧可能取自相邻输入帧）
+        let inside = spans.iter().any(|(a, b)| t > *a && t + 100 <= *b);
+        let outside = spans.iter().all(|(a, b)| t + 100 < *a || t > b + 100);
+        if inside {
+            assert!(*mean < 5.0, "第 {n} 帧（{t} ms）应已涂黑，均值 {mean:.1}");
+            black += 1;
+        } else if outside {
+            assert!(
+                *mean > 200.0,
+                "第 {n} 帧（{t} ms）应保持原样，均值 {mean:.1}"
+            );
+            kept += 1;
+        }
+    }
+    // 肯定对照：两类帧都真实存在（not_frontmost 时段 1500–2000 ms 在「保持原样」里）
+    assert!(
+        black >= 12 && kept >= 10,
+        "black={black} kept={kept} {means:?}"
+    );
+    assert!(means[17] > 200.0, "not_frontmost 时段不涂黑");
+}
+
 #[test]
 fn keyframe_names_follow_the_contract() {
     assert_eq!(
@@ -1617,6 +1732,11 @@ fn real_web_recording_package() {
         }
     });
 
+    // AC1 / AC4：用例外整帧涂黑、用例中段不黑、关键帧不全黑且不在涂黑区间
+    check("涂黑", &mut || {
+        check_blackouts(&tools, &dir, &manifest, &steps);
+    });
+
     // 关键帧长边 ≤ maxWidth
     check("关键帧尺寸", &mut || {
         for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
@@ -1671,6 +1791,79 @@ fn real_web_recording_package() {
         return;
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// 帧的 RGB 全通道均值
+fn frame_mean(px: &[u8]) -> f64 {
+    px.iter().map(|v| *v as f64).sum::<f64>() / px.len().max(1) as f64
+}
+
+/// AC1 / AC4 真机断言：第一个用例开始前与最后 300 ms 的帧都在 `manifest.blackouts` 里且均值接近 0（黑）；
+/// 肯定对照：第一个步骤（静候）中段的帧不在涂黑区间、也不是黑的。关键帧没有全黑的，
+/// 帧时刻（按帧号，两端各放宽一帧）都不落在涂黑区间
+fn check_blackouts(tools: &RealTools, dir: &Path, manifest: &Value, steps: &[&Value]) {
+    let video = dir.join("process.mp4");
+    let size = probe_size(tools, &video);
+    let seg = &manifest["segments"][0];
+    let fps = seg["fps"].as_u64().unwrap().max(1);
+    let end_ms = seg["end_ms"].as_u64().unwrap();
+    let spans: Vec<(u64, u64)> = manifest["blackouts"]
+        .as_array()
+        .expect("manifest.blackouts")
+        .iter()
+        .map(|b| {
+            (
+                b["start_ms"].as_u64().unwrap(),
+                b["end_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    println!("BLACKOUTS {}", manifest["blackouts"]);
+    let covered = |t: u64| spans.iter().any(|(a, b)| *a <= t && t <= *b);
+    let first_v = steps[0]["video_ms"].as_u64().unwrap();
+    let wait = steps.iter().find(|e| e["action"] == "wait").unwrap();
+    let mid_ms = wait["video_ms"].as_u64().unwrap() + wait["duration_ms"].as_u64().unwrap() / 2;
+    let (mut head, mut tail, mut mid) = (0, 0, None);
+    scan_frames(tools, &video, size, |n, px| {
+        let t = n * 1000 / fps;
+        let mean = frame_mean(px);
+        if t < first_v || t + 300 >= end_ms {
+            assert!(
+                covered(t),
+                "第 {n} 帧（{t} ms）在用例之外却不在涂黑区间 {spans:?}"
+            );
+            assert!(mean < 8.0, "第 {n} 帧（{t} ms）应已涂黑，均值 {mean:.1}");
+            if t < first_v {
+                head += 1;
+            } else {
+                tail += 1;
+            }
+        }
+        if n == mid_ms * fps / 1000 {
+            mid = Some((t, mean));
+        }
+    });
+    println!("BLACKOUT head_frames={head} tail_frames={tail} mid(t, mean)={mid:?}");
+    assert!(tail >= 1, "最后 300 ms 没有帧");
+    let (t, mean) = mid.expect("用例中段帧");
+    assert!(!covered(t), "用例中段 {t} ms 不应涂黑：{spans:?}");
+    assert!(mean > 50.0, "用例中段帧是黑的（均值 {mean:.1}）");
+    let blacked = |ms: u64| {
+        let f = 1000_u64.div_ceil(fps);
+        spans.iter().any(|(a, b)| ms + f >= *a && ms <= b + f)
+    };
+    for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ms = match parse_frame_name(&name) {
+            Some(FrameName::Step { ms, .. }) | Some(FrameName::Scene { ms }) => ms,
+            None => panic!("关键帧文件名不合契约：{name}"),
+        };
+        let frame_ms = ms * fps / 1000 * 1000 / fps;
+        assert!(!blacked(frame_ms), "关键帧 {name} 落在涂黑区间 {spans:?}");
+        let (kw, kh) = probe_size(tools, &e.path());
+        let mean = frame_mean(&decode_rgb(tools, &e.path(), "")[..kw * kh * 3]);
+        assert!(mean >= 8.0, "关键帧 {name} 全黑（均值 {mean:.1}）");
+    }
 }
 
 /// 登录页：账号框（灰字）+ 纯黄背景、粗体橙色文字的密码框（页面别处没有橙色），提交后 300 ms 由脚本跳到

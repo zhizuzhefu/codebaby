@@ -1113,6 +1113,121 @@ pub fn case_index_by_dir(report: &RunReport) -> BTreeMap<String, usize> {
         .collect()
 }
 
+// ───────────────────────── 整帧涂黑 ─────────────────────────
+
+/// D2：一段的整帧涂黑区间（视频毫秒，闭区间）。
+/// `outside_case` = 段内不在任何用例区间 `[steps_started_wall_ms, ended_wall_ms]` 的补集；
+/// `occluded` / `missing` = 对应种类的遮挡区间（`not_frontmost` 不涂，画面仍是 Chrome）。
+/// 每个区间两端各外扩 `pad_ms`（一帧 + 对齐误差），裁到段内 `[0, end_ms]`，同一原因内重叠或相接的合并；
+/// 用例区间本身不收缩（补集按原始用例区间求，外扩只作用在涂黑区间上）。按起点排序
+pub fn plan_blackouts(
+    cases: &[CaseClock],
+    occlusions: &[OcclusionWall],
+    seg: &SegmentClock,
+    pad_ms: u64,
+) -> Vec<ManifestBlackout> {
+    // 有符号的视频毫秒：墙钟早于零点为负，裁剪前不丢信息
+    let end = i128::from(seg.end_ms);
+    let to_v = |wall: u64| i128::from(wall) - i128::from(seg.anchor_wall_ms);
+    let clip = |a: i128, b: i128| (b >= 0 && a <= end && a <= b).then(|| (a.max(0), b.min(end)));
+    let pad = i128::from(pad_ms);
+    let widen = |spans: Vec<(i128, i128)>| -> Vec<(u64, u64)> {
+        merge_spans(
+            spans
+                .into_iter()
+                .filter_map(|(a, b)| clip(a - pad, b + pad))
+                .collect(),
+        )
+        .into_iter()
+        .map(|(a, b)| (a as u64, b as u64))
+        .collect()
+    };
+    // 用例区间（裁到段内）的补集
+    let inside = merge_spans(
+        cases
+            .iter()
+            .filter_map(|c| clip(to_v(c.steps_started_wall_ms), to_v(c.ended_wall_ms)))
+            .collect(),
+    );
+    let mut outside = vec![];
+    let mut cursor = 0;
+    for (a, b) in &inside {
+        if *a > cursor {
+            outside.push((cursor, *a));
+        }
+        cursor = cursor.max(*b);
+    }
+    if inside.is_empty() || cursor < end {
+        outside.push((cursor, end));
+    }
+    let mut out: Vec<ManifestBlackout> = vec![];
+    let mut push = |spans: Vec<(u64, u64)>, reason: BlackoutReason| {
+        out.extend(
+            spans
+                .into_iter()
+                .map(|(start_ms, end_ms)| ManifestBlackout {
+                    segment: seg.index,
+                    start_ms,
+                    end_ms,
+                    reason,
+                }),
+        );
+    };
+    push(widen(outside), BlackoutReason::OutsideCase);
+    for (kind, reason) in [
+        (OcclusionKind::Occluded, BlackoutReason::Occluded),
+        (OcclusionKind::Missing, BlackoutReason::Missing),
+    ] {
+        let spans = occlusions
+            .iter()
+            .filter(|o| o.kind == kind)
+            .map(|o| (to_v(o.start_wall_ms), to_v(o.end_wall_ms)))
+            .collect();
+        push(widen(spans), reason);
+    }
+    out.sort_by_key(|b| b.start_ms); // 稳定排序：同起点保持 outside_case → occluded → missing
+    out
+}
+
+/// 按起点排序，重叠或相接（下一段起点 ≤ 当前段止点）的合并
+fn merge_spans<T: Ord + Copy>(mut spans: Vec<(T, T)>) -> Vec<(T, T)> {
+    spans.sort();
+    let mut merged: Vec<(T, T)> = vec![];
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+/// 全部涂黑区间的并集（不分原因，按起点排序、重叠或相接的合并）：ffmpeg 的 `enable` 与关键帧过滤用
+pub fn blackout_union(blackouts: &[ManifestBlackout]) -> Vec<(u64, u64)> {
+    merge_spans(blackouts.iter().map(|b| (b.start_ms, b.end_ms)).collect())
+}
+
+/// 视频时刻 `ms` 的帧可能被涂黑：落在任一涂黑区间两端各放宽一帧的范围内。
+/// 放宽一帧是因为成片按 cfr 重采样，边界附近的输出帧可能取自区间内的输入帧
+pub fn frame_blacked(ms: u64, spans: &[(u64, u64)], fps: u32) -> bool {
+    let frame = 1_000_u64.div_ceil(u64::from(fps.max(1)));
+    spans
+        .iter()
+        .any(|(a, b)| ms.saturating_add(frame) >= *a && ms <= b.saturating_add(frame))
+}
+
+/// AC4：去掉可能被涂黑的计划步骤帧（按帧号对应的时刻判断），其余保持顺序
+pub fn drop_blacked_frames(
+    plan: Vec<PlannedFrame>,
+    spans: &[(u64, u64)],
+    fps: u32,
+) -> Vec<PlannedFrame> {
+    let fps = fps.max(1);
+    plan.into_iter()
+        .filter(|p| !frame_blacked(p.frame * 1_000 / u64::from(fps), spans, fps))
+        .collect()
+}
+
 // ───────────────────────── 写包前的几何钳制 ─────────────────────────
 
 /// 非有限的几何值会被 serde_json 写成 null，使 manifest 不合规：写包前钳到 0（缩放钳到 1）并记一条 notes
@@ -1915,6 +2030,7 @@ mod tests {
                     h: 4,
                 },
             }],
+            blackouts: vec![],
             keyframes: ManifestKeyframes {
                 count: 0,
                 limit: KEYFRAME_LIMIT,
@@ -2548,6 +2664,197 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), plan.len());
+    }
+
+    // ───── 整帧涂黑（AC1 / AC2 / AC4） ─────
+
+    fn clock(start: u64, end: u64) -> CaseClock {
+        CaseClock {
+            steps_started_wall_ms: start,
+            ended_wall_ms: end,
+        }
+    }
+
+    fn occ(start: u64, end: u64, kind: OcclusionKind) -> OcclusionWall {
+        OcclusionWall {
+            start_wall_ms: start,
+            end_wall_ms: end,
+            kind,
+            by: vec![],
+        }
+    }
+
+    fn spans_of(b: &[ManifestBlackout], reason: BlackoutReason) -> Vec<(u64, u64)> {
+        b.iter()
+            .filter(|x| x.reason == reason)
+            .map(|x| (x.start_ms, x.end_ms))
+            .collect()
+    }
+
+    /// 段：墙钟 [10_000, 20_000] ↔ 视频 [0, 10_000]
+    fn seg10() -> SegmentClock {
+        SegmentClock {
+            index: 0,
+            anchor_wall_ms: 10_000,
+            end_ms: 10_000,
+        }
+    }
+
+    /// AC1：用例区间 → 补集（按视频时间、裁到段内、相邻合并），外扩 pad 只作用在涂黑区间上
+    #[test]
+    fn blackouts_are_the_complement_of_case_intervals() {
+        let cases = [
+            clock(12_000, 13_000),
+            // 与上一个重叠：合并为 [2000, 3500]
+            clock(12_500, 13_500),
+            clock(15_000, 16_000),
+            // 起点早于视频零点：裁成 [0, 500]
+            clock(9_000, 10_500),
+        ];
+        let b = plan_blackouts(&cases, &[], &seg10(), 0);
+        assert_eq!(
+            spans_of(&b, BlackoutReason::OutsideCase),
+            vec![(500, 2_000), (3_500, 5_000), (6_000, 10_000)],
+            "{b:?}"
+        );
+        assert!(b.iter().all(|x| x.segment == 0));
+        // 两端各外扩 pad，裁到段内
+        let b = plan_blackouts(&cases, &[], &seg10(), 100);
+        assert_eq!(
+            spans_of(&b, BlackoutReason::OutsideCase),
+            vec![(400, 2_100), (3_400, 5_100), (5_900, 10_000)]
+        );
+        // 两个用例之间只有 100 ms：外扩后仍不相接，各自一段
+        let b = plan_blackouts(
+            &[clock(12_000, 13_000), clock(13_100, 14_000)],
+            &[],
+            &seg10(),
+            50,
+        );
+        assert_eq!(
+            spans_of(&b, BlackoutReason::OutsideCase),
+            vec![(0, 2_050), (2_950, 3_150), (3_950, 10_000)]
+        );
+        let b = plan_blackouts(
+            &[clock(12_000, 13_000), clock(13_100, 13_150)],
+            &[],
+            &seg10(),
+            100,
+        );
+        assert_eq!(
+            spans_of(&b, BlackoutReason::OutsideCase),
+            vec![(0, 2_100), (2_900, 10_000)],
+            "间隔与短用例外扩后相接，合并为一段"
+        );
+        // 没有用例、用例都在段外 → 整段涂黑
+        for cases in [
+            vec![],
+            vec![clock(1_000, 2_000)],
+            vec![clock(30_000, 31_000)],
+        ] {
+            let b = plan_blackouts(&cases, &[], &seg10(), 100);
+            assert_eq!(
+                spans_of(&b, BlackoutReason::OutsideCase),
+                vec![(0, 10_000)],
+                "{cases:?}"
+            );
+        }
+        // 没收口的用例（ended = steps_started）也不收缩补集：它前后都涂
+        let b = plan_blackouts(&[clock(12_000, 12_000)], &[], &seg10(), 100);
+        assert_eq!(spans_of(&b, BlackoutReason::OutsideCase), vec![(0, 10_000)]);
+        // 用例覆盖整段 → 没有涂黑
+        let b = plan_blackouts(&[clock(9_000, 21_000)], &[], &seg10(), 100);
+        assert!(b.is_empty(), "{b:?}");
+    }
+
+    /// AC2：occluded / missing 涂黑（外扩 pad、裁到段内、同种合并），not_frontmost 不涂；按起点排序
+    #[test]
+    fn blackouts_cover_occluded_and_missing_but_not_not_frontmost() {
+        let cases = [clock(10_000, 20_000)];
+        let occs = [
+            occ(11_000, 11_500, OcclusionKind::Occluded),
+            occ(11_600, 11_700, OcclusionKind::Occluded),
+            occ(13_000, 14_000, OcclusionKind::NotFrontmost),
+            occ(19_900, 21_000, OcclusionKind::Missing),
+            // 视频零点之前开始：裁到 0
+            occ(8_000, 9_950, OcclusionKind::Occluded),
+            // 完全在段外：不输出
+            occ(25_000, 26_000, OcclusionKind::Missing),
+        ];
+        let b = plan_blackouts(&cases, &occs, &seg10(), 100);
+        assert_eq!(
+            spans_of(&b, BlackoutReason::Occluded),
+            vec![(0, 50), (900, 1_800)],
+            "{b:?}"
+        );
+        assert_eq!(spans_of(&b, BlackoutReason::Missing), vec![(9_800, 10_000)]);
+        assert!(spans_of(&b, BlackoutReason::OutsideCase).is_empty());
+        assert_eq!(b.len(), 3, "not_frontmost 不涂：{b:?}");
+        assert!(b.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        // 并集不分原因
+        let all = plan_blackouts(&[clock(12_000, 18_000)], &occs, &seg10(), 0);
+        assert_eq!(
+            blackout_union(&all),
+            vec![(0, 2_000), (8_000, 10_000)],
+            "{all:?}"
+        );
+    }
+
+    /// AC4：帧时刻落在涂黑区间（两端各放宽一帧）内即视为涂黑
+    #[test]
+    fn frame_blacked_widens_spans_by_one_frame() {
+        let spans = [(1_000, 2_000), (5_000, 5_000)];
+        for (ms, want) in [
+            (899, false),
+            (900, true),
+            (1_500, true),
+            (2_100, true),
+            (2_101, false),
+            (4_900, true),
+            (5_100, true),
+            (5_101, false),
+        ] {
+            assert_eq!(frame_blacked(ms, &spans, 10), want, "{ms}");
+        }
+        // 帧长不是整毫秒时向上取整（3 fps → 334 ms）
+        assert!(frame_blacked(666, &[(1_000, 2_000)], 3));
+        assert!(!frame_blacked(665, &[(1_000, 2_000)], 3));
+        assert!(!frame_blacked(1_000, &[], 10));
+    }
+
+    /// AC4：落在涂黑区间内的步骤帧不出图；两帧都被涂黑的步骤 keyframes 为空，其余步骤照常
+    #[test]
+    fn blacked_step_frames_are_dropped_from_the_plan() {
+        let r = mixed_report();
+        let mut ev = trace_with(&r, &[], &[], &[]);
+        let plan = plan_step_frames(&ev, 10, 8_000, 300);
+        assert!(plan.iter().any(|p| p.frame == 15) && plan.iter().any(|p| p.frame == 16));
+        let kept = drop_blacked_frames(plan.clone(), &[(1_450, 1_650)], 10);
+        assert!(
+            kept.iter().all(|p| !(14..=17).contains(&p.frame)),
+            "{kept:?}"
+        );
+        assert!(
+            kept.iter().any(|p| p.frame == 5),
+            "区间外的帧保留：{kept:?}"
+        );
+        assert_eq!(
+            kept.len(),
+            plan.iter()
+                .filter(|p| !(14..=17).contains(&p.frame))
+                .count()
+        );
+        attach_keyframes(&mut ev, &frame_refs(&kept), &[]);
+        match step_ev(&ev, 1, 1) {
+            TraceEvent::Step { keyframes, .. } => assert!(keyframes.is_empty(), "{keyframes:?}"),
+            _ => unreachable!(),
+        }
+        match step_ev(&ev, 1, 0) {
+            TraceEvent::Step { keyframes, .. } => assert!(!keyframes.is_empty()),
+            _ => unreachable!(),
+        }
+        // 没有涂黑区间：计划不变
+        assert_eq!(drop_blacked_frames(plan.clone(), &[], 10), plan);
     }
 
     // ───── 过程包不变式（规范定稿，产出 MUST 满足） ─────

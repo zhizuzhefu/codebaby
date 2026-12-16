@@ -191,6 +191,12 @@ fn sample_manifest() -> Manifest {
                 h: 40,
             },
         }],
+        blackouts: vec![ManifestBlackout {
+            segment: 0,
+            start_ms: 0,
+            end_ms: 450,
+            reason: BlackoutReason::OutsideCase,
+        }],
         keyframes: ManifestKeyframes {
             count: 1,
             limit: KEYFRAME_LIMIT,
@@ -520,6 +526,11 @@ fn every_manifest_enum_value_and_nullable_branch_validates() {
         m.occlusions[0].kind = kind;
         assert_valid(&schema, &serde_json::to_value(&m).unwrap());
     }
+    for reason in all_blackout_reasons() {
+        let mut m = sample_manifest();
+        m.blackouts[0].reason = reason;
+        assert_valid(&schema, &serde_json::to_value(&m).unwrap());
+    }
     // 所有可空字段为 null
     let mut m = sample_manifest();
     m.run.git = Some(ManifestGit {
@@ -645,6 +656,12 @@ fn unknown_enum_values_pass_schema_and_deserialize_to_unknown() {
     assert_eq!(seg.recorder, "scrcpy");
     assert_eq!(seg.alignment.method, AlignmentMethod::Unknown);
     assert_eq!(seg.capture, Some(SegmentCapture::Unknown));
+    // blackouts[].reason 是开放枚举
+    let mut v = serde_json::to_value(sample_manifest()).unwrap();
+    v["blackouts"][0]["reason"] = "screen_locked".into();
+    assert_valid(&schema, &v);
+    let m: Manifest = serde_json::from_value(v).unwrap();
+    assert_eq!(m.blackouts[0].reason, BlackoutReason::Unknown);
 
     let trace = compile(TRACE_SCHEMA);
     let mut ev = serde_json::to_value(step_with(Side::Web, TraceStatus::Passed, false)).unwrap();
@@ -697,6 +714,7 @@ fn unknown_fields_pass_schema_and_deserialize() {
     v["segments"][0]["capture"]["display_id"] = 7.into();
     v["segments"][0]["alignment"]["future"] = Value::Null;
     v["keyframes"]["scene"][0]["future"] = 1.into();
+    v["blackouts"][0]["future"] = 1.into();
     assert_valid(&schema, &v);
     let m: Manifest = serde_json::from_value(v).unwrap();
     assert_eq!(m, sample_manifest());
@@ -990,4 +1008,50 @@ fn schema_known_values_equal_rust_enum_variants() {
         names(&all_occlusion_kinds()),
         "occlusion kind"
     );
+    // 开放枚举：examples 列出已知取值，类型只要求字符串
+    let reason = &man["properties"]["blackouts"]["items"]["properties"]["reason"];
+    assert_eq!(
+        set_of(&reason["examples"]),
+        names(&all_blackout_reasons()),
+        "blackouts.reason"
+    );
+    assert_eq!(reason["type"], "string");
+    assert!(reason.get("enum").is_none(), "blackouts.reason 不得封闭");
+}
+
+/// AC5：blackouts 是同一主版本内的可选新增字段：不在 required 里，0.7.0 写出的（没有该键的）包仍合规、可读
+#[test]
+fn blackouts_are_an_optional_addition() {
+    let man: Value = serde_json::from_str(MANIFEST_SCHEMA).unwrap();
+    let required = set_of(&man["required"]);
+    assert!(!required.contains("blackouts"), "{required:?}");
+    let schema = compile(MANIFEST_SCHEMA);
+    let mut v = serde_json::to_value(sample_manifest()).unwrap();
+    v.as_object_mut().unwrap().remove("blackouts");
+    assert_valid(&schema, &v);
+    let m: Manifest = serde_json::from_value(v).unwrap();
+    assert!(m.blackouts.is_empty());
+    // 写方总是输出该键（空也写 []）
+    let mut m = sample_manifest();
+    m.blackouts.clear();
+    assert_eq!(
+        serde_json::to_value(&m).unwrap()["blackouts"],
+        serde_json::json!([])
+    );
+}
+
+// 编译期守卫：新增变体而不更新列表时无法编译
+fn all_blackout_reasons() -> Vec<BlackoutReason> {
+    let all = vec![
+        BlackoutReason::OutsideCase,
+        BlackoutReason::Occluded,
+        BlackoutReason::Missing,
+    ];
+    for r in &all {
+        match r {
+            BlackoutReason::OutsideCase | BlackoutReason::Occluded | BlackoutReason::Missing => {}
+            BlackoutReason::Unknown => unreachable!(),
+        }
+    }
+    all
 }

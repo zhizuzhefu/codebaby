@@ -558,6 +558,31 @@ pub struct ManifestMask {
     pub rect_px: PxRect,
 }
 
+/// 整帧涂黑的原因（开放枚举）：以后新增原因加变体，消费者忽略未知取值
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BlackoutReason {
+    /// 不在任何 Web 用例区间内（开头、用例之间、结尾）
+    OutsideCase,
+    /// 录制区域被其他应用遮挡（`occlusions[].kind = occluded`）
+    Occluded,
+    /// 找不到 Chrome 窗口（`occlusions[].kind = missing`）
+    Missing,
+    /// 读侧：遇到本版本不认识的原因时落到这里（消费者 MUST 忽略未知取值）；写侧永不产出
+    #[serde(other)]
+    Unknown,
+}
+
+/// 整帧涂黑区间（视频毫秒，闭区间，已裁到段内）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestBlackout {
+    pub segment: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub reason: BlackoutReason,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneKeyframe {
     pub video_ms: u64,
@@ -595,6 +620,9 @@ pub struct Manifest {
     pub gaps: Vec<ManifestGap>,
     pub occlusions: Vec<ManifestOcclusion>,
     pub masks: Vec<ManifestMask>,
+    /// 同一主版本内新增的可选字段（0.7.1 起写出）：旧包里缺失时读作空
+    #[serde(default)]
+    pub blackouts: Vec<ManifestBlackout>,
     pub keyframes: ManifestKeyframes,
     pub notes: Vec<String>,
     pub files: ManifestFiles,

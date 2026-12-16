@@ -419,11 +419,13 @@ fn secs(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
-/// 打码：对每个框串一个 drawbox，重新编码（参数同录制），输出带 faststart。
+/// 打码与整帧涂黑（D1：同一遍重编码）：对每个框串一个 drawbox，`blackouts`（视频毫秒闭区间的并集）
+/// 非空时再串一个全画面黑色填充的 drawbox；重新编码（参数同录制），输出带 faststart。
 pub fn mask_args(
     input: &Path,
     output: &Path,
     boxes: &[MaskBox],
+    blackouts: &[(u64, u64)],
     encoder: Encoder,
     fps: u32,
 ) -> Vec<String> {
@@ -431,21 +433,31 @@ pub fn mask_args(
         .map(String::from)
         .to_vec();
     a.push(input.to_string_lossy().into_owned());
-    if !boxes.is_empty() {
-        let chain: Vec<String> = boxes
+    let mut chain: Vec<String> = boxes
+        .iter()
+        .map(|b| {
+            format!(
+                "drawbox=x={}:y={}:w={}:h={}:color=black@1:t=fill:enable='between(t,{},{})'",
+                b.rect.x,
+                b.rect.y,
+                b.rect.w,
+                b.rect.h,
+                secs(b.start_ms),
+                secs(b.end_ms)
+            )
+        })
+        .collect();
+    if !blackouts.is_empty() {
+        let enable: Vec<String> = blackouts
             .iter()
-            .map(|b| {
-                format!(
-                    "drawbox=x={}:y={}:w={}:h={}:color=black@1:t=fill:enable='between(t,{},{})'",
-                    b.rect.x,
-                    b.rect.y,
-                    b.rect.w,
-                    b.rect.h,
-                    secs(b.start_ms),
-                    secs(b.end_ms)
-                )
-            })
+            .map(|(from, to)| format!("between(t,{},{})", secs(*from), secs(*to)))
             .collect();
+        chain.push(format!(
+            "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='{}'",
+            enable.join("+")
+        ));
+    }
+    if !chain.is_empty() {
         a.push("-vf".into());
         a.push(chain.join(","));
     }
@@ -1237,6 +1249,7 @@ A....D aac                  AAC (Advanced Audio Coding)\n S..... srt  SubRip\n";
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             &boxes,
+            &[],
             Encoder::X264,
             10,
         );
@@ -1250,6 +1263,61 @@ drawbox=x=0:y=5:w=64:h=8:color=black@1:t=fill:enable='between(t,0.000,0.100)'"
         assert!(a.windows(2).any(|w| w == ["-movflags", "+faststart"]));
         assert!(a.contains(&"libx264".to_string()));
         assert_eq!(a.last().unwrap(), "out.mp4");
+    }
+
+    /// D1 / AC1：涂黑区间并集 → 一个全画面黑色填充的 drawbox，接在打码框之后，同一遍重编码
+    #[test]
+    fn mask_args_blackouts_fill_whole_frame() {
+        let boxes = [MaskBox {
+            rect: PxRect {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 40,
+            },
+            start_ms: 1200,
+            end_ms: 3456,
+        }];
+        let vf_of = |a: &[String]| a[a.iter().position(|x| x == "-vf").unwrap() + 1].clone();
+        let a = mask_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &boxes,
+            &[(0, 1_500), (9_000, 12_345)],
+            Encoder::X264,
+            10,
+        );
+        assert_eq!(
+            vf_of(&a),
+            "drawbox=x=10:y=20:w=300:h=40:color=black@1:t=fill:enable='between(t,1.200,3.456)',\
+drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.000,1.500)+between(t,9.000,12.345)'"
+        );
+        assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "只有一遍滤镜");
+        // 只有涂黑、没有打码框
+        let a = mask_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &[],
+            &[(250, 250)],
+            Encoder::VideoToolbox,
+            30,
+        );
+        assert_eq!(
+            vf_of(&a),
+            "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.250,0.250)'"
+        );
+        assert!(a.windows(2).any(|w| w == ["-r", "30"]));
+        // 都没有：不加滤镜（时长、帧率、尺寸参数不变）
+        let a = mask_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &[],
+            &[],
+            Encoder::X264,
+            10,
+        );
+        assert!(!a.contains(&"-vf".to_string()));
+        assert!(a.windows(2).any(|w| w == ["-fps_mode", "cfr"]));
     }
 
     #[test]
@@ -1574,7 +1642,7 @@ frame=2 fps=0.0 size=N/A
                 start_ms: 0,
                 end_ms: 10,
             }];
-            let a = mask_args(&input, &out, &boxes, Encoder::X264, 10);
+            let a = mask_args(&input, &out, &boxes, &[], Encoder::X264, 10);
             run_to_completion(&ok.path, &a, READY).unwrap();
             assert_eq!(std::fs::read_to_string(&out).unwrap(), "payload");
 

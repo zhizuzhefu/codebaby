@@ -10,11 +10,11 @@
 | 文件 | 用途 |
 |---|---|
 | `trace.jsonl` | **唯一事实源**。每行一个 JSON：首行 `run`（运行信息），之后是 `case`（用例）与 `step`（界面步骤），带 `wall_ms`（墙钟）与 `video_ms`（视频里的毫秒位置） |
-| `manifest.json` | 录制参数、视频段、录制缺口（`gaps`）、遮挡时段（`occlusions`）、打码区域（`masks`）、关键帧概况、备注（`notes`） |
+| `manifest.json` | 录制参数、视频段、录制缺口（`gaps`）、遮挡时段（`occlusions`）、打码区域（`masks`）、整帧涂黑区间（`blackouts`，旧版本的包可能没有）、关键帧概况、备注（`notes`） |
 | `process.md` | 由 trace 渲染的可读日志（与 trace 一致；有出入时以 trace 为准） |
 | `steps.vtt` | 字幕：每个录到的步骤一条，起点 = 该步 `video_ms` |
 | `process.mp4` | 真实屏幕录像（可能不存在，见 `manifest.video.removed_reason`） |
-| `keyframes/` | 从打码后的录像抽取的帧：每步开始 / 结束各一帧（`<8 位补零的 video_ms>-c<用例>-s<步号>-start.jpg` / `-end.jpg`），加场景变化帧（`<8 位补零的 video_ms>-scene.jpg`）；重名时末尾再加 `-2` 等序号 |
+| `keyframes/` | 从打码、涂黑后的录像抽取的帧（不取自涂黑区间）：每步开始 / 结束各一帧（`<8 位补零的 video_ms>-c<用例>-s<步号>-start.jpg` / `-end.jpg`），加场景变化帧（`<8 位补零的 video_ms>-scene.jpg`）；重名时末尾再加 `-2` 等序号 |
 
 ## 怎么读
 
@@ -32,6 +32,9 @@
 - `recorded: false` 的事件（API / gRPC / WebSocket / 本机命令 / 移动端 / 桌面端，或落在录制缺口里的步骤）**视频里看不到**，不能用画面复核。
 - `occluded: true` 的步骤或 `manifest.occlusions` 里的时段，画面可能被其他窗口盖住或 Chrome 不在前台——这是录制条件问题，不要当成页面缺陷。
 - 黑色实心矩形是 codebaby 对 secret 输入做的打码（`masked: true`、`manifest.masks`），不是页面缺陷；不要猜测被遮住的内容。
+- **整帧全黑**的时段是 codebaby 按隐私规则做的涂黑（`manifest.blackouts`：不在 Web 用例进行中 `outside_case`、被其他应用遮挡 `occluded`、找不到窗口 `missing`），视频只保留被测页面的画面。
+  遇到涂黑段只写「该段画面已按隐私规则涂黑」，**不得推测**其中的内容，也不要当成页面白屏、闪烁等缺陷；
+  落在涂黑段里的步骤 `video_ms` 照常给出，`step_check` 对这类步骤写 `uncertain`，并在 `evidence` 里注明「该段画面已按隐私规则涂黑」。
 - 文本里的 `****` 是脱敏标记，不是真实取值。
 - 时间有误差：`manifest.segments[].alignment.error_ms` 是对齐误差上界，找画面时把窗口前后放宽这么多毫秒。
 - `estimated: true` 的 **step** 行时间是估算值，不要据此做帧级定位；case 行的时间总是实测的，它的 `estimated` 只表示该用例的步骤时间是估算的。
@@ -104,4 +107,4 @@
 - 只评论 trace 里出现的用例和步骤：`case` / `step` 必须对应 trace 中真实存在的行，**不得编造**未出现在 trace 中的步骤。
 - 结论只是建议，不改变 codebaby 的判定；不要重新给用例打「通过 / 失败」。
 - 证据要具体到时间点或关键帧文件名；看不清就写 `uncertain` 或不下结论，不要猜。
-- 不要在输出里还原、推测或复述任何被打码（`****` 或黑框）的内容。
+- 不要在输出里还原、推测或复述任何被打码（`****` 或黑框）或整帧涂黑的内容。

@@ -21,17 +21,17 @@
 | 文件 | 何时存在（完整包） | 内容 |
 |---|---|---|
 | `trace.jsonl` | 总是 | 统一时间轴，机器可读的**唯一事实源**（第 4 节） |
-| `manifest.json` | 总是 | 格式版本、运行信息、录制参数、段、缺口、遮挡、打码区域、关键帧概况（第 5 节） |
+| `manifest.json` | 总是 | 格式版本、运行信息、录制参数、段、缺口、遮挡、打码区域、涂黑区间、关键帧概况（第 5 节） |
 | `process.md` | 总是 | 由 trace 与 manifest 渲染的可读日志（派生物，第 8 节） |
 | `steps.vtt` | 总是 | WebVTT 字幕，每个录到的步骤一条（派生物，第 8 节） |
 | `ANALYZE.md` | 总是 | 给外部 AI 的分析说明，codebaby 内置的模板（第 9 节） |
-| `keyframes/` | 总是（可以为空） | 从**打码后**的成片抽取的 JPEG 帧（第 8 节） |
-| `process.mp4` | `manifest.video.file` 非 null 时 | 真实屏幕录像（H.264、`yuv420p`、MP4，`moov` 完整），secret 区域已打码 |
+| `keyframes/` | 总是（可以为空） | 从**打码、涂黑后**的成片抽取的 JPEG 帧，不取自涂黑区间（第 8 节） |
+| `process.mp4` | `manifest.video.file` 非 null 时 | 真实屏幕录像（H.264、`yuv420p`、MP4，`moov` 完整），secret 区域已打码，Web 用例之外与被遮挡的时段已整帧涂黑 |
 
-- **完整性**：写方 **MUST** 在其他文件都写完之后最后写 `manifest.json`，并以「写临时文件 + 改名」原子落盘；`manifest.json` 存在即表示包已完整。`process/` 下没有 `manifest.json` 的是**不完整包**（例如运行被强制中断、来不及写包，目录里可能只剩 `process.mp4` 或为空；此时视频要么没有需要打码的区域，要么已被删除）。读方 **MUST** 把它当作不完整包处理：**MUST NOT** 报格式错误，也 **MUST NOT** 按本规范解读其中视频的时间。
+- **完整性**：写方 **MUST** 在其他文件都写完之后最后写 `manifest.json`，并以「写临时文件 + 改名」原子落盘；`manifest.json` 存在即表示包已完整。`process/` 下没有 `manifest.json` 的是**不完整包**（例如运行被强制中断、来不及写包，目录里可能只剩已打码、涂黑的 `process.mp4` 或为空；未经这一遍后处理的录像此时已被删除）。读方 **MUST** 把它当作不完整包处理：**MUST NOT** 报格式错误，也 **MUST NOT** 按本规范解读其中视频的时间。
 - 包内一切路径（`manifest.video.file`、`segments[].file`、step 行的 `screenshot` / `keyframes`、`manifest.keyframes.scene[].file`）**MUST** 相对 `process/`，用 `/` 分隔。`screenshot` 可以用 `../` 指向同一证据目录下的用例截图；读方 **MUST NOT** 跟随解析到证据目录之外的路径。
 - 文件名在本主版本内固定，`manifest.files` 再给一遍；读方 **SHOULD** 以 manifest 为准。
-- `.recording.mp4` 是录制中的中间文件：正常收尾（含一次 Ctrl-C 的收尾）后写方 **MUST NOT** 留下它。收尾期间再次收到中断信号时写方立即退出，**MAY** 留下它，但登记过打码区域、尚未打码时 **MUST** 先删除它（因此留下的只会是不需要打码的录像）。读方 **MUST** 忽略它，也 **MUST** 忽略 `process/` 里其他不认识的文件。
+- `.recording.mp4` 是录制中的中间文件：正常收尾（含一次 Ctrl-C 的收尾）后写方 **MUST NOT** 留下它。收尾期间再次收到中断信号时写方立即退出，但尚未完成打码 / 涂黑时 **MUST** 先删除它（录制总是早于第一个用例开始，开头总要涂黑，所以录制开始后任何时刻都需要后处理）。读方 **MUST** 忽略它，也 **MUST** 忽略 `process/` 里其他不认识的文件。
 - 文本文件为 UTF-8（无 BOM）。`trace.jsonl` 每行一个 JSON 对象，行间以 LF 分隔，末尾可以有一个换行；`manifest.json` 是一个 JSON 对象。
 - 过程包含屏幕画面，属于敏感产物：把视频或关键帧交给外部模型分析前，读方 **SHOULD** 确认该模型服务在团队的数据许可范围内。
 
@@ -43,11 +43,12 @@
 
 - **MUST** 先读 `format`；主版本不认识时 **MUST** 拒绝读取并说明版本，不得猜测字段含义。
 - **MUST** 忽略任何对象里不认识的字段（schema 不封闭对象，就是为了让 v1 的 schema 也能校验同一主版本后来写出的包）。
-- 对**开放枚举**遇到不认识的取值时 **MUST** 忽略该取值所在的属性（当作「本版本不提供这项信息」），**MUST NOT** 报错或拒绝整个包。开放枚举只有这四个：
+- 对**开放枚举**遇到不认识的取值时 **MUST** 忽略该取值所在的属性（当作「本版本不提供这项信息」），**MUST NOT** 报错或拒绝整个包。开放枚举只有这五个：
   - `side`（trace 的 case / step 行、`segments[].side`）：未知端的事件照常按时间轴读，只是不知道是哪一端
   - `segments[].recorder`：只用于展示
   - `segments[].alignment.method`：`anchor_wall_ms` 的换算公式不随方法改变，未知方法照常换算
   - `segments[].capture.kind`：未知 `kind` 的几何整体忽略（等同 `capture` 为 null）
+  - `blackouts[].reason`：未知原因的涂黑区间照常当作「这段画面已涂黑」，只是不知道原因
 - **封闭枚举**的取值在本主版本内固定，读方 **MAY** 对未知取值报错：trace 的 `type`（`run` / `case` / `step`）、`status`、`video.mode`、`video.removed_reason`、`occlusions[].kind`，以及分析结果的 `category`、`severity`、`verdict`。
 - 遇到本主版本后来新增、而当前包里缺失的字段时，**MUST** 按「写这个包的版本不提供该信息」处理，不得报错。
 
@@ -115,7 +116,7 @@
 | `segment` | 整数或 null | 所在段，`manifest.segments` 的下标 |
 | `detail` | 字符串或 null | case 行：错误或首个失败断言；step 行：失败原因或补充说明（已打码） |
 
-`recorded: false` 而 `video_ms` 非 null 的事件（如 API 用例）表示它发生时视频在录，但画面里看不到这一端的操作（画面通常是空闲的空白页面）。
+`recorded: false` 而 `video_ms` 非 null 的事件（如 API 用例）表示它发生时视频在录，但画面里看不到这一端的操作（不在 Web 用例区间内，画面已整帧涂黑，见 `manifest.blackouts`）。
 
 **case 行另有**
 
@@ -146,16 +147,16 @@
 示例（一次运行：一个 Web 用例两步，一个 API 用例）：
 
 ```jsonl
-{"type":"run","seq":0,"format":"codebaby.process/1","run_id":"1797300000000-cli-4242","codebaby_version":"0.6.1","env":"dev","command":"codebaby run --video=always collections","source":"cli","started_wall_ms":1797300000000,"finished_wall_ms":1797300003500,"cancelled":false}
-{"type":"case","seq":1,"side":"web","recorded":false,"case":0,"file":"collections/web/登录.json","name":"登录","status":"passed","wall_ms":1797300000400,"duration_ms":2200,"estimated":false,"video_ms":null,"segment":null,"detail":null,"request":null,"response":null}
-{"type":"step","seq":2,"side":"web","recorded":true,"case":0,"step":0,"action":"fill","title":"填写 密码 ****","status":"passed","wall_ms":1797300001500,"duration_ms":200,"estimated":false,"video_ms":300,"segment":0,"detail":null,"screenshot":"../web-登录/00-fill.jpg","keyframes":["keyframes/00000300-c0-s0-start.jpg","keyframes/00000500-c0-s0-end.jpg"],"occluded":false,"masked":true}
-{"type":"step","seq":3,"side":"web","recorded":true,"case":0,"step":1,"action":"click","title":"点击 保存","status":"passed","wall_ms":1797300001800,"duration_ms":300,"estimated":false,"video_ms":600,"segment":0,"detail":null,"screenshot":"../web-登录/01-click.jpg","keyframes":["keyframes/00000600-c0-s1-start.jpg","keyframes/00000900-c0-s1-end.jpg","keyframes/00000800-scene.jpg"],"occluded":false,"masked":true}
-{"type":"case","seq":4,"side":"http","recorded":false,"case":1,"file":"collections/api/下单.json","name":"下单","status":"passed","wall_ms":1797300003000,"duration_ms":80,"estimated":true,"video_ms":1800,"segment":0,"detail":null,"request":{"method":"POST","url":"https://example.com/api/orders","body":"{\"token\":\"****\",\"sku\":\"A1\"}","truncated":false},"response":{"status":201,"status_text":"Created","body":"{\"id\":42}","truncated":false}}
+{"type":"run","seq":0,"format":"codebaby.process/1","run_id":"1797300000000-cli-4242","codebaby_version":"0.6.1","env":"dev","command":"codebaby run --video=always collections","source":"cli","started_wall_ms":1797300000000,"finished_wall_ms":1797300005500,"cancelled":false}
+{"type":"case","seq":1,"side":"web","recorded":false,"case":0,"file":"collections/web/登录.json","name":"登录","status":"passed","wall_ms":1797300000400,"duration_ms":4200,"estimated":false,"video_ms":null,"segment":null,"detail":null,"request":null,"response":null}
+{"type":"step","seq":2,"side":"web","recorded":true,"case":0,"step":0,"action":"fill","title":"填写 密码 ****","status":"passed","wall_ms":1797300001500,"duration_ms":200,"estimated":false,"video_ms":300,"segment":0,"detail":null,"screenshot":"../web-登录/00-fill.jpg","keyframes":[],"occluded":false,"masked":true}
+{"type":"step","seq":3,"side":"web","recorded":true,"case":0,"step":1,"action":"click","title":"点击 保存","status":"passed","wall_ms":1797300003000,"duration_ms":300,"estimated":false,"video_ms":1800,"segment":0,"detail":null,"screenshot":"../web-登录/01-click.jpg","keyframes":["keyframes/00001800-c0-s1-start.jpg","keyframes/00002100-c0-s1-end.jpg","keyframes/00002000-scene.jpg"],"occluded":false,"masked":true}
+{"type":"case","seq":4,"side":"http","recorded":false,"case":1,"file":"collections/api/下单.json","name":"下单","status":"passed","wall_ms":1797300004900,"duration_ms":80,"estimated":true,"video_ms":3700,"segment":0,"detail":null,"request":{"method":"POST","url":"https://example.com/api/orders","body":"{\"token\":\"****\",\"sku\":\"A1\"}","truncated":false},"response":{"status":201,"status_text":"Created","body":"{\"id\":42}","truncated":false}}
 ```
 
 ## 5. manifest.json
 
-**顶层**：`format`（同 trace）、`codebaby_version`、`run`、`result`、`video`、`segments`、`gaps`、`occlusions`、`masks`、`keyframes`、`notes`、`files`，全部必有。
+**顶层**：`format`（同 trace）、`codebaby_version`、`run`、`result`、`video`、`segments`、`gaps`、`occlusions`、`masks`、`blackouts`、`keyframes`、`notes`、`files`。除 `blackouts` 外全部必有；`blackouts` 是同一主版本内新增的字段（0.7.1 起写出，0.7.0 写出的包没有该键，读方按「该包不提供涂黑信息」处理），写方 **MUST** 输出（没有涂黑区间时为 `[]`）。
 
 **`run`**：`id`、`env`、`command`、`source`、`started_wall_ms`、`finished_wall_ms`、`cancelled` 与 trace 首行的同名（`id` 对应 `run_id`）字段 **MUST** 相等。`git` 为 `{commit, branch, dirty}`，不在 git 仓库内时整体为 null；其中每项取不到时为 null（如分离头指针时 `branch` 为 null）。
 
@@ -176,9 +177,9 @@
 |---|---|
 | `no_web_cases` | 本次运行没有 Web 用例，没有启动录制 |
 | `not_started` | 录制没有启动成功（见 `gaps`） |
-| `interrupted` | 运行被取消，在宽限内完成了写包但来不及打码，已删除视频（来不及写包的情况见第 1 节「不完整包」） |
+| `interrupted` | 运行被取消，在宽限内完成了写包但来不及打码 / 涂黑，已删除视频（来不及写包的情况见第 1 节「不完整包」） |
 | `incomplete` | 录像文件没有正常收尾（无法解析时长），已删除 |
-| `mask_failed` | 打码失败：宁可没有视频也不留未打码的成片 |
+| `mask_failed` | 打码 / 涂黑失败：宁可没有视频也不留未经处理的成片 |
 | `all_passed` | `mode` 为 `failed` 且运行通过：删除视频、不抽关键帧，其余文件保留 |
 
 **`segments[]`**：一段连续视频。第一期至多一段：`side = "web"`、`recorder = "ffmpeg-avfoundation"`。
@@ -216,6 +217,18 @@
 
 **`masks[]`**：视频里的打码区域（第 6 节）。`segment`、`case`（用例下标）、`step`（触发打码的步号）、`start_ms` / `end_ms`（视频时间）、`rect_px`（`{x, y, w, h}`，成片像素坐标，原点是页面内容区左上角）。
 
+**`blackouts[]`**：成片里整帧涂黑的区间（第 6 节「视频出口」）。`segment`、`start_ms` / `end_ms`（视频时间，闭区间，已裁到段内）、`reason`（开放枚举）：
+
+| `reason` | 含义 |
+|---|---|
+| `outside_case` | 不在任何 Web 用例区间（该用例进入步骤循环到步骤循环结束）内：第一个用例开始前、用例之间、最后一个用例结束后 |
+| `occluded` | `occlusions[]` 里 `kind` 为 `occluded` 的区间（画面是遮挡者） |
+| `missing` | `occlusions[]` 里 `kind` 为 `missing` 的区间 |
+
+- `not_frontmost` 不涂黑：Chrome 仍在录制区域的最上层，画面仍是被测页面。
+- 每个区间两端各外扩一帧时长 + 该段 `alignment.error_ms`（null 按 1000 ms），与打码时间窗同一保守口径；同一 `reason` 内重叠或相接的合并，不同 `reason` 的区间 **MAY** 重叠。按 `start_ms` 升序。
+- 涂黑区间内的画面 **MUST NOT** 当作被测页面的证据：读方遇到时只能说明「该段画面已按隐私规则涂黑」。落在涂黑区间内的 step 行 `video_ms` 照常给出（时间轴不变），是否涂黑以本字段为准。
+
 **`keyframes`**：`count`（`keyframes/` 下的帧总数）、`limit`（上限，300）、`scene_threshold`（场景变化阈值）、`truncated`（是否因上限截断）、`skipped_reason`（没有抽帧的原因，自由文本；抽了为 null）、`scene[]`（没有挂到任何步骤上的场景帧 `{video_ms, file}`）。
 
 **`notes[]`**：给人看的提示（残余风险、用例视口与录制窗口不同、窗口被屏幕限制等），自由文本，读方 **MUST NOT** 解析其措辞。
@@ -229,15 +242,15 @@
 "codebaby_version": "0.6.1",
 "run": {
   "id": "1797300000000-cli-4242", "env": "dev", "command": "codebaby run --video=always collections",
-  "source": "cli", "started_wall_ms": 1797300000000, "finished_wall_ms": 1797300003500, "cancelled": false,
+  "source": "cli", "started_wall_ms": 1797300000000, "finished_wall_ms": 1797300005500, "cancelled": false,
   "git": { "commit": "3f2a9c1", "branch": "main", "dirty": false }
 },
 "result": { "total": 2, "passed": 2, "failed": 0, "skipped": 0, "run_passed": true },
-"video": { "mode": "always", "file": "process.mp4", "removed_reason": null, "duration_ms": 2100 },
+"video": { "mode": "always", "file": "process.mp4", "removed_reason": null, "duration_ms": 4100 },
 "segments": [
   {
     "index": 0, "side": "web", "recorder": "ffmpeg-avfoundation", "file": "process.mp4",
-    "start_ms": 0, "end_ms": 2100, "anchor_wall_ms": 1797300001200,
+    "start_ms": 0, "end_ms": 4100, "anchor_wall_ms": 1797300001200,
     "fps": 10, "width": 1280, "height": 800, "encoder": "h264_videotoolbox",
     "capture": {
       "kind": "screen_window",
@@ -251,10 +264,15 @@
 ],
 "gaps": [],
 "occlusions": [ { "segment": 0, "start_ms": 1000, "end_ms": 1250, "kind": "occluded", "by": ["备忘录"] } ],
-"masks": [ { "segment": 0, "case": 0, "step": 0, "start_ms": 0, "end_ms": 1700, "rect_px": { "x": 412, "y": 380, "w": 332, "h": 52 } } ],
+"masks": [ { "segment": 0, "case": 0, "step": 0, "start_ms": 0, "end_ms": 3840, "rect_px": { "x": 412, "y": 380, "w": 332, "h": 52 } } ],
+"blackouts": [
+  { "segment": 0, "start_ms": 0, "end_ms": 540, "reason": "outside_case" },
+  { "segment": 0, "start_ms": 760, "end_ms": 1490, "reason": "occluded" },
+  { "segment": 0, "start_ms": 3060, "end_ms": 4100, "reason": "outside_case" }
+],
 "keyframes": {
-  "count": 6, "limit": 300, "scene_threshold": 0.02, "truncated": false, "skipped_reason": null,
-  "scene": [ { "video_ms": 1100, "file": "keyframes/00001100-scene.jpg" } ]
+  "count": 4, "limit": 300, "scene_threshold": 0.02, "truncated": false, "skipped_reason": null,
+  "scene": [ { "video_ms": 2700, "file": "keyframes/00002700-scene.jpg" } ]
 },
 "notes": ["页面在别处回显 secret 值时，视频里仍可能看见"],
 "files": { "trace": "trace.jsonl", "markdown": "process.md", "subtitles": "steps.vtt", "analyze": "ANALYZE.md", "keyframes_dir": "keyframes" }
@@ -278,13 +296,15 @@
 - 区域：该步定位到的元素矩形，从页面视口坐标换算到屏幕点、再到物理像素、再到成片像素，四周外扩 6 px 后裁到画面内；登记在 `masks[].rect_px`。
 - 时间窗：从该步开始前到该用例结束后，两端各外扩 300 ms + 该段 `alignment.error_ms` + 一帧时长（`error_ms` 为 null 时按 1000 ms 计），以吸收对齐误差；登记在 `masks[].start_ms` / `end_ms`（裁到段内）。
 - 写方 **MUST** 用实心黑框覆盖该区域重新编码出成片，关键帧 **MUST** 从打码后的成片抽取。对应 step 行 `masked: true`。
-- 打码失败，或运行被中断来不及打码时，写方 **MUST** 删除视频（不留未打码的成片），`video.removed_reason` 为 `mask_failed` / `interrupted`。
+- 整帧涂黑（只保留被测页面画面）：不在任何 Web 用例区间内的时段（开头、用例之间、结尾），以及被遮挡（`occluded`）、找不到窗口（`missing`）的时段，写方 **MUST** 在打码的同一遍重新编码里整帧涂黑，登记在 `blackouts[]`；成片的时长、帧率、尺寸与时间轴不变。录制总是早于第一个用例开始，所以每段录像都有涂黑区间，**MUST** 经这一遍后处理才能成为成片，不得把原始录像直接改名保留。
+- 关键帧 **MUST NOT** 取自涂黑区间：落在涂黑区间内（两端各放宽一帧）的步骤帧不抽（该步 `keyframes` 里没有它，两帧都涂黑时为 `[]`），场景帧丢弃。
+- 打码 / 涂黑失败，或运行被中断来不及完成时，写方 **MUST** 删除视频（不留未经处理的成片），`video.removed_reason` 为 `mask_failed` / `interrupted`。
 
 **残余风险**（写方 **SHOULD** 在 `notes` 里提示）：页面在别处回显该值、`select` 选中项含敏感值（只有黑框与位置跟踪，没有圆点保护）、或敏感信息不是经 secret 变量输入时，视频里仍可能看见；浏览器自身的信息栏 / 下载栏 / 查找栏让内容区位移而窗口外框不变时，新位置要到下一步结束重测才补上黑框。iframe 里的敏感输入框位置无法换算到窗口、页面在同一文档里重建了已登记的输入框，录屏时都删除视频（`mask_failed`）。step 行 `screenshot` 指向的是用例自己的步骤截图，不经过视频打码。
 
 ## 7. 段与多端接入
 
-- 一段（segment）是一条有统一换算关系（同一个 `anchor_wall_ms`）的连续录像。第一期一次运行至多一段 Web 录像：从第一个 Web 用例的窗口摆好后开始，到整次运行结束停止；两个 Web 用例之间（跑 API 等用例时）也在录，画面是固定位置的空白页面。
+- 一段（segment）是一条有统一换算关系（同一个 `anchor_wall_ms`）的连续录像。第一期一次运行至多一段 Web 录像：从第一个 Web 用例的窗口摆好后开始，到整次运行结束停止；两个 Web 用例之间（跑 API 等用例时）也在录，这些时段在成片里整帧涂黑（`blackouts[]`，`reason = outside_case`）。
 - 以后接入 Android / 桌面 / 远程桌面录制时：新增段，`side` 为该端，`recorder` 为新的录制器标识，`capture` 用新的 `kind` 描述该端的几何，`alignment.method` 可以是新方法；该端事件的 `segment` 指向它的段、`recorded` 按同一规则计算。多段 **MAY** 各自一个文件，也 **MAY** 拼进同一文件（同一文件内各段的 `[start_ms, end_ms]` 不重叠）。这些都不改变任何已有字段的语义，属于同一主版本内的扩展。
 - 读方按事件的 `segment` 找到段，再按段的 `file` 打开文件、按 `video_ms` 定位；**MUST NOT** 假设只有一段或文件名总是 `process.mp4`。
 
@@ -294,7 +314,7 @@
 
 - **`process.md`**：只由 trace 事件与 manifest 渲染，同一输入 **MUST** 渲染出相同字节。固定结构：标题 `# codebaby 运行过程记录`、读法说明、`## 运行信息`、`## 用例与步骤`（每个用例一个 `###` 小节；界面用例一张步骤表，每个 step 恰好一行；未录屏的端标「未录屏」）、`## 遮挡时段`、`## 录制缺口`、`## 打码区域与残余风险`、`## 备注`。
 - **`steps.vtt`**：`WEBVTT` 头；每个 `recorded: true` 的 step 一条字幕，起点 = `video_ms`，终点 = 起点 + max(`duration_ms`, 500)，文本为 `#<步号> <标题>` 加结果（✔ 通过 / ✘ 失败 / ⏭ 跳过）。
-- **`keyframes/`**：两类帧——每个录到的步骤开始、结束各一帧（帧号 = ⌊`video_ms` × `fps` / 1000⌋，同帧去重），与画面明显变化的场景帧（用于抓住短暂出现的提示）。总数至多 300，其中场景帧至多 100，先保步骤帧，超出时 `keyframes.truncated` 为 true。场景帧落在某步 `[video_ms, video_ms + duration_ms]` 内的挂到该步 `keyframes`，其余列在 `manifest.keyframes.scene`。被取消的运行、没有成片时不抽帧。帧的长边不超过 `codebaby.json` 的 `video.maxWidth`。读方 **SHOULD** 从 step 行的 `keyframes` 与 `manifest.keyframes.scene` 取路径，从文件名取时间（见下）。
+- **`keyframes/`**：两类帧——每个录到的步骤开始、结束各一帧（帧号 = ⌊`video_ms` × `fps` / 1000⌋，同帧去重；落在涂黑区间内的不抽），与画面明显变化的场景帧（用于抓住短暂出现的提示；落在涂黑区间内的丢弃）。总数至多 300，其中场景帧至多 100，先保步骤帧，超出时 `keyframes.truncated` 为 true。场景帧落在某步 `[video_ms, video_ms + duration_ms]` 内的挂到该步 `keyframes`，其余列在 `manifest.keyframes.scene`。被取消的运行、没有成片时不抽帧。帧的长边不超过 `codebaby.json` 的 `video.maxWidth`。读方 **SHOULD** 从 step 行的 `keyframes` 与 `manifest.keyframes.scene` 取路径，从文件名取时间（见下）。
 
 **关键帧文件名（契约）**：`keyframes/` 下每个文件名 **MUST** 匹配
 
@@ -325,7 +345,7 @@
 3. 每个 `video_ms` 非 null 的事件：`segment` 非 null 且指向存在的段，`video_ms` = `wall_ms` − 该段 `anchor_wall_ms`，且落在该段 `[start_ms, end_ms]` 内；`video_ms` 为 null 的事件 `segment` 也为 null、`recorded` 为 false。
 4. 同一用例内 `video_ms` 非 null 的 step 行，按 `step` 升序排列后 `video_ms` 单调不减。
 5. `video.file` 非 null 时文件存在且 `removed_reason` 为 null；为 null 时 `removed_reason` 非 null。`process/` 里没有 `.recording.mp4`。
-6. 每个 step 行的 `keyframes` 与 `manifest.keyframes.scene[].file` 指向的文件都存在；`keyframes.count` 等于 `keyframes/` 下的文件数且不超过 `keyframes.limit`；每个文件名都匹配第 8 节的格式；步骤帧前缀等于第 8 节规定的时间；`scene[].video_ms` 等于其文件名前缀。
+6. 每个 step 行的 `keyframes` 与 `manifest.keyframes.scene[].file` 指向的文件都存在；`keyframes.count` 等于 `keyframes/` 下的文件数且不超过 `keyframes.limit`；每个文件名都匹配第 8 节的格式；步骤帧前缀等于第 8 节规定的时间；`scene[].video_ms` 等于其文件名前缀；没有关键帧落在 `blackouts[]` 区间（两端各放宽一帧）内。
 7. `masks[]` 里每条的 (`case`, `step`) 对应一条 step 行，且该行 `masked` 为 true。
 8. 用了 secret 变量的运行：各文本文件里不出现 secret 原文，且出现 `****`（成对检查）。
 9. `ANALYZE.md` 与写包的 codebaby 版本内置的模板逐字节相同；同一 trace 与 manifest 重新渲染出的 `process.md` / `steps.vtt` 与包内文件逐字节相同。

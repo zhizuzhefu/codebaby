@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://raw.githubusercontent.com/zhizuzhefu/codebaby/main/docs/schema/process-manifest.schema.json",
   "title": "codebaby 过程包 manifest.json（codebaby.process/1）",
-  "description": "过程包清单：运行元信息、录制参数、段、缺口、遮挡、打码区域与关键帧。时间一律为整数毫秒；新增字段只增不改，枚举可新增取值。",
+  "description": "过程包清单：运行元信息、录制参数、段、缺口、遮挡、打码区域、涂黑区间与关键帧。时间一律为整数毫秒；新增字段只增不改，枚举可新增取值。",
   "definitions": {
     "side": {
       "type": "string",
@@ -616,6 +616,46 @@
         }
       },
       "description": "视频里的打码区域（secret 输入）"
+    },
+    "blackouts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "整帧涂黑区间",
+        "required": [
+          "segment",
+          "start_ms",
+          "end_ms",
+          "reason"
+        ],
+        "properties": {
+          "segment": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "段下标"
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "起点（视频毫秒，闭区间）"
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "终点（视频毫秒，闭区间）"
+          },
+          "reason": {
+            "type": "string",
+            "examples": [
+              "outside_case",
+              "occluded",
+              "missing"
+            ],
+            "description": "涂黑原因。已知取值：outside_case（不在任何 Web 用例区间内：开头、用例之间、结尾）；occluded（录制区域被其他应用遮挡）；missing（找不到 Chrome 窗口）；以后可新增取值，消费者 MUST 忽略未知取值"
+          }
+        }
+      },
+      "description": "成片里整帧涂黑的区间（隐私：只保留被测页面画面）；两端已外扩一帧 + 对齐误差并裁到段内，不同原因的区间可能重叠。同一主版本内新增的可选字段（0.7.0 写出的包没有该键）"
     },
     "keyframes": {
       "type": "object",

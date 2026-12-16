@@ -422,7 +422,8 @@ const PHASE_MASKED: u8 = 5;
 struct Parts {
     recorder: Mutex<Box<dyn Recorder>>,
     phase: AtomicU8,
-    has_masks: AtomicBool,
+    /// 原始录像不能原样保留、必须经后处理（打码 / 涂黑）才能成为成片：中断收尾与二次信号据此删除它
+    needs_post: AtomicBool,
     raw: PathBuf,
     video: PathBuf,
     /// 中断收尾停下的那一段：主线程随后写包时接着用（成片已被改名或删除）
@@ -432,7 +433,8 @@ struct Parts {
 }
 
 impl Parts {
-    /// 停止并按 D14 处理原始录像：登记过打码区域就删除（来不及打码），否则改名为成片。不写其他文件
+    /// 停止并按 D14 处理原始录像：需要后处理（打码 / 涂黑，录制一开始就置位）就删除（来不及处理），
+    /// 否则改名为成片。不写其他文件
     fn shutdown(&self) {
         self.kill_post();
         let mut rec = lock(&self.recorder);
@@ -446,7 +448,7 @@ impl Parts {
                 *lock(&self.stopped) = seg;
             }
             PHASE_STOPPED => self.finish_raw(&self.raw),
-            PHASE_POST if self.has_masks.load(Ordering::SeqCst) => {
+            PHASE_POST if self.needs_post.load(Ordering::SeqCst) => {
                 // 正在打码：原始录像与半成品都删掉（打好码之后阶段是 MASKED，不会走到这里）
                 let _ = std::fs::remove_file(&self.raw);
                 let _ = std::fs::remove_file(&self.video);
@@ -480,7 +482,7 @@ impl Parts {
         if !raw.exists() {
             return;
         }
-        if self.has_masks.load(Ordering::SeqCst) {
+        if self.needs_post.load(Ordering::SeqCst) {
             let _ = std::fs::remove_file(raw);
             unmasked::set_pending(false);
         } else {
@@ -491,7 +493,7 @@ impl Parts {
 
 /// 二次 Ctrl-C 兜底（审查 I5）：`interrupt.rs` 第二次信号直接 `_exit`，`shutdown_active` 来不及执行，
 /// 而 ffmpeg 已随第一次 SIGINT 写完未打码的完整录像。录制开始时把原始录像路径登记成预分配的 C 字符串，
-/// 「已登记打码区域、尚未完成打码」时置位标志；信号处理器只做原子读与 `unlink(2)`（异步信号安全）
+/// 「需要后处理（打码 / 涂黑，录制一开始即是）、尚未处理完」时置位标志；信号处理器只做原子读与 `unlink(2)`（异步信号安全）
 mod unmasked {
     use std::ffi::c_char;
     use std::path::Path;
@@ -535,7 +537,7 @@ mod unmasked {
     }
 }
 
-/// 信号处理器专用（异步信号安全）：登记过打码区域、还没打码时删除未打码的原始录像。
+/// 信号处理器专用（异步信号安全）：原始录像需要后处理（打码 / 涂黑）、还没处理完时删除它。
 /// `interrupt.rs` 第二次信号在 `_exit` 之前调用
 pub fn unlink_unmasked_if_pending() {
     unmasked::unlink_if_pending();
@@ -554,7 +556,8 @@ fn unregister(parts: &Arc<Parts>) {
 }
 
 /// 中断收尾（CLI 中断回调、桌面端退出应用时在退出前调用）：停止正在录的 ffmpeg（D11 顺序）；
-/// 本次运行登记过打码区域则删除 `.recording.mp4`（不留未打码的视频），否则改名为 `process.mp4`。不写其他文件
+/// 原始录像需要后处理（打码 / 涂黑，AC3：录制一开始就需要）则删除 `.recording.mp4`（不留未经处理的视频），
+/// 否则改名为 `process.mp4`。不写其他文件
 pub fn shutdown_active() {
     let parts: Vec<Arc<Parts>> = {
         let mut a = lock(&ACTIVE);
@@ -753,7 +756,7 @@ impl VideoHandle {
         let parts = Arc::new(Parts {
             recorder: Mutex::new(recorder),
             phase: AtomicU8::new(PHASE_IDLE),
-            has_masks: AtomicBool::new(false),
+            needs_post: AtomicBool::new(false),
             raw: dir.join(RAW_FILE),
             video: dir.join(VIDEO_FILE),
             stopped: Mutex::new(None),
@@ -1152,7 +1155,7 @@ impl VideoHandle {
         let notices = match out {
             Ok(n) => n,
             Err(p) => {
-                // 原始录像按中断收尾的规则处理：登记过打码区域就删除，否则改名为成片
+                // 原始录像按中断收尾的规则处理：需要后处理就删除，否则改名为成片
                 s.parts.phase.store(PHASE_STOPPED, Ordering::SeqCst);
                 s.parts.shutdown();
                 vec![format!(
@@ -1245,10 +1248,10 @@ struct Keyframes {
 }
 
 impl VideoSession {
-    /// 审查 N4：这段录像不能按原样保留（登记了打码区域，或 secret 输入框的保护 / 位置无法确认）。
-    /// 置位后中断收尾与二次信号都会删除未打码的原始录像，不管有没有登记黑框
+    /// 审查 N4 / AC3：这段录像不能按原样保留（要涂黑用例外的时段、登记了打码区域，或 secret 输入框的
+    /// 保护 / 位置无法确认）。置位后中断收尾与二次信号都会删除未经后处理的原始录像，不管有没有登记黑框
     fn raw_unsafe(&mut self) {
-        self.parts.has_masks.store(true, Ordering::SeqCst);
+        self.parts.needs_post.store(true, Ordering::SeqCst);
         unmasked::set_pending(true);
     }
 
@@ -1392,6 +1395,9 @@ impl VideoSession {
         self.geometry = Some(g);
         self.window = Some(fit.window);
         unmasked::register(&self.parts.raw);
+        // AC3：录制从窗口摆好开始，早于第一个用例进入步骤循环，开头总有一段在用例之外、要涂黑，
+        // 所以原始录像从一开始就必须经后处理才能成为成片（中断收尾、二次信号都删除它）
+        self.raw_unsafe();
         self.last_alive_wall_ms = ffmpeg::now_wall_ms();
         self.notes.extend(partial);
         if fit.clamped {
@@ -1600,19 +1606,35 @@ impl VideoSession {
         package::to_video_ms(wall_ms, &self.seg_clock()?)
     }
 
-    /// D16 → D14 打码 → 成片；返回 (成片是否存在, 没有成片的原因)。
+    /// D2：有可用视频文件的段的整帧涂黑区间（用例外 + occluded / missing 遮挡，两端各外扩一帧 + 对齐误差）
+    fn blackouts(&self) -> Vec<ManifestBlackout> {
+        let (Some(seg), Some(clock)) = (self.segment.as_ref(), self.seg_clock()) else {
+            return vec![];
+        };
+        let cases: Vec<CaseClock> = self.cases.values().copied().collect();
+        package::plan_blackouts(
+            &cases,
+            &seg.occlusions,
+            &clock,
+            mask_pad_ms(&seg.alignment, seg.params.fps),
+        )
+    }
+
+    /// D16 → D14 打码 + 涂黑 → 成片；返回 (成片是否存在, 没有成片的原因)。
     /// 各原因可能同时成立，按契约优先级取第一个（[`Removal::reason`]）
     fn finish_video(
         &mut self,
         run_passed: bool,
         cancelled: bool,
+        blackouts: &[(u64, u64)],
         notices: &mut Vec<String>,
     ) -> (bool, Option<RemovedReason>) {
         let video = self.parts.video.clone();
-        // 原始录像不能原样保留：登记过打码区域，或保护 / 位置无法确认（审查 N4：没有黑框也算）
-        let has_masks = !self.masks.is_empty()
+        // 原始录像不能原样保留：要涂黑（AC3）、登记过打码区域，或保护 / 位置无法确认（审查 N4：没有黑框也算）
+        let needs_post = !blackouts.is_empty()
+            || !self.masks.is_empty()
             || self.track_failed.is_some()
-            || self.parts.has_masks.load(Ordering::SeqCst);
+            || self.parts.needs_post.load(Ordering::SeqCst);
         let no_web_cases = self.web_cases == 0;
         let not_started = !no_web_cases
             && (matches!(self.state, RecState::Failed(_))
@@ -1620,8 +1642,8 @@ impl VideoSession {
         let mut why = Removal {
             no_web_cases,
             not_started,
-            // 被取消且登记过打码区域：只要最后没有打好码的成片，就是「来不及打码」
-            interrupted: cancelled && has_masks,
+            // 被取消且需要后处理：只要最后没有处理好的成片，就是「来不及打码 / 涂黑」
+            interrupted: cancelled && needs_post,
             all_passed: self.mode == VideoMode::Failed && run_passed,
             ..Default::default()
         };
@@ -1631,8 +1653,8 @@ impl VideoSession {
             .and_then(|s| s.raw_file.clone())
             .filter(|p| p.exists());
         let Some(raw) = raw else {
-            // 中断收尾已把（没有打码区域的）原始录像改名为成片：按成片存在处理（审查 Minor 5）
-            if !has_masks && self.segment.is_some() && video.is_file() {
+            // 中断收尾已把（不需要后处理的）原始录像改名为成片：按成片存在处理（审查 Minor 5）
+            if !needs_post && self.segment.is_some() && video.is_file() {
                 if why.all_passed {
                     let _ = std::fs::remove_file(&video);
                     return (false, why.reason());
@@ -1662,7 +1684,7 @@ impl VideoSession {
             ));
             return (false, why.reason());
         }
-        if !has_masks {
+        if !needs_post {
             return match std::fs::rename(&raw, &video) {
                 Ok(()) => (true, None),
                 Err(e) => {
@@ -1677,7 +1699,7 @@ impl VideoSession {
         let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
         #[cfg(test)]
         self.race(Race::BeforeMask);
-        let masked = self.mask_video(&raw, &video, timeout);
+        let masked = self.mask_video(&raw, &video, blackouts, timeout);
         let _ = std::fs::remove_file(&raw);
         unmasked::set_pending(false);
         match masked {
@@ -1710,6 +1732,7 @@ impl VideoSession {
         &self,
         raw: &Path,
         video: &Path,
+        blackouts: &[(u64, u64)],
         timeout: Option<std::time::Duration>,
     ) -> Result<()> {
         let (ffmpeg_path, encoder) = self
@@ -1731,7 +1754,7 @@ impl VideoSession {
                 })
             })
             .collect();
-        let args = ffmpeg::mask_args(raw, video, &boxes, encoder, seg.params.fps);
+        let args = ffmpeg::mask_args(raw, video, &boxes, blackouts, encoder, seg.params.fps);
         let timeout = timeout
             .unwrap_or_else(|| std::time::Duration::from_millis(60_000 + seg.duration_ms * 3));
         ffmpeg::run_to_completion_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
@@ -1739,12 +1762,14 @@ impl VideoSession {
         Ok(())
     }
 
-    /// D21 两遍抽关键帧（从打码后的成片），挂到 trace 步骤；返回计数与未挂到步骤的场景帧
+    /// D21 两遍抽关键帧（从打码、涂黑后的成片），挂到 trace 步骤；返回计数与未挂到步骤的场景帧。
+    /// AC4：落在涂黑区间内的步骤帧不抽、场景帧丢弃
     fn extract_keyframes(
         &self,
         events: &mut [TraceEvent],
         video: &Path,
         kdir: &Path,
+        blackouts: &[(u64, u64)],
     ) -> Result<Keyframes> {
         let (ffmpeg_path, _) = self
             .tools
@@ -1755,7 +1780,11 @@ impl VideoSession {
         let size =
             ffmpeg::fit_long_side(seg.params.width, seg.params.height, self.config.max_width);
         let timeout = std::time::Duration::from_millis(60_000 + seg.duration_ms * 3);
-        let all = package::plan_step_frames(events, fps, seg.duration_ms, usize::MAX);
+        let all = package::drop_blacked_frames(
+            package::plan_step_frames(events, fps, seg.duration_ms, usize::MAX),
+            blackouts,
+            fps,
+        );
         let mut truncated = all.len() > KEYFRAME_LIMIT;
         let plan: Vec<package::PlannedFrame> = all.into_iter().take(KEYFRAME_LIMIT).collect();
         let numbered = |prefix: &str, i: usize| kdir.join(format!(".{prefix}-{i:04}.jpg"));
@@ -1823,6 +1852,10 @@ impl VideoSession {
             }
             // 文件名前缀与写进 manifest 的 video_ms 取同一个数（showinfo 的 pts 换算的毫秒）
             for (f, ms) in files.iter().zip(times.iter().copied()) {
+                if package::frame_blacked(ms, blackouts, fps) {
+                    let _ = std::fs::remove_file(f);
+                    continue;
+                }
                 let mut name = format!("{ms:08}-scene.jpg");
                 let mut k = 2;
                 while kdir.join(&name).exists() {
@@ -1875,9 +1908,11 @@ impl VideoSession {
                 .push("运行被中断，ffmpeg 已随中断收尾（视频到中断时刻为止）".into());
         }
 
-        // 1. 视频：打码 → mode=failed
+        // 1. 视频：打码 + 涂黑 → mode=failed
+        let blackouts = self.blackouts();
+        let spans = package::blackout_union(&blackouts);
         let (video_present, removed_reason) =
-            self.finish_video(run_passed, cancelled, &mut notices);
+            self.finish_video(run_passed, cancelled, &spans, &mut notices);
         #[cfg(test)]
         self.race(Race::AfterVideo);
 
@@ -1925,7 +1960,7 @@ impl VideoSession {
         } else if !video_present {
             keyframes.skipped_reason = Some("没有视频".into());
         } else {
-            match self.extract_keyframes(&mut events, &video, &kdir) {
+            match self.extract_keyframes(&mut events, &video, &kdir, &spans) {
                 Ok(k) => {
                     keyframes.count = k.count;
                     keyframes.truncated = k.truncated;
@@ -1962,6 +1997,7 @@ impl VideoSession {
             &clocks,
             &gaps,
             &occlusions,
+            blackouts,
             keyframes,
         );
         package::sanitize_manifest(&mut manifest);
@@ -2081,6 +2117,7 @@ impl VideoSession {
         clocks: &[SegmentClock],
         gaps: &[GapWall],
         occlusions: &[OcclusionWall],
+        blackouts: Vec<ManifestBlackout>,
         keyframes: ManifestKeyframes,
     ) -> Manifest {
         let meta = masked.meta.as_ref();
@@ -2148,6 +2185,7 @@ impl VideoSession {
                 clocks,
                 &package::case_index_by_dir(masked),
             ),
+            blackouts,
             keyframes,
             notes: self.notes.clone(),
             files: ManifestFiles {
@@ -2675,11 +2713,29 @@ mod tests {
             .collect();
         assert_eq!(m["keyframes"]["count"].as_u64(), Some(kfiles.len() as u64));
         assert!(kfiles.len() <= KEYFRAME_LIMIT);
+        // AC4：没有关键帧落在涂黑区间（按帧号对应的时刻，两端各放宽一帧）
+        let spans: Vec<(u64, u64)> = m["blackouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["start_ms"].as_u64().unwrap(),
+                    b["end_ms"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let fps = m["segments"][0]["fps"].as_u64().unwrap_or(10).max(1);
         for n in &kfiles {
             let c = name_re
                 .captures(n)
                 .unwrap_or_else(|| panic!("关键帧文件名不合契约：{n}"));
             let prefix: u64 = c[1].parse().unwrap();
+            let frame_ms = prefix * fps / 1000 * 1000 / fps;
+            assert!(
+                !package::frame_blacked(frame_ms, &spans, fps as u32),
+                "关键帧 {n} 落在涂黑区间 {spans:?}"
+            );
             if let (Some(case), Some(step), Some(tag)) = (c.get(3), c.get(4), c.get(5)) {
                 let row = trace_step(
                     &trace,
@@ -3250,7 +3306,11 @@ mod tests {
             files.iter().any(|n| n.ends_with("-c0-s1-start.jpg")),
             "{files:?}"
         );
-        assert!(files.iter().any(|n| n.ends_with("-scene.jpg")), "{files:?}");
+        // 假 ffmpeg 的场景帧在 0 / 500 / 1000 ms，都落在第一个用例开始前的涂黑区间里：全部丢弃（AC4）
+        assert!(
+            !files.iter().any(|n| n.ends_with("-scene.jpg")),
+            "{files:?}"
+        );
         for row in &trace {
             for k in row["keyframes"].as_array().into_iter().flatten() {
                 assert!(pkg.join(k.as_str().unwrap()).is_file(), "{k}");
@@ -3362,9 +3422,14 @@ mod tests {
     }
 
     /// AC12：录制器在第 2 个 Web 用例前退出 → 缺口、之后的步骤 video_ms 为 null、结论不变
+    #[cfg(unix)]
     #[test]
     fn recorder_death_becomes_a_gap_and_keeps_conclusions() {
-        let f = fixture(VideoMode::Always, None);
+        if !fake_ready() {
+            return;
+        }
+        // 成片要经涂黑后处理（AC3），需要假 ffmpeg
+        let f = fixture(VideoMode::Always, Some("normal"));
         let mut results = mixed_results();
         results.push(ui_result(
             "collections/web/b.json",
@@ -3456,10 +3521,15 @@ mod tests {
 
     /// 审查 I3：终端 Ctrl-C 让同组 ffmpeg 在用例中途先收尾（成片完整）。已录到的步骤仍有视频时间；
     /// 运行被取消时不记「意外退出」缺口，只记 notes；没取消时缺口从成片末尾开始
+    #[cfg(unix)]
     #[test]
     fn early_ffmpeg_exit_with_complete_file_keeps_recorded_steps() {
+        if !fake_ready() {
+            return;
+        }
         for cancelled in [true, false] {
-            let f = fixture(VideoMode::Always, None);
+            // 成片要经涂黑后处理（AC3），需要假 ffmpeg
+            let f = fixture(VideoMode::Always, Some("normal"));
             let mut results = mixed_results();
             assert_eq!(
                 f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
@@ -3809,13 +3879,16 @@ esac
             return;
         }
         let f = fixture(VideoMode::Always, None);
+        // 打码 / 涂黑那一遍照常复制（成片要先存在），抽帧那两遍失败
         let bin = script_ffmpeg(
             f.dir.path(),
             "broken-frames-ffmpeg",
-            r#"prev=""; for a in "$@"; do [ "$prev" = "-i" ] && inp="$a"; prev="$a"; done
+            &format!(
+                r#"{MASK_COPY}prev=""; for a in "$@"; do [ "$prev" = "-i" ] && inp="$a"; prev="$a"; done
 echo "Error opening input file $inp: Invalid data" >&2
 exit 1
-"#,
+"#
+            ),
         );
         f.h.inner().tools = Some((bin, Encoder::X264));
         assert_eq!(
@@ -4281,7 +4354,7 @@ exit 0
         assert!(geometry_for(window, (2000.0, 125.0), size, d, 1280).is_err());
     }
 
-    /// AC14（会话侧）：中断收尾时登记过打码区域 → 删除原始录像；没有 → 改名为成片
+    /// AC14（会话侧）：中断收尾时删除未经后处理的原始录像（登记过打码区域，或只有涂黑区间，AC3）
     #[test]
     fn shutdown_deletes_unmasked_recording_when_masks_registered() {
         let f = fixture(VideoMode::Always, None);
@@ -4327,18 +4400,18 @@ exit 0
         f.h.parts().shutdown();
         assert!(!f.pkg().join(RAW_FILE).exists());
         assert!(
-            mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok(),
-            "没有打码区域：完整视频保留"
+            !f.pkg().join(VIDEO_FILE).exists(),
+            "没有打码区域也要删：开头总在用例之外，成片必须经涂黑后处理（AC3）"
         );
         // 之后主线程再收尾：录制器已停，不再重复停止，接着用中断收尾停下的那一段写包；
-        // manifest 与磁盘一致——成片存在就登记成片（审查 Minor 5）
+        // manifest 与磁盘一致——没有成片，按 interrupted 登记（审查 Minor 5）
         let mut results = vec![];
-        finish(&f, &mut results, false, false);
+        finish(&f, &mut results, false, true);
         assert_invariants(&f, &[]);
         let m = f.manifest();
-        assert_eq!(m["video"]["file"], VIDEO_FILE, "{m:#}");
-        assert_eq!(m["video"]["duration_ms"], 60_000);
-        assert_eq!(m["segments"][0]["file"], VIDEO_FILE);
+        assert!(m["video"]["file"].is_null(), "{m:#}");
+        assert_eq!(m["video"]["removed_reason"], "interrupted", "{m:#}");
+        assert!(m["segments"][0]["file"].is_null());
     }
 
     /// 审查复审 N4：保护没生效（或登记后重测失败）时，即使输入框不在录制画面内、没有登记任何黑框，
@@ -4374,7 +4447,7 @@ exit 0
                 assert!(f.h.inner().masks.is_empty(), "输入框在画面外：没有登记黑框");
                 let parts = f.h.parts();
                 assert!(
-                    parts.has_masks.load(Ordering::SeqCst),
+                    parts.needs_post.load(Ordering::SeqCst),
                     "保护 / 位置无法确认：原始录像不能原样保留"
                 );
                 if interrupt {
@@ -4396,16 +4469,152 @@ exit 0
                 }
             }
         }
-        // 对照：保护成功、没有黑框也没有失败 → 中断收尾把完整录像改名为成片（不误删）
-        let f = fixture(VideoMode::Always, None);
+        // 对照：保护成功、没有黑框也没有失败 → 正常写包经后处理保留成片（不误删）
+        #[cfg(unix)]
+        if fake_ready() {
+            let f = fixture(VideoMode::Always, Some("normal"));
+            assert_eq!(
+                f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            f.h.secret(KEY_A, 2, off, T0 + 2_000, Ok(0));
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let mut results = mixed_results();
+            finish(&f, &mut results, true, false);
+            assert!(mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok());
+            assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+        }
+    }
+
+    /// AC3：没有打码区域、只有涂黑区间（开头、结尾总在用例之外）时，原始录像同样必须经后处理才成为成片：
+    /// 后处理失败 → 删视频（mask_failed），不改名保留；对照：后处理成功 → 保留成片，manifest 登记涂黑区间
+    #[cfg(unix)]
+    #[test]
+    fn blackouts_alone_require_post_processing() {
+        if !fake_ready() {
+            return;
+        }
+        for mode in ["mask_fail", "normal"] {
+            let f = fixture(VideoMode::Always, Some(mode));
+            assert_eq!(
+                f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
+                None
+            );
+            let parts = f.h.parts();
+            assert!(
+                parts.needs_post.load(Ordering::SeqCst),
+                "录制一开始就需要后处理：第一个用例开始前的画面在用例之外"
+            );
+            f.h.case_begin(KEY_A, T0 + 1_000);
+            f.h.case_end(KEY_A, T0 + 6_000);
+            let mut results = mixed_results();
+            let notices = finish(&f, &mut results, true, false);
+            assert_invariants(&f, &[0]);
+            let m = f.manifest();
+            assert!(m["masks"].as_array().unwrap().is_empty(), "{m:#}");
+            assert!(!f.pkg().join(RAW_FILE).exists(), "{mode}");
+            let blackouts = m["blackouts"].as_array().unwrap();
+            assert!(
+                blackouts.iter().any(|b| b["reason"] == "outside_case"),
+                "{m:#}"
+            );
+            if mode == "mask_fail" {
+                assert_eq!(m["video"]["removed_reason"], "mask_failed", "{m:#}");
+                assert!(!f.pkg().join(VIDEO_FILE).exists());
+                assert!(
+                    notices.iter().any(|n| n.contains("已删除视频")),
+                    "{notices:?}"
+                );
+            } else {
+                assert_eq!(m["video"]["file"], VIDEO_FILE, "{m:#}");
+                assert!(mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok());
+            }
+        }
+    }
+
+    /// AC1 / AC2：manifest.blackouts = 用例外（开头、结尾）+ occluded 遮挡，两端各外扩对齐误差 + 一帧，裁到段内
+    #[cfg(unix)]
+    #[test]
+    fn manifest_lists_blackouts_outside_cases_and_occlusions() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        // 用例 A：视频 [1000, 6000]；遮挡 [1100, 1400]；外扩 120 + 100 = 220；段长 60_000
         assert_eq!(
-            f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A"),
-            None
+            m["blackouts"],
+            serde_json::json!([
+                {"segment": 0, "start_ms": 0, "end_ms": 1_220, "reason": "outside_case"},
+                {"segment": 0, "start_ms": 880, "end_ms": 1_620, "reason": "occluded"},
+                {"segment": 0, "start_ms": 5_780, "end_ms": 60_000, "reason": "outside_case"},
+            ]),
+            "{m:#}"
         );
-        f.h.case_begin(KEY_A, T0 + 1_000);
-        f.h.secret(KEY_A, 2, off, T0 + 2_000, Ok(0));
-        f.h.parts().shutdown();
-        assert!(mp4::duration_ms(&f.pkg().join(VIDEO_FILE)).is_ok());
+    }
+
+    /// AC4：关键帧不在涂黑区间内取：步骤帧落在涂黑区间内不出图（两帧都涂黑的步骤 keyframes 为空），
+    /// 场景帧落在涂黑区间内的丢弃；对照：用例中段的场景帧与步骤帧照常保留
+    #[cfg(unix)]
+    #[test]
+    fn keyframes_skip_blacked_out_frames() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, None);
+        // 步骤帧那一遍：select 里每个 eq(n,…) 出一帧；场景帧那一遍：0.5 s（开头涂黑）、3 s（用例中段）、7 s（结尾涂黑）
+        let body = format!(
+            r#"{MASK_COPY}case " $* " in *-frames:v*)
+  i=0; for t in 0.500 3.000 7.000; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:$t duration: 1" >&2; i=$((i + 1)); done
+  exit 0 ;;
+esac
+n=$(printf '%s' "$*" | grep -o 'eq(n,' | wc -l)
+i=0; while [ $i -lt $n ]; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:0 duration: 1" >&2; i=$((i + 1)); done
+exit 0
+"#
+        );
+        let bin = script_ffmpeg(f.dir.path(), "frames-ffmpeg", &body);
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        let kdir = f.pkg().join(KEYFRAME_DIR);
+        let mut files: Vec<String> = std::fs::read_dir(&kdir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        // 第 0 步 [1000, 1500]：开始帧在开头涂黑里、结束帧在遮挡涂黑里 → 都不出图
+        assert_eq!(
+            files,
+            vec![
+                "00002000-c0-s1-start.jpg",
+                "00002200-c0-s1-end.jpg",
+                "00003000-c0-s2-start.jpg",
+                "00003000-scene.jpg",
+                "00003300-c0-s2-end.jpg",
+            ],
+            "{m:#}"
+        );
+        assert_eq!(m["keyframes"]["count"], 5);
+        let trace = f.trace();
+        assert_eq!(trace_step(&trace, 0, 0)["keyframes"], serde_json::json!([]));
+        assert!(trace_step(&trace, 0, 2)["keyframes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("keyframes/00003000-scene.jpg")));
+        assert!(
+            m["keyframes"]["scene"].as_array().unwrap().is_empty(),
+            "{m:#}"
+        );
     }
 
     /// 入口出错提前返回（会话被丢弃）时同样收尾，不留在录的录制器
@@ -4421,7 +4630,9 @@ exit 0
         let dir = f.dir;
         drop(f.h);
         assert!(lock(&st).stopped);
-        assert!(pkg.join(VIDEO_FILE).is_file());
+        // 没走到写包：未经涂黑后处理的原始录像删除，不留成片（AC3）
+        assert!(!pkg.join(VIDEO_FILE).exists());
+        assert!(!pkg.join(RAW_FILE).exists());
         drop(dir);
     }
 
@@ -4609,10 +4820,11 @@ exit 0
         panic!("第二次 SIGINT 后进程应已退出");
     }
 
-    /// 审查 I5：二次 Ctrl-C 直接 _exit 时，登记过打码区域的未打码原始录像被 unlink；没有打码区域时完整 MP4 保留
+    /// 审查 I5 / AC3：二次 Ctrl-C 直接 _exit 时，未经后处理的原始录像一律被 unlink：
+    /// 登记过打码区域要打码，没有打码区域也要涂黑开头（第一个用例开始前在用例之外）
     #[cfg(unix)]
     #[test]
-    fn second_sigint_unlinks_unmasked_recording_only_when_masks_pending() {
+    fn second_sigint_unlinks_unprocessed_recording() {
         for masked in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4636,15 +4848,10 @@ exit 0
                 String::from_utf8_lossy(&out.stderr)
             );
             let raw = dir.path().join(RUN).join(PACKAGE_DIR).join(RAW_FILE);
-            if masked {
-                assert!(!raw.exists(), "有打码区域：未打码的原始录像必须已删除");
-            } else {
-                assert_eq!(
-                    mp4::duration_ms(&raw).unwrap(),
-                    5_000,
-                    "没有打码区域：完整 MP4 保留"
-                );
-            }
+            assert!(
+                !raw.exists(),
+                "masked={masked}：未经后处理的原始录像必须已删除"
+            );
         }
     }
 
