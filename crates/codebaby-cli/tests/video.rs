@@ -1012,6 +1012,55 @@ fn blackout_reencode_handles_many_spans() {
     }
 }
 
+/// 离线：步骤帧那一遍计划 120 帧（超过 ffmpeg 8.1.1 单个表达式 100 项的上限），真实 ffmpeg 一遍全部抽出，
+/// 输出顺序与计划一一对应：第 i 个输出文件的 showinfo 时间 = 第 i 个计划帧号 × 帧长。
+/// 合成白画面 64×48、10 fps、40 s（lavfi，不碰屏幕）。没有 ffmpeg 时跳过
+#[test]
+fn step_frames_extract_many_planned_frames() {
+    use codebaby_core::video::ffmpeg;
+    let Ok(ff) = ffmpeg::locate() else {
+        println!("跳过：找不到 ffmpeg");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let video = dir.path().join("v.mp4");
+    let st = Command::new(&ff)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=c=white:s=64x48:r=10:d=40")
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let frames: Vec<u64> = (0..120).map(|i| i * 3).collect();
+    let pattern = dir.path().join(".step-%04d.jpg");
+    let args = ffmpeg::step_frame_args(&video, &frames, (64, 48), &pattern);
+    let slot = std::sync::atomic::AtomicI32::new(0);
+    let log = ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let files = (1..)
+        .map(|i| dir.path().join(format!(".step-{i:04}.jpg")))
+        .take_while(|p| p.exists())
+        .count();
+    assert_eq!(files, 120, "计划 120 帧，抽出 {files} 个文件");
+    let times = ffmpeg::parse_showinfo_times(&log);
+    let want: Vec<u64> = frames.iter().map(|n| n * 100).collect();
+    assert_eq!(times, want, "输出顺序与计划帧号一一对应");
+    // 计划上限 KEYFRAME_LIMIT（300）帧同样一遍抽完
+    let dir300 = TempDir::new().unwrap();
+    let frames: Vec<u64> = (0..codebaby_core::video::KEYFRAME_LIMIT as u64).collect();
+    let args = ffmpeg::step_frame_args(
+        &video,
+        &frames,
+        (64, 48),
+        &dir300.path().join(".step-%04d.jpg"),
+    );
+    let log = ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let times = ffmpeg::parse_showinfo_times(&log);
+    assert_eq!(times, frames.iter().map(|n| n * 100).collect::<Vec<_>>());
+}
+
 #[test]
 fn keyframe_names_follow_the_contract() {
     assert_eq!(

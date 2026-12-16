@@ -518,21 +518,24 @@ fn frame_log_args(
     a
 }
 
-/// 第一遍：按计划帧号抽取（`select='eq(n,k1)+eq(n,k2)+…'`）。
+/// 第一遍：按计划帧号抽取（`select='eq(n,k1)+eq(n,k2)+…'`）。ffmpeg 8.1.1 单个表达式不分组超过 100 项即
+/// 初始化失败：超过 [`EXPR_TERMS_LIMIT`] 帧时每块加括号分组再用 `+` 连起来（实测 300 帧一遍通过），
+/// 仍是一个 select、一遍抽完，输出按帧号升序与计划一一对应。顶层组数至多 `KEYFRAME_LIMIT / EXPR_TERMS_LIMIT`
 pub fn step_frame_args(
     video: &Path,
     frames: &[u64],
     size: (u32, u32),
     out_pattern: &Path,
 ) -> Vec<String> {
-    let sel = if frames.is_empty() {
-        "0".to_string()
-    } else {
-        frames
-            .iter()
-            .map(|n| format!("eq(n,{n})"))
+    let terms: Vec<String> = frames.iter().map(|n| format!("eq(n,{n})")).collect();
+    let sel = match terms.len() {
+        0 => "0".to_string(),
+        n if n <= super::EXPR_TERMS_LIMIT => terms.join("+"),
+        _ => terms
+            .chunks(super::EXPR_TERMS_LIMIT)
+            .map(|c| format!("({})", c.join("+")))
             .collect::<Vec<_>>()
-            .join("+")
+            .join("+"),
     };
     let filter = format!("select='{sel}',scale={}:{},showinfo", size.0, size.1);
     frame_log_args(video, filter, &[], out_pattern)
@@ -1404,6 +1407,44 @@ drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.000,1.500)+be
             vec!["between(t,0.000,0.300)+between(t,5.000,6.000)+gte(t,9.500)".to_string()]
         );
         assert!(time_span_exprs(&[], 10_000).is_empty());
+    }
+
+    /// 步骤帧那一遍：计划帧超过 EXPR_TERMS_LIMIT 时按块加括号分组（ffmpeg 8.1.1 单个表达式不分组超过 100 项
+    /// 即初始化失败），一个 select 一遍抽完，帧号按计划顺序一个不漏
+    #[test]
+    fn step_frame_args_group_many_frames() {
+        use crate::video::EXPR_TERMS_LIMIT;
+        let frames: Vec<u64> = (0..120).map(|i| i * 3).collect();
+        let a = step_frame_args(
+            Path::new("v.mp4"),
+            &frames,
+            (64, 48),
+            Path::new("kf/%04d.jpg"),
+        );
+        let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert_eq!(vf.matches("select=").count(), 1, "一遍抽完：{vf}");
+        let sel = vf
+            .strip_prefix("select='")
+            .and_then(|v| v.strip_suffix("',scale=64:48,showinfo"))
+            .unwrap_or_else(|| panic!("{vf}"));
+        let inner = sel
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("分组要加括号：{sel}"));
+        let groups: Vec<&str> = inner.split(")+(").collect();
+        assert_eq!(groups.len(), 3, "{sel}");
+        let mut got = vec![];
+        for g in &groups {
+            let terms: Vec<&str> = g.split('+').collect();
+            assert!(terms.len() <= EXPR_TERMS_LIMIT, "{} 项", terms.len());
+            got.extend(terms.into_iter().map(String::from));
+        }
+        let want: Vec<String> = frames.iter().map(|n| format!("eq(n,{n})")).collect();
+        assert_eq!(got, want, "帧号按计划顺序、不漏不重");
+        assert!(
+            sel.starts_with("(eq(n,0)+") && sel.ends_with("+eq(n,357))"),
+            "{sel}"
+        );
     }
 
     /// I-1：场景帧那一遍先按分块的 select='not(…)' 丢掉涂黑时刻，再做场景判定
