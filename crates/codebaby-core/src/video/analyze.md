@@ -11,7 +11,7 @@
 |---|---|
 | `trace.jsonl` | **唯一事实源**。每行一个 JSON：首行 `run`（运行信息），之后是 `case`（用例）与 `step`（界面步骤），带 `wall_ms`（墙钟）与 `video_ms`（视频里的毫秒位置） |
 | `manifest.json` | 录制参数、视频段、录制缺口（`gaps`）、遮挡时段（`occlusions`）、打码区域（`masks`）、整帧涂黑区间（`blackouts`，旧版本的包可能没有）、关键帧概况、备注（`notes`） |
-| `process.md` | 由 trace 渲染的可读日志（与 trace 一致；有出入时以 trace 为准） |
+| `process.md` | 由 trace 渲染的可读日志（与 trace 一致；有出入时以 trace 为准）；有涂黑区间时含「涂黑时段」节，落在其中的步骤在说明列标注「该步画面已涂黑」 |
 | `steps.vtt` | 字幕：每个录到的步骤一条，起点 = 该步 `video_ms` |
 | `process.mp4` | 真实屏幕录像（可能不存在，见 `manifest.video.removed_reason`） |
 | `keyframes/` | 从打码、涂黑后的录像抽取的帧（不取自涂黑区间）：每步开始 / 结束各一帧（`<8 位补零的 video_ms>-c<用例>-s<步号>-start.jpg` / `-end.jpg`），加场景变化帧（`<8 位补零的 video_ms>-scene.jpg`）；重名时末尾再加 `-2` 等序号 |

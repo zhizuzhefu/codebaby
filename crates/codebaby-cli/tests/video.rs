@@ -921,9 +921,13 @@ fn blackout_reencode_blacks_only_planned_spans() {
         );
         // 排除后可能一帧都选不中：ffmpeg 以非零退出，抽帧专用的运行函数按没有输出处理
         let slot = std::sync::atomic::AtomicI32::new(0);
-        let log =
-            ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
-                .unwrap_or_else(|e| panic!("{e:#} {args:?}"));
+        let log = ffmpeg::run_scene_frames_log_tracked(
+            &ff,
+            &args,
+            std::time::Duration::from_secs(60),
+            &slot,
+        )
+        .unwrap_or_else(|e| panic!("{e:#} {args:?}"));
         ffmpeg::parse_showinfo_times(&log)
     };
     let raw_times = scene_times(&[]);
@@ -1036,8 +1040,13 @@ fn step_frames_extract_many_planned_frames() {
     let pattern = dir.path().join(".step-%04d.jpg");
     let args = ffmpeg::step_frame_args(&video, &frames, (64, 48), &pattern);
     let slot = std::sync::atomic::AtomicI32::new(0);
-    let log = ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let log = ffmpeg::run_to_completion_log_tracked(
+        &ff,
+        &args,
+        std::time::Duration::from_secs(60),
+        &slot,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
     let files = (1..)
         .map(|i| dir.path().join(format!(".step-{i:04}.jpg")))
         .take_while(|p| p.exists())
@@ -1055,8 +1064,13 @@ fn step_frames_extract_many_planned_frames() {
         (64, 48),
         &dir300.path().join(".step-%04d.jpg"),
     );
-    let log = ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let log = ffmpeg::run_to_completion_log_tracked(
+        &ff,
+        &args,
+        std::time::Duration::from_secs(60),
+        &slot,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
     let times = ffmpeg::parse_showinfo_times(&log);
     assert_eq!(times, frames.iter().map(|n| n * 100).collect::<Vec<_>>());
 }

@@ -355,6 +355,42 @@ fn occlusion_label(k: OcclusionKind) -> &'static str {
     }
 }
 
+fn blackout_label(r: BlackoutReason) -> &'static str {
+    match r {
+        BlackoutReason::OutsideCase => "不在任何用例内（开头、用例之间、结尾）",
+        BlackoutReason::Occluded => "录制区域被其他应用遮挡",
+        BlackoutReason::Missing => "找不到 Chrome 窗口",
+        BlackoutReason::Unknown => "其他原因",
+    }
+}
+
+/// 录屏开启且有涂黑区间时才渲染涂黑相关内容（节与步骤标注）
+fn blackouts_shown(m: &Manifest) -> bool {
+    m.video.file.is_some() && !m.blackouts.is_empty()
+}
+
+/// 步骤的开始或结束帧落在所在段的涂黑区间内：与关键帧取舍共用 [`frame_blacked`] 口径（D2）
+fn step_blacked(m: &Manifest, segment: Option<usize>, video_ms: Option<u64>, dur: u64) -> bool {
+    let (Some(seg), Some(v)) = (segment, video_ms) else {
+        return false;
+    };
+    if !blackouts_shown(m) {
+        return false;
+    }
+    let fps = m
+        .segments
+        .iter()
+        .find(|s| s.index == seg)
+        .map_or(DEFAULT_FPS, |s| s.fps);
+    let spans: Vec<(u64, u64)> = m
+        .blackouts
+        .iter()
+        .filter(|b| b.segment == seg)
+        .map(|b| (b.start_ms, b.end_ms))
+        .collect();
+    frame_blacked(v, &spans, fps) || frame_blacked(v + dur, &spans, fps)
+}
+
 fn span(a: u64, b: u64) -> String {
     format!("{}–{}", fmt_md_time(Some(a)), fmt_md_time(Some(b)))
 }
@@ -612,6 +648,7 @@ fn render_case(events: &[TraceEvent], manifest: &Manifest, case_pos: usize) -> S
                 occluded,
                 masked,
                 estimated,
+                segment,
                 ..
             } = s
             {
@@ -627,6 +664,9 @@ fn render_case(events: &[TraceEvent], manifest: &Manifest, case_pos: usize) -> S
                 }
                 if *masked {
                     notes.push("已打码".into());
+                }
+                if step_blacked(manifest, *segment, *video_ms, *duration_ms) {
+                    notes.push("该步画面已涂黑".into());
                 }
                 out.push_str(&format!(
                     "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -763,6 +803,20 @@ fn render_markdown_raw(events: &[TraceEvent], manifest: &Manifest) -> String {
             occlusion_label(o.kind),
             by
         ));
+    }
+    if blackouts_shown(manifest) {
+        out.push_str(
+            "\n## 涂黑时段\n\n以下时段的画面已按隐私规则整帧涂黑，视频与关键帧里看不到内容；\
+             表格里标注「该步画面已涂黑」的步骤落在这些时段内。\n\n",
+        );
+        for b in &manifest.blackouts {
+            out.push_str(&format!(
+                "- 段 {} {}：{}\n",
+                b.segment,
+                span(b.start_ms, b.end_ms),
+                blackout_label(b.reason)
+            ));
+        }
     }
     out.push_str("\n## 录制缺口\n\n");
     if manifest.gaps.is_empty() {
@@ -2127,6 +2181,84 @@ mod tests {
         // 请求 / 响应摘要用围栏
         assert!(a.contains("```"));
         assert!(a.contains(r#"{"user":"u1"}"#));
+    }
+
+    /// m-5：录屏开启且有涂黑区间时 process.md 有「涂黑时段」节，落在区间内的步骤标「该步画面已涂黑」；
+    /// 区间为空或录屏关闭时没有该节、没有标注
+    #[test]
+    fn markdown_lists_blackouts_and_marks_blacked_steps() {
+        let r = mixed_report();
+        let ev = trace_with(&r, &[], &[], &[]);
+        let base = manifest_for(&r, &ev);
+        let render = |m: &Manifest| render_markdown(&ev, m, &[], &[]);
+        let mark = "该步画面已涂黑";
+        let with = |spans: &[(u64, u64, BlackoutReason)]| {
+            let mut m = base.clone();
+            m.blackouts = spans
+                .iter()
+                .map(|(a, b, reason)| ManifestBlackout {
+                    segment: 0,
+                    start_ms: *a,
+                    end_ms: *b,
+                    reason: *reason,
+                })
+                .collect();
+            m
+        };
+        // 整段涂黑：三种原因各有中文说明，每个录到的步骤都带标注
+        let all = render(&with(&[
+            (0, 2_000, BlackoutReason::OutsideCase),
+            (2_001, 5_000, BlackoutReason::Occluded),
+            (5_001, 8_000, BlackoutReason::Missing),
+        ]));
+        assert!(all.contains("## 涂黑时段"), "{all}");
+        assert!(
+            all.contains("- 段 0 00:00.000–00:02.000：不在任何用例内"),
+            "{all}"
+        );
+        assert!(
+            all.contains("00:02.001–00:05.000：录制区域被其他应用遮挡"),
+            "{all}"
+        );
+        assert!(
+            all.contains("00:05.001–00:08.000：找不到 Chrome 窗口"),
+            "{all}"
+        );
+        let pos = |h: &str| all.find(h).unwrap();
+        assert!(pos("## 遮挡时段") < pos("## 涂黑时段") && pos("## 涂黑时段") < pos("## 录制缺口"));
+        let recorded_rows = ev
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TraceEvent::Step {
+                        recorded: true,
+                        video_ms: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(recorded_rows > 0);
+        let marked = all
+            .lines()
+            .filter(|l| l.starts_with("| ") && l.contains(mark));
+        assert_eq!(marked.count(), recorded_rows, "{all}");
+        // 对照：区间远离所有步骤时有节、无标注
+        let far = render(&with(&[(7_900, 8_000, BlackoutReason::Missing)]));
+        assert!(far.contains("## 涂黑时段"), "{far}");
+        assert!(
+            !far.lines().any(|l| l.starts_with("| ") && l.contains(mark)),
+            "{far}"
+        );
+        // 为空：无节无标注
+        let none = render(&with(&[]));
+        assert!(!none.contains("涂黑") && !none.contains(mark), "{none}");
+        // 录屏关闭（没有视频文件）：即使 manifest 里有区间也不出现
+        let mut off = with(&[(0, 8_000, BlackoutReason::OutsideCase)]);
+        off.video.file = None;
+        let off = render(&off);
+        assert!(!off.contains("涂黑") && !off.contains(mark), "{off}");
     }
 
     #[test]

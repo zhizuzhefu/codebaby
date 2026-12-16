@@ -607,9 +607,10 @@ pub fn run_to_completion_log_tracked(
 /// ffmpeg 输出一帧都没有时的报错（8.x：图片序列输出没收到任何帧）
 const NOTHING_WRITTEN: &str = "Nothing was written into output file";
 
-/// 抽帧专用（关键帧两遍）：同 [`run_to_completion_log_tracked`]，但 select 一帧都没选中时
-/// ffmpeg 以非零退出并报 [`NOTHING_WRITTEN`]，这不是故障，返回日志（里面没有 showinfo 行，即没有帧）
-pub fn run_frames_log_tracked(
+/// 场景帧那一遍专用：同 [`run_to_completion_log_tracked`]，但 select 一帧都没选中时
+/// ffmpeg 以非零退出并报 [`NOTHING_WRITTEN`]，这不是故障，返回日志（里面没有 showinfo 行，即没有帧）。
+/// 步骤帧那一遍不得用它：计划帧都在成片内，同样的报错可能是输入截断等真实故障，用 [`run_to_completion_log_tracked`]
+pub fn run_scene_frames_log_tracked(
     ffmpeg: &Path,
     args: &[String],
     timeout: Duration,

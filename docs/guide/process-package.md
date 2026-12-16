@@ -312,7 +312,7 @@
 
 `process.md`、`steps.vtt`、`keyframes/` 都是派生物，**MUST NOT** 作为事实源：自动化测试与程序 **SHOULD** 读 trace 与 manifest；派生物与 trace 有出入时以 trace 为准。
 
-- **`process.md`**：只由 trace 事件与 manifest 渲染，同一输入 **MUST** 渲染出相同字节。固定结构：标题 `# codebaby 运行过程记录`、读法说明、`## 运行信息`、`## 用例与步骤`（每个用例一个 `###` 小节；界面用例一张步骤表，每个 step 恰好一行；未录屏的端标「未录屏」）、`## 遮挡时段`、`## 录制缺口`、`## 打码区域与残余风险`、`## 备注`。
+- **`process.md`**：只由 trace 事件与 manifest 渲染，同一输入 **MUST** 渲染出相同字节。固定结构：标题 `# codebaby 运行过程记录`、读法说明、`## 运行信息`、`## 用例与步骤`（每个用例一个 `###` 小节；界面用例一张步骤表，每个 step 恰好一行；未录屏的端标「未录屏」）、`## 遮挡时段`、`## 涂黑时段`（可选节：录屏开启且 `manifest.blackouts` 非空时才出现，列出每个涂黑区间的段、起止 `mm:ss.SSS` 与原因；开始或结束帧落在区间内的步骤在「说明」列标注「该步画面已涂黑」）、`## 录制缺口`、`## 打码区域与残余风险`、`## 备注`。
 - **`steps.vtt`**：`WEBVTT` 头；每个 `recorded: true` 的 step 一条字幕，起点 = `video_ms`，终点 = 起点 + max(`duration_ms`, 500)，文本为 `#<步号> <标题>` 加结果（✔ 通过 / ✘ 失败 / ⏭ 跳过）。
 - **`keyframes/`**：两类帧——每个录到的步骤开始、结束各一帧（帧号 = ⌊`video_ms` × `fps` / 1000⌋，同帧去重；落在涂黑区间内的不抽），与画面明显变化的场景帧（用于抓住短暂出现的提示；落在涂黑区间内的丢弃）。总数至多 300，其中场景帧至多 100，先保步骤帧，超出时 `keyframes.truncated` 为 true。场景帧落在某步 `[video_ms, video_ms + duration_ms]` 内的挂到该步 `keyframes`，其余列在 `manifest.keyframes.scene`。被取消的运行、没有成片时不抽帧。帧的长边不超过 `codebaby.json` 的 `video.maxWidth`。读方 **SHOULD** 从 step 行的 `keyframes` 与 `manifest.keyframes.scene` 取路径，从文件名取时间（见下）。
 

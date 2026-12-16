@@ -1810,7 +1810,12 @@ impl VideoSession {
             let frames: Vec<u64> = plan.iter().map(|p| p.frame).collect();
             let pattern = kdir.join(".step-%04d.jpg");
             let args = ffmpeg::step_frame_args(video, &frames, size, &pattern);
-            ffmpeg::run_frames_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
+            ffmpeg::run_to_completion_log_tracked(
+                &ffmpeg_path,
+                &args,
+                timeout,
+                &self.parts.post_pid,
+            )?;
             let files = outputs("step");
             for (i, f) in files.iter().enumerate() {
                 match plan.get(i) {
@@ -1847,8 +1852,12 @@ impl VideoSession {
                 &pattern,
                 &exclude,
             );
-            let log =
-                ffmpeg::run_frames_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
+            let log = ffmpeg::run_scene_frames_log_tracked(
+                &ffmpeg_path,
+                &args,
+                timeout,
+                &self.parts.post_pid,
+            )?;
             let times = ffmpeg::parse_showinfo_times(&log);
             let files = outputs("scene");
             // 没有对上 showinfo 时间的多余输出（无法确定时间）不保留
@@ -4703,6 +4712,43 @@ exit 0
 "#
         );
         let bin = script_ffmpeg(f.dir.path(), "broken-scene-ffmpeg", &body);
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        let m = f.manifest();
+        assert!(
+            m["keyframes"]["skipped_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("关键帧抽取失败")),
+            "{m:#}"
+        );
+    }
+
+    /// m-7：「Nothing was written」的容忍只属于场景帧那一遍；步骤帧那一遍出现同样的报错照常是抽帧失败
+    #[cfg(unix)]
+    #[test]
+    fn nothing_written_in_the_step_pass_is_a_failure() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, None);
+        // 两遍都报 Nothing was written：场景帧那一遍被容忍，步骤帧那一遍不容忍
+        let body = format!(
+            r#"{MASK_COPY}case " $* " in *-frames:v*)
+  echo "[out#0/image2 @ 0x1] Nothing was written into output file, because at least one of its streams received no packets." >&2
+  echo "Conversion failed!" >&2
+  exit 234 ;;
+esac
+n=$(printf '%s' "$*" | grep -o 'eq(n,' | wc -l)
+if [ "$n" -gt 0 ]; then
+  echo "[out#0/image2 @ 0x1] Nothing was written into output file, because at least one of its streams received no packets." >&2
+  exit 234
+fi
+exit 0
+"#
+        );
+        let bin = script_ffmpeg(f.dir.path(), "empty-step-ffmpeg", &body);
         f.h.inner().tools = Some((bin, Encoder::X264));
         let mut results = mixed_results();
         record_web_a(&f.h);
