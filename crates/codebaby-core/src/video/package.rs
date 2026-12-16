@@ -369,7 +369,8 @@ fn blackouts_shown(m: &Manifest) -> bool {
     m.video.file.is_some() && !m.blackouts.is_empty()
 }
 
-/// 步骤的开始或结束帧落在所在段的涂黑区间内：与关键帧取舍共用 [`frame_blacked`] 口径（D2）
+/// 步骤区间 `[开始, 结束]` 与所在段的任一涂黑区间（两端各放宽一帧，同 [`frame_blacked`] 的口径）有重叠：
+/// 起止帧都在区间外、但区间落在长步骤中段的也算（m-2）
 fn step_blacked(m: &Manifest, segment: Option<usize>, video_ms: Option<u64>, dur: u64) -> bool {
     let (Some(seg), Some(v)) = (segment, video_ms) else {
         return false;
@@ -388,7 +389,10 @@ fn step_blacked(m: &Manifest, segment: Option<usize>, video_ms: Option<u64>, dur
         .filter(|b| b.segment == seg)
         .map(|b| (b.start_ms, b.end_ms))
         .collect();
-    frame_blacked(v, &spans, fps) || frame_blacked(v + dur, &spans, fps)
+    let end = v.saturating_add(dur);
+    widen_spans(&spans, frame_ms(fps))
+        .iter()
+        .any(|(a, b)| *a <= end && v <= *b)
 }
 
 fn span(a: u64, b: u64) -> String {
@@ -666,7 +670,7 @@ fn render_case(events: &[TraceEvent], manifest: &Manifest, case_pos: usize) -> S
                     notes.push("已打码".into());
                 }
                 if step_blacked(manifest, *segment, *video_ms, *duration_ms) {
-                    notes.push("该步画面已涂黑".into());
+                    notes.push("该步画面已部分或全部涂黑".into());
                 }
                 out.push_str(&format!(
                     "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -807,7 +811,7 @@ fn render_markdown_raw(events: &[TraceEvent], manifest: &Manifest) -> String {
     if blackouts_shown(manifest) {
         out.push_str(
             "\n## 涂黑时段\n\n以下时段的画面已按隐私规则整帧涂黑，视频与关键帧里看不到内容；\
-             表格里标注「该步画面已涂黑」的步骤落在这些时段内。\n\n",
+             表格里标注「该步画面已部分或全部涂黑」的步骤与这些时段有重叠。\n\n",
         );
         for b in &manifest.blackouts {
             out.push_str(&format!(
@@ -2183,7 +2187,7 @@ mod tests {
         assert!(a.contains(r#"{"user":"u1"}"#));
     }
 
-    /// m-5：录屏开启且有涂黑区间时 process.md 有「涂黑时段」节，落在区间内的步骤标「该步画面已涂黑」；
+    /// m-5：录屏开启且有涂黑区间时 process.md 有「涂黑时段」节，落在区间内的步骤标「该步画面已部分或全部涂黑」；
     /// 区间为空或录屏关闭时没有该节、没有标注
     #[test]
     fn markdown_lists_blackouts_and_marks_blacked_steps() {
@@ -2191,7 +2195,7 @@ mod tests {
         let ev = trace_with(&r, &[], &[], &[]);
         let base = manifest_for(&r, &ev);
         let render = |m: &Manifest| render_markdown(&ev, m, &[], &[]);
-        let mark = "该步画面已涂黑";
+        let mark = "该步画面已部分或全部涂黑";
         let with = |spans: &[(u64, u64, BlackoutReason)]| {
             let mut m = base.clone();
             m.blackouts = spans
@@ -2259,6 +2263,55 @@ mod tests {
         off.video.file = None;
         let off = render(&off);
         assert!(!off.contains("涂黑") && !off.contains(mark), "{off}");
+    }
+
+    /// m-2：涂黑区间完全落在一个长步骤的中段（起止帧都不在区间内）时，这一步也要标注
+    #[test]
+    fn markdown_marks_step_with_blackout_in_its_middle() {
+        let r = mixed_report();
+        let mut ev = trace_with(&r, &[], &[], &[]);
+        let mut m = manifest_for(&r, &ev);
+        let mut target = None;
+        for e in ev.iter_mut() {
+            if let TraceEvent::Step {
+                recorded: true,
+                video_ms,
+                duration_ms,
+                title,
+                segment,
+                ..
+            } = e
+            {
+                if video_ms.is_some() && *segment == Some(0) {
+                    *video_ms = Some(1_000);
+                    *duration_ms = 6_000;
+                    target = Some(title.clone());
+                    break;
+                }
+            }
+        }
+        let title = target.expect("有录到的步骤");
+        m.blackouts = vec![ManifestBlackout {
+            segment: 0,
+            start_ms: 3_000,
+            end_ms: 3_500,
+            reason: BlackoutReason::Occluded,
+        }];
+        let md = render_markdown(&ev, &m, &[], &[]);
+        let row = md
+            .lines()
+            .find(|l| l.starts_with("| ") && l.contains(&title))
+            .unwrap();
+        assert!(row.contains("该步画面已部分或全部涂黑"), "{row}");
+        // 对照：区间在步骤结束之后，不标注
+        m.blackouts[0].start_ms = 7_500;
+        m.blackouts[0].end_ms = 7_900;
+        let md = render_markdown(&ev, &m, &[], &[]);
+        let row = md
+            .lines()
+            .find(|l| l.starts_with("| ") && l.contains(&title))
+            .unwrap();
+        assert!(!row.contains("涂黑"), "{row}");
     }
 
     #[test]
