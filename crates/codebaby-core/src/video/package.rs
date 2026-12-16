@@ -1211,10 +1211,25 @@ pub fn blackout_union(blackouts: &[ManifestBlackout]) -> Vec<(u64, u64)> {
     merge_spans(blackouts.iter().map(|b| (b.start_ms, b.end_ms)).collect())
 }
 
+/// 一帧的毫秒数（向上取整）：打码 / 涂黑外扩、关键帧放宽、对齐误差共用同一口径（m-2）
+pub fn frame_ms(fps: u32) -> u64 {
+    1_000_u64.div_ceil(u64::from(fps.max(1)))
+}
+
+/// 区间两端各放宽 `by` 毫秒（起点不低于 0），再合并重叠或相接的：场景帧那一遍排除涂黑时刻用
+pub fn widen_spans(spans: &[(u64, u64)], by: u64) -> Vec<(u64, u64)> {
+    merge_spans(
+        spans
+            .iter()
+            .map(|(a, b)| (a.saturating_sub(by), b.saturating_add(by)))
+            .collect(),
+    )
+}
+
 /// 视频时刻 `ms` 的帧可能被涂黑：落在任一涂黑区间两端各放宽一帧的范围内。
 /// 放宽一帧是因为成片按 cfr 重采样，边界附近的输出帧可能取自区间内的输入帧
 pub fn frame_blacked(ms: u64, spans: &[(u64, u64)], fps: u32) -> bool {
-    let frame = 1_000_u64.div_ceil(u64::from(fps.max(1)));
+    let frame = frame_ms(fps);
     spans
         .iter()
         .any(|(a, b)| ms.saturating_add(frame) >= *a && ms <= b.saturating_add(frame))
@@ -2820,6 +2835,26 @@ mod tests {
             vec![(0, 2_000), (8_000, 10_000)],
             "{all:?}"
         );
+    }
+
+    /// m-2：一帧的毫秒数向上取整（fps 不能整除 1000 时不少算）
+    #[test]
+    fn frame_ms_rounds_up() {
+        assert_eq!(frame_ms(10), 100);
+        assert_eq!(frame_ms(3), 334);
+        assert_eq!(frame_ms(7), 143);
+        assert_eq!(frame_ms(60), 17);
+        assert_eq!(frame_ms(0), 1_000);
+    }
+
+    #[test]
+    fn widen_spans_pads_and_merges() {
+        assert_eq!(
+            widen_spans(&[(50, 100), (300, 400), (1_000, 1_000)], 100),
+            vec![(0, 500), (900, 1_100)],
+            "放宽后相接的合并"
+        );
+        assert!(widen_spans(&[], 100).is_empty());
     }
 
     /// AC4：帧时刻落在涂黑区间（两端各放宽一帧）内即视为涂黑

@@ -3,6 +3,7 @@
 //!
 //! 真机测试只在本机跑：录到的是屏幕画面，所有产物都在 TempDir 里，测试结束（含失败）即删除。
 mod common;
+use codebaby_core::video::package;
 use common::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -859,7 +860,14 @@ fn blackout_reencode_blacks_only_planned_spans() {
     let spans = package::blackout_union(&blackouts);
     assert_eq!(spans, vec![(150, 1_350), (1_950, 3_000)], "{blackouts:?}");
     let out = dir.path().join("process.mp4");
-    let args = ffmpeg::mask_args(&raw, &out, &[], &spans, encoder, 10);
+    let args = ffmpeg::mask_args(
+        &raw,
+        &out,
+        &[],
+        &ffmpeg::time_span_exprs(&spans, 3_000),
+        encoder,
+        10,
+    );
     let st = Command::new(&ff).args(&args).status().unwrap();
     assert!(st.success(), "{args:?}");
 
@@ -897,6 +905,111 @@ fn blackout_reencode_blacks_only_planned_spans() {
         "black={black} kept={kept} {means:?}"
     );
     assert!(means[17] > 200.0, "not_frontmost 时段不涂黑");
+
+    // I-1：场景帧那一遍。对照：不排除时，涂黑边界本身被选成场景帧；排除涂黑时刻（两端各放宽一帧）后，
+    // 选出的帧都不在涂黑区间里（真实 ffmpeg 接受分块的 select='not(…)'）
+    let scene_times = |exclude: &[String]| -> Vec<u64> {
+        let kdir = TempDir::new().unwrap();
+        let args = ffmpeg::scene_frame_args(
+            &out,
+            codebaby_core::video::SCENE_THRESHOLD,
+            codebaby_core::video::SCENE_MIN_GAP_MS,
+            101,
+            (64, 48),
+            &kdir.path().join("s-%04d.jpg"),
+            exclude,
+        );
+        // 排除后可能一帧都选不中：ffmpeg 以非零退出，抽帧专用的运行函数按没有输出处理
+        let slot = std::sync::atomic::AtomicI32::new(0);
+        let log =
+            ffmpeg::run_frames_log_tracked(&ff, &args, std::time::Duration::from_secs(60), &slot)
+                .unwrap_or_else(|e| panic!("{e:#} {args:?}"));
+        ffmpeg::parse_showinfo_times(&log)
+    };
+    let raw_times = scene_times(&[]);
+    assert!(
+        raw_times
+            .iter()
+            .any(|ms| package::frame_blacked(*ms, &spans, 10)),
+        "对照：不排除时应选出涂黑边界 {raw_times:?}"
+    );
+    let exclude =
+        ffmpeg::time_span_exprs(&package::widen_spans(&spans, package::frame_ms(10)), 3_000);
+    let kept_times = scene_times(&exclude);
+    assert!(
+        kept_times
+            .iter()
+            .all(|ms| !package::frame_blacked(*ms, &spans, 10)),
+        "排除后仍选出涂黑帧 {kept_times:?}"
+    );
+}
+
+/// 离线（C-1 / m-6）：120 个互不相接的涂黑区间（每 300 ms 一段 [50, 150]），按块写成多个整帧 drawbox，
+/// 真实 ffmpeg 能跑成功（单个 enable 超过 100 项时 ffmpeg 8.1.1 初始化失败）；逐个区间抽查：区间内的帧为黑，
+/// 区间之间的帧保持原样。合成白画面 64×48、10 fps、36 s，不碰屏幕。没有 ffmpeg 时跳过
+#[test]
+fn blackout_reencode_handles_many_spans() {
+    use codebaby_core::video::ffmpeg::{self, Encoder};
+    use codebaby_core::video::EXPR_TERMS_LIMIT;
+    let Ok(ff) = ffmpeg::locate() else {
+        println!("跳过：找不到 ffmpeg");
+        return;
+    };
+    let ffprobe = ff.with_file_name("ffprobe");
+    if !ffprobe.is_file() {
+        println!("跳过：ffmpeg 旁边没有 ffprobe");
+        return;
+    }
+    let tools = RealTools {
+        ffmpeg: ff.clone(),
+        ffprobe,
+    };
+    let encoders = Command::new(&ff)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .unwrap();
+    let encoders = ffmpeg::parse_encoders(&String::from_utf8_lossy(&encoders.stdout));
+    let encoder = if encoders.iter().any(|e| e == "libx264") {
+        Encoder::X264
+    } else if encoders.iter().any(|e| e == "h264_videotoolbox") {
+        Encoder::VideoToolbox
+    } else {
+        println!("跳过：ffmpeg 没有 libx264 / h264_videotoolbox");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let raw = dir.path().join("raw.mp4");
+    let st = Command::new(&ff)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=c=white:s=64x48:r=10:d=36")
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(&raw)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let spans: Vec<(u64, u64)> = (0..120).map(|i| (i * 300 + 50, i * 300 + 150)).collect();
+    let exprs = ffmpeg::time_span_exprs(&spans, 36_000);
+    assert!(exprs.len() >= 3, "{}", exprs.len());
+    assert!(exprs
+        .iter()
+        .all(|e| e.split('+').count() <= EXPR_TERMS_LIMIT));
+    let out = dir.path().join("process.mp4");
+    let args = ffmpeg::mask_args(&raw, &out, &[], &exprs, encoder, 10);
+    let o = Command::new(&ff).args(&args).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let size = probe_size(&tools, &out);
+    let mut means = vec![];
+    let frames = scan_frames(&tools, &out, size, |_, px| means.push(frame_mean(px)));
+    assert_eq!(frames, 360);
+    for i in 0..120usize {
+        // 帧 3i + 1（300i + 100 ms）在区间内，帧 3i + 2（300i + 200 ms）在区间之间
+        let (inside, between) = (means[3 * i + 1], means[3 * i + 2]);
+        assert!(inside < 5.0, "区间 {i} 内的帧应为黑，均值 {inside:.1}");
+        assert!(
+            between > 200.0,
+            "区间 {i} 之后的帧应保持原样，均值 {between:.1}"
+        );
+    }
 }
 
 #[test]
@@ -1775,7 +1888,7 @@ fn real_web_recording_package() {
         let spans = blackout_spans(&manifest);
         let banner_blacked: Vec<u64> = (click_v..=click_v + BANNER_SHOW_MS)
             .step_by(frame_ms as usize)
-            .filter(|t| frame_in_blackout(*t, &spans, fps))
+            .filter(|t| package::frame_blacked(*t, &spans, fps as u32))
             .collect();
         println!(
             "BANNER hit={hit} click_video_ms={click_v} scene_keyframes(video_ms, green_px)={scenes:?} banner_visible_frames(video_ms)={:?}..{:?} banner_blacked(video_ms)={:?}..{:?}",
@@ -1820,12 +1933,6 @@ fn blackout_spans(manifest: &Value) -> Vec<(u64, u64)> {
             )
         })
         .collect()
-}
-
-/// 视频时刻 `ms` 的帧可能被涂黑：落在任一涂黑区间两端各放宽一帧的范围内（与写方的关键帧过滤同一口径）
-fn frame_in_blackout(ms: u64, spans: &[(u64, u64)], fps: u64) -> bool {
-    let f = 1000_u64.div_ceil(fps.max(1));
-    spans.iter().any(|(a, b)| ms + f >= *a && ms <= b + f)
 }
 
 /// 帧的 RGB 全通道均值
@@ -1873,7 +1980,7 @@ fn check_blackouts(tools: &RealTools, dir: &Path, manifest: &Value, steps: &[&Va
     let (t, mean) = mid.expect("用例中段帧");
     assert!(!covered(t), "用例中段 {t} ms 不应涂黑：{spans:?}");
     assert!(mean > 50.0, "用例中段帧是黑的（均值 {mean:.1}）");
-    let blacked = |ms: u64| frame_in_blackout(ms, &spans, fps);
+    let blacked = |ms: u64| package::frame_blacked(ms, &spans, fps as u32);
     for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ms = match parse_frame_name(&name) {

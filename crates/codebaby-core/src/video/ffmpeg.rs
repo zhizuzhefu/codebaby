@@ -419,13 +419,34 @@ fn secs(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
-/// 打码与整帧涂黑（D1：同一遍重编码）：对每个框串一个 drawbox，`blackouts`（视频毫秒闭区间的并集）
-/// 非空时再串一个全画面黑色填充的 drawbox；重新编码（参数同录制），输出带 faststart。
+/// 时间区间（视频毫秒，闭区间）→ 分块的 ffmpeg 时间表达式（`enable` / `select` 用）。
+/// 先排序并合并重叠或相接的区间；每个区间一项 `between(t,a,b)`，止点到达段尾 `end_ms` 的写成 `gte(t,a)`
+/// （成片末帧的 pts 可能因舍入超过 mvhd 时长，m-1）；每块至多 [`EXPR_TERMS_LIMIT`] 项用 `+` 连接
+/// （ffmpeg 8.1.1 单个表达式超过 100 项即初始化失败，C-1）
+pub fn time_span_exprs(spans: &[(u64, u64)], end_ms: u64) -> Vec<String> {
+    let terms: Vec<String> = super::package::widen_spans(spans, 0)
+        .into_iter()
+        .map(|(from, to)| {
+            if to >= end_ms {
+                format!("gte(t,{})", secs(from))
+            } else {
+                format!("between(t,{},{})", secs(from), secs(to))
+            }
+        })
+        .collect();
+    terms
+        .chunks(super::EXPR_TERMS_LIMIT)
+        .map(|c| c.join("+"))
+        .collect()
+}
+
+/// 打码与整帧涂黑（D1：同一遍重编码）：对每个框串一个 drawbox，`blackouts`（[`time_span_exprs`] 的分块）
+/// 每块再串一个全画面黑色填充的 drawbox；重新编码（参数同录制），输出带 faststart。
 pub fn mask_args(
     input: &Path,
     output: &Path,
     boxes: &[MaskBox],
-    blackouts: &[(u64, u64)],
+    blackouts: &[String],
     encoder: Encoder,
     fps: u32,
 ) -> Vec<String> {
@@ -447,16 +468,11 @@ pub fn mask_args(
             )
         })
         .collect();
-    if !blackouts.is_empty() {
-        let enable: Vec<String> = blackouts
+    chain.extend(
+        blackouts
             .iter()
-            .map(|(from, to)| format!("between(t,{},{})", secs(*from), secs(*to)))
-            .collect();
-        chain.push(format!(
-            "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='{}'",
-            enable.join("+")
-        ));
-    }
+            .map(|e| format!("drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='{e}'")),
+    );
     if !chain.is_empty() {
         a.push("-vf".into());
         a.push(chain.join(","));
@@ -522,7 +538,8 @@ pub fn step_frame_args(
     frame_log_args(video, filter, &[], out_pattern)
 }
 
-/// 第二遍：场景变化帧，限最小间隔与总数。
+/// 第二遍：场景变化帧，限最小间隔与总数。`exclude`（[`time_span_exprs`] 的分块）里的时刻在场景判定之前
+/// 就被丢掉（I-1）：涂黑边界不会被当成场景变化、占用配额与最小间隔。
 pub fn scene_frame_args(
     video: &Path,
     threshold: f64,
@@ -530,9 +547,14 @@ pub fn scene_frame_args(
     max: usize,
     size: (u32, u32),
     out_pattern: &Path,
+    exclude: &[String],
 ) -> Vec<String> {
+    let skip: String = exclude
+        .iter()
+        .map(|e| format!("select='not({e})',"))
+        .collect();
     let filter = format!(
-        "select='gt(scene,{threshold})*(isnan(prev_selected_t)+gte(t-prev_selected_t,{}))',scale={}:{},showinfo",
+        "{skip}select='gt(scene,{threshold})*(isnan(prev_selected_t)+gte(t-prev_selected_t,{}))',scale={}:{},showinfo",
         secs(min_gap_ms),
         size.0,
         size.1
@@ -574,6 +596,24 @@ pub fn run_to_completion_log_tracked(
 ) -> Result<String> {
     let (status, log) = run_bounded(ffmpeg, args, timeout, false, Some(pid_slot))?;
     if !status.success() {
+        bail!("ffmpeg 失败（{status}）：{}", tail_text(&log));
+    }
+    Ok(log)
+}
+
+/// ffmpeg 输出一帧都没有时的报错（8.x：图片序列输出没收到任何帧）
+const NOTHING_WRITTEN: &str = "Nothing was written into output file";
+
+/// 抽帧专用（关键帧两遍）：同 [`run_to_completion_log_tracked`]，但 select 一帧都没选中时
+/// ffmpeg 以非零退出并报 [`NOTHING_WRITTEN`]，这不是故障，返回日志（里面没有 showinfo 行，即没有帧）
+pub fn run_frames_log_tracked(
+    ffmpeg: &Path,
+    args: &[String],
+    timeout: Duration,
+    pid_slot: &AtomicI32,
+) -> Result<String> {
+    let (status, log) = run_bounded(ffmpeg, args, timeout, false, Some(pid_slot))?;
+    if !status.success() && !log.contains(NOTHING_WRITTEN) {
         bail!("ffmpeg 失败（{status}）：{}", tail_text(&log));
     }
     Ok(log)
@@ -1283,7 +1323,7 @@ drawbox=x=0:y=5:w=64:h=8:color=black@1:t=fill:enable='between(t,0.000,0.100)'"
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             &boxes,
-            &[(0, 1_500), (9_000, 12_345)],
+            &time_span_exprs(&[(0, 1_500), (9_000, 12_345)], 60_000),
             Encoder::X264,
             10,
         );
@@ -1298,7 +1338,7 @@ drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.000,1.500)+be
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             &[],
-            &[(250, 250)],
+            &time_span_exprs(&[(250, 250)], 60_000),
             Encoder::VideoToolbox,
             30,
         );
@@ -1318,6 +1358,85 @@ drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.000,1.500)+be
         );
         assert!(!a.contains(&"-vf".to_string()));
         assert!(a.windows(2).any(|w| w == ["-fps_mode", "cfr"]));
+    }
+
+    /// C-1 / m-6：区间很多时按 EXPR_TERMS_LIMIT 分块，每块一个整帧 drawbox，一个区间都不漏；
+    /// 先合并重叠或相接的区间；m-1：止点到达段尾的区间写成 gte(t,a)
+    #[test]
+    fn time_span_exprs_chunk_merge_and_open_tail() {
+        use crate::video::EXPR_TERMS_LIMIT;
+        let spans: Vec<(u64, u64)> = (0..120).map(|i| (i * 1_000, i * 1_000 + 100)).collect();
+        let exprs = time_span_exprs(&spans, 500_000);
+        assert_eq!(exprs.len(), 3, "{exprs:?}");
+        let mut terms = vec![];
+        for e in &exprs {
+            let t: Vec<&str> = e.split('+').collect();
+            assert!(t.len() <= EXPR_TERMS_LIMIT, "{} 项", t.len());
+            terms.extend(t.into_iter().map(String::from));
+        }
+        let want: Vec<String> = spans
+            .iter()
+            .map(|(a, b)| format!("between(t,{},{})", secs(*a), secs(*b)))
+            .collect();
+        assert_eq!(terms, want, "每个区间恰好一项、顺序不变");
+        let a = mask_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &[],
+            &exprs,
+            Encoder::X264,
+            10,
+        );
+        let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert_eq!(vf.matches("drawbox=x=0:y=0:w=iw:h=ih").count(), 3, "{vf}");
+        // 乱序、重叠、相接的先合并；触到段尾的写成 gte
+        assert_eq!(
+            time_span_exprs(
+                &[
+                    (5_000, 6_000),
+                    (0, 100),
+                    (100, 200),
+                    (150, 300),
+                    (9_500, 10_000)
+                ],
+                10_000
+            ),
+            vec!["between(t,0.000,0.300)+between(t,5.000,6.000)+gte(t,9.500)".to_string()]
+        );
+        assert!(time_span_exprs(&[], 10_000).is_empty());
+    }
+
+    /// I-1：场景帧那一遍先按分块的 select='not(…)' 丢掉涂黑时刻，再做场景判定
+    #[test]
+    fn scene_frame_args_exclude_blackouts_before_scene_detection() {
+        let exclude = time_span_exprs(&[(0, 1_000), (5_000, 6_000)], 6_000);
+        let a = scene_frame_args(
+            Path::new("v.mp4"),
+            0.02,
+            500,
+            101,
+            (640, 360),
+            Path::new("kf/%08d.jpg"),
+            &exclude,
+        );
+        let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert_eq!(
+            vf,
+            "select='not(between(t,0.000,1.000)+gte(t,5.000))',\
+select='gt(scene,0.02)*(isnan(prev_selected_t)+gte(t-prev_selected_t,0.500))',scale=640:360,showinfo"
+        );
+        let many: Vec<(u64, u64)> = (0..120).map(|i| (i * 1_000, i * 1_000 + 100)).collect();
+        let a = scene_frame_args(
+            Path::new("v.mp4"),
+            0.02,
+            500,
+            101,
+            (640, 360),
+            Path::new("kf/%08d.jpg"),
+            &time_span_exprs(&many, 500_000),
+        );
+        let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert_eq!(vf.matches("select='not(").count(), 3, "{vf}");
     }
 
     #[test]
@@ -1353,6 +1472,7 @@ drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,0.000,1.500)+be
             100,
             (640, 360),
             Path::new("kf/%08d.jpg"),
+            &[],
         );
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert_eq!(

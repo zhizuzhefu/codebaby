@@ -354,7 +354,7 @@ impl Recorder for WebRecorder {
             (
                 a,
                 AlignmentMethod::StopMinusDuration,
-                Some(a.abs_diff(alt_anchor) + 1000 / u64::from(fps)),
+                Some(a.abs_diff(alt_anchor) + package::frame_ms(fps)),
             )
         };
         if died {
@@ -1206,7 +1206,7 @@ const UNKNOWN_ALIGNMENT_ERROR_MS: u64 = 1_000;
 
 /// 打码时间窗在 MASK_LEAD_MS / MASK_TAIL_MS 之外再外扩的量：对齐误差 + 一帧
 fn mask_pad_ms(a: &SegmentAlignment, fps: u32) -> u64 {
-    a.error_ms.unwrap_or(UNKNOWN_ALIGNMENT_ERROR_MS) + 1000 / u64::from(fps.max(1))
+    a.error_ms.unwrap_or(UNKNOWN_ALIGNMENT_ERROR_MS) + package::frame_ms(fps)
 }
 
 /// 被取消的运行打码的时限：CLI 中断宽限只有 2 s，来不及就删除视频（`interrupted`）
@@ -1374,6 +1374,11 @@ impl VideoSession {
             Ok(x) => x,
             Err(e) => return Some(self.fail_start(&format!("{e:#}"))),
         };
+        // AC3 / I-2：录制从窗口摆好开始，早于第一个用例进入步骤循环，开头总有一段在用例之外、要涂黑，
+        // 所以原始录像必须经后处理才能成为成片。ffmpeg 在 start 等就绪期间就已在写原始录像：
+        // 登记路径与置位（中断收尾、二次信号据此删除它）都要在 start 之前，启动失败再复位
+        unmasked::register(&self.parts.raw);
+        self.raw_unsafe();
         let started = {
             let mut rec = lock(&self.parts.recorder);
             self.parts.phase.store(PHASE_RECORDING, Ordering::SeqCst);
@@ -1389,15 +1394,15 @@ impl VideoSession {
             r
         };
         if let Err(e) = started {
+            // 没开始录：不会有成片。删掉可能残留的半截原始录像后复位
+            let _ = std::fs::remove_file(&self.parts.raw);
+            self.parts.needs_post.store(false, Ordering::SeqCst);
+            unmasked::set_pending(false);
             return Some(self.fail_start(&format!("{e:#}")));
         }
         self.state = RecState::Recording;
         self.geometry = Some(g);
         self.window = Some(fit.window);
-        unmasked::register(&self.parts.raw);
-        // AC3：录制从窗口摆好开始，早于第一个用例进入步骤循环，开头总有一段在用例之外、要涂黑，
-        // 所以原始录像从一开始就必须经后处理才能成为成片（中断收尾、二次信号都删除它）
-        self.raw_unsafe();
         self.last_alive_wall_ms = ffmpeg::now_wall_ms();
         self.notes.extend(partial);
         if fit.clamped {
@@ -1754,7 +1759,8 @@ impl VideoSession {
                 })
             })
             .collect();
-        let args = ffmpeg::mask_args(raw, video, &boxes, blackouts, encoder, seg.params.fps);
+        let exprs = ffmpeg::time_span_exprs(blackouts, seg.duration_ms);
+        let args = ffmpeg::mask_args(raw, video, &boxes, &exprs, encoder, seg.params.fps);
         let timeout = timeout
             .unwrap_or_else(|| std::time::Duration::from_millis(60_000 + seg.duration_ms * 3));
         ffmpeg::run_to_completion_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
@@ -1800,12 +1806,7 @@ impl VideoSession {
             let frames: Vec<u64> = plan.iter().map(|p| p.frame).collect();
             let pattern = kdir.join(".step-%04d.jpg");
             let args = ffmpeg::step_frame_args(video, &frames, size, &pattern);
-            ffmpeg::run_to_completion_log_tracked(
-                &ffmpeg_path,
-                &args,
-                timeout,
-                &self.parts.post_pid,
-            )?;
+            ffmpeg::run_frames_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
             let files = outputs("step");
             for (i, f) in files.iter().enumerate() {
                 match plan.get(i) {
@@ -1828,6 +1829,11 @@ impl VideoSession {
         } else {
             let pattern = kdir.join(".scene-%04d.jpg");
             // 多要一帧：抽到超过上限才算截断（恰好等于上限不误报，审查 Minor 10）
+            // I-1：涂黑时刻（两端各放宽一帧）在场景判定之前就丢掉，不占配额与最小间隔
+            let exclude = ffmpeg::time_span_exprs(
+                &package::widen_spans(blackouts, package::frame_ms(fps)),
+                seg.duration_ms,
+            );
             let args = ffmpeg::scene_frame_args(
                 video,
                 SCENE_THRESHOLD,
@@ -1835,27 +1841,33 @@ impl VideoSession {
                 max + 1,
                 size,
                 &pattern,
+                &exclude,
             );
-            let log = ffmpeg::run_to_completion_log_tracked(
-                &ffmpeg_path,
-                &args,
-                timeout,
-                &self.parts.post_pid,
-            )?;
+            let log =
+                ffmpeg::run_frames_log_tracked(&ffmpeg_path, &args, timeout, &self.parts.post_pid)?;
             let times = ffmpeg::parse_showinfo_times(&log);
-            let mut files = outputs("scene");
-            if files.len() > max {
+            let files = outputs("scene");
+            // 没有对上 showinfo 时间的多余输出（无法确定时间）不保留
+            for f in files.iter().skip(times.len()) {
+                let _ = std::fs::remove_file(f);
+            }
+            // 安全网：select 已排除涂黑时刻，仍落在涂黑区间里的丢掉；配额与截断只统计剩下的（I-1）
+            let mut kept: Vec<(&PathBuf, u64)> = vec![];
+            for (f, ms) in files.iter().zip(times.iter().copied()) {
+                if package::frame_blacked(ms, blackouts, fps) {
+                    let _ = std::fs::remove_file(f);
+                } else {
+                    kept.push((f, ms));
+                }
+            }
+            if kept.len() > max {
                 truncated = true;
-                for f in files.split_off(max) {
+                for (f, _) in kept.split_off(max) {
                     let _ = std::fs::remove_file(f);
                 }
             }
             // 文件名前缀与写进 manifest 的 video_ms 取同一个数（showinfo 的 pts 换算的毫秒）
-            for (f, ms) in files.iter().zip(times.iter().copied()) {
-                if package::frame_blacked(ms, blackouts, fps) {
-                    let _ = std::fs::remove_file(f);
-                    continue;
-                }
+            for (f, ms) in kept {
                 let mut name = format!("{ms:08}-scene.jpg");
                 let mut k = 2;
                 while kdir.join(&name).exists() {
@@ -1864,10 +1876,6 @@ impl VideoSession {
                 }
                 std::fs::rename(f, kdir.join(&name))?;
                 scene.push((ms, name));
-            }
-            // 没有对上 showinfo 时间的多余输出（无法确定时间）不保留
-            for f in files.iter().skip(times.len()) {
-                let _ = std::fs::remove_file(f);
             }
         }
         let rest = package::attach_keyframes(events, &package::frame_refs(&produced), &scene);
@@ -2286,6 +2294,8 @@ mod tests {
         stop_err: bool,
         /// 采样线程测到的窗口外框偏离
         window_moves: Vec<WindowMove>,
+        /// start 期间（检查 start_err 之前）调用一次：观察录制器启动时会话已置位的状态
+        on_start: Option<Box<dyn FnMut() + Send>>,
     }
 
     /// 假录制器：start 只记状态；stop 在原始录像位置写一个最小 MP4，零点固定为 T0
@@ -2303,6 +2313,10 @@ mod tests {
             vec![]
         }
         fn start(&mut self, _: &CaptureTarget) -> Result<()> {
+            let hook = lock(&self.st).on_start.take();
+            if let Some(mut h) = hook {
+                h();
+            }
             let mut st = lock(&self.st);
             if let Some(e) = &st.start_err {
                 bail!("{e}");
@@ -4559,6 +4573,130 @@ exit 0
         );
     }
 
+    /// I-1：场景帧配额与 truncated 只统计没被涂黑的帧。假 ffmpeg 不认 select 的排除项，
+    /// 输出 101 个（= 上限 + 1）全在开头涂黑区间里的场景帧：安全网全部丢掉，不算截断；
+    /// 场景帧那一遍的参数里带着排除涂黑时刻的 select
+    #[cfg(unix)]
+    #[test]
+    fn scene_quota_counts_only_unblacked_frames() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, None);
+        let scene_args = f.dir.path().join("scene-args.txt");
+        let body = format!(
+            r#"{MASK_COPY}case " $* " in *-frames:v*)
+  printf '%s
+' "$@" > '{}'
+  i=0; while [ $i -lt 101 ]; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:0.$(printf %03d $((i * 9))) duration: 1" >&2; i=$((i + 1)); done
+  exit 0 ;;
+esac
+n=$(printf '%s' "$*" | grep -o 'eq(n,' | wc -l)
+i=0; while [ $i -lt $n ]; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:0 duration: 1" >&2; i=$((i + 1)); done
+exit 0
+"#,
+            scene_args.display()
+        );
+        let bin = script_ffmpeg(f.dir.path(), "quota-ffmpeg", &body);
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert_eq!(m["keyframes"]["truncated"], false, "{m:#}");
+        assert!(m["keyframes"]["scene"].as_array().unwrap().is_empty());
+        assert_eq!(m["keyframes"]["count"], 4, "只剩 4 个步骤帧：{m:#}");
+        let args = std::fs::read_to_string(&scene_args).unwrap();
+        assert!(
+            args.contains("select='not(between(t,0.000,1.970)+gte(t,5.680))'"),
+            "{args}"
+        );
+    }
+
+    /// 场景帧那一遍一帧都没选中（涂黑边界已被排除、画面没有变化）时，真实 ffmpeg 报
+    /// 「Nothing was written into output file」并以非零退出：按没有场景帧处理，步骤帧照常保留，不是抽帧失败
+    #[cfg(unix)]
+    #[test]
+    fn scene_pass_selecting_nothing_is_not_a_failure() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, None);
+        let body = format!(
+            r#"{MASK_COPY}case " $* " in *-frames:v*)
+  echo "[out#0/image2 @ 0x1] Nothing was written into output file, because at least one of its streams received no packets." >&2
+  echo "Conversion failed!" >&2
+  exit 234 ;;
+esac
+n=$(printf '%s' "$*" | grep -o 'eq(n,' | wc -l)
+i=0; while [ $i -lt $n ]; do f=$(printf "$last" $((i + 1))); : > "$f"; echo "[Parsed_showinfo_2 @ 0x1] n: $i pts: $i pts_time:0 duration: 1" >&2; i=$((i + 1)); done
+exit 0
+"#
+        );
+        let bin = script_ffmpeg(f.dir.path(), "empty-scene-ffmpeg", &body);
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        assert_invariants(&f, &[0]);
+        let m = f.manifest();
+        assert!(m["keyframes"]["skipped_reason"].is_null(), "{m:#}");
+        assert_eq!(m["keyframes"]["count"], 4, "{m:#}");
+        assert_eq!(m["keyframes"]["truncated"], false);
+        // 对照：别的失败仍是抽帧失败
+        let f = fixture(VideoMode::Always, None);
+        let body = format!(
+            r#"{MASK_COPY}case " $* " in *-frames:v*)
+  echo "Error opening input: Invalid data" >&2
+  exit 1 ;;
+esac
+n=$(printf '%s' "$*" | grep -o 'eq(n,' | wc -l)
+i=0; while [ $i -lt $n ]; do f=$(printf "$last" $((i + 1))); : > "$f"; i=$((i + 1)); done
+exit 0
+"#
+        );
+        let bin = script_ffmpeg(f.dir.path(), "broken-scene-ffmpeg", &body);
+        f.h.inner().tools = Some((bin, Encoder::X264));
+        let mut results = mixed_results();
+        record_web_a(&f.h);
+        finish(&f, &mut results, true, false);
+        let m = f.manifest();
+        assert!(
+            m["keyframes"]["skipped_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("关键帧抽取失败")),
+            "{m:#}"
+        );
+    }
+
+    /// I-2：录制器启动期间（ffmpeg 已在写原始录像、start 还没返回）原始录像就已标记为需要后处理；
+    /// 启动失败时复位
+    #[test]
+    fn recording_is_marked_for_post_processing_before_start() {
+        for fail in [false, true] {
+            let f = fixture(VideoMode::Always, None);
+            let parts = Arc::downgrade(&f.h.parts());
+            let seen = Arc::new(Mutex::new(None));
+            {
+                let seen = seen.clone();
+                let mut st = lock(&f.st);
+                if fail {
+                    st.start_err = Some("ffmpeg 没有就绪".into());
+                }
+                st.on_start = Some(Box::new(move || {
+                    let p = parts.upgrade().unwrap();
+                    *lock(&seen) = Some(p.needs_post.load(Ordering::SeqCst));
+                }));
+            }
+            let note = f.h.window_ready(1, &fit(), (1280, 800), (1280, 800), "A");
+            assert_eq!(*lock(&seen), Some(true), "fail={fail}");
+            let needs = f.h.parts().needs_post.load(Ordering::SeqCst);
+            assert_eq!(note.is_some(), fail, "{note:?}");
+            assert_eq!(needs, !fail, "启动失败时复位：fail={fail}");
+        }
+    }
+
     /// AC4：关键帧不在涂黑区间内取：步骤帧落在涂黑区间内不出图（两帧都涂黑的步骤 keyframes 为空），
     /// 场景帧落在涂黑区间内的丢弃；对照：用例中段的场景帧与步骤帧照常保留
     #[cfg(unix)]
@@ -4773,8 +4911,31 @@ exit 0
             dir: Path::new(dir).join(RUN),
         };
         let raw = artifacts.dir.join(PACKAGE_DIR).join(RAW_FILE);
+        // "start"：两次 SIGINT 都落在录制器启动期间（录像已在写、start 还没返回，I-2）
+        let during_start = masked == "start";
+        // 经 impl FnMut() 约束推断闭包签名（结尾的 panic 不让返回类型推成 `!`）
+        fn boxed(f: impl FnMut() + Send + 'static) -> Box<dyn FnMut() + Send> {
+            Box::new(f)
+        }
+        let on_start: Option<Box<dyn FnMut() + Send>> = during_start.then(|| {
+            let raw = raw.clone();
+            boxed(move || {
+                write_mp4(&raw, 5_000);
+                crate::interrupt::install(|_| {
+                    std::thread::sleep(std::time::Duration::from_secs(60))
+                });
+                // SAFETY: 向本进程发信号，处理器只做异步信号安全的操作
+                unsafe { libc::raise(libc::SIGINT) };
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                // SAFETY: 同上；第二次信号在处理器里 _exit(130)
+                unsafe { libc::raise(libc::SIGINT) };
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                panic!("第二次 SIGINT 后进程应已退出");
+            })
+        });
         let st = Arc::new(Mutex::new(FakeState {
             duration_ms: 5_000,
+            on_start,
             ..Default::default()
         }));
         let h = VideoHandle::with_recorder(
@@ -4826,7 +4987,8 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn second_sigint_unlinks_unprocessed_recording() {
-        for masked in [true, false] {
+        // "1" / "0"：录制中（有 / 没有打码区域）；"start"：录制器启动期间（I-2）
+        for masked in ["1", "0", "start"] {
             let dir = tempfile::tempdir().unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -4837,7 +4999,7 @@ exit 0
                 ])
                 .env(
                     DOUBLE_SIGINT_ENV,
-                    format!("{}|{}", dir.path().display(), u8::from(masked)),
+                    format!("{}|{masked}", dir.path().display()),
                 )
                 .output()
                 .unwrap();

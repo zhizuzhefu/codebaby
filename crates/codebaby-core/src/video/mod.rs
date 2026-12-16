@@ -45,6 +45,8 @@ pub const SCENE_MIN_GAP_MS: u64 = 500;
 pub const MASK_PAD_PX: u32 = 6;
 pub const MASK_LEAD_MS: u64 = 300;
 pub const MASK_TAIL_MS: u64 = 300;
+/// 单个 ffmpeg 表达式（`enable`、`select`）里时间区间项的上限：ffmpeg 8.1.1 超过 100 项即初始化失败，留一半余量
+pub const EXPR_TERMS_LIMIT: usize = 50;
 pub const EXCERPT_CHARS: usize = 1000;
 pub const STDERR_TAIL_LINES: usize = 8;
 /// 指定 ffmpeg 路径（文件或 PATH 中的名字）的环境变量
