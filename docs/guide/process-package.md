@@ -150,7 +150,7 @@
 {"type":"run","seq":0,"format":"codebaby.process/1","run_id":"1797300000000-cli-4242","codebaby_version":"0.6.1","env":"dev","command":"codebaby run --video=always collections","source":"cli","started_wall_ms":1797300000000,"finished_wall_ms":1797300005500,"cancelled":false}
 {"type":"case","seq":1,"side":"web","recorded":false,"case":0,"file":"collections/web/登录.json","name":"登录","status":"passed","wall_ms":1797300000400,"duration_ms":4200,"estimated":false,"video_ms":null,"segment":null,"detail":null,"request":null,"response":null}
 {"type":"step","seq":2,"side":"web","recorded":true,"case":0,"step":0,"action":"fill","title":"填写 密码 ****","status":"passed","wall_ms":1797300001500,"duration_ms":200,"estimated":false,"video_ms":300,"segment":0,"detail":null,"screenshot":"../web-登录/00-fill.jpg","keyframes":[],"occluded":false,"masked":true}
-{"type":"step","seq":3,"side":"web","recorded":true,"case":0,"step":1,"action":"click","title":"点击 保存","status":"passed","wall_ms":1797300003000,"duration_ms":300,"estimated":false,"video_ms":1800,"segment":0,"detail":null,"screenshot":"../web-登录/01-click.jpg","keyframes":["keyframes/00001800-c0-s1-start.jpg","keyframes/00002100-c0-s1-end.jpg","keyframes/00002000-scene.jpg"],"occluded":false,"masked":true}
+{"type":"step","seq":3,"side":"web","recorded":true,"case":0,"step":1,"action":"click","title":"点击 保存","status":"passed","wall_ms":1797300003200,"duration_ms":300,"estimated":false,"video_ms":2000,"segment":0,"detail":null,"screenshot":"../web-登录/01-click.jpg","keyframes":["keyframes/00002000-c0-s1-start.jpg","keyframes/00002300-c0-s1-end.jpg","keyframes/00002200-scene.jpg"],"occluded":false,"masked":true}
 {"type":"case","seq":4,"side":"http","recorded":false,"case":1,"file":"collections/api/下单.json","name":"下单","status":"passed","wall_ms":1797300004900,"duration_ms":80,"estimated":true,"video_ms":3700,"segment":0,"detail":null,"request":{"method":"POST","url":"https://example.com/api/orders","body":"{\"token\":\"****\",\"sku\":\"A1\"}","truncated":false},"response":{"status":201,"status_text":"Created","body":"{\"id\":42}","truncated":false}}
 ```
 
@@ -226,7 +226,7 @@
 | `missing` | `occlusions[]` 里 `kind` 为 `missing` 的区间 |
 
 - `not_frontmost` 不涂黑：Chrome 仍在录制区域的最上层，画面仍是被测页面。
-- 每个区间两端各外扩一帧时长 + 该段 `alignment.error_ms`（null 按 1000 ms），与打码时间窗同一保守口径；同一 `reason` 内重叠或相接的合并，不同 `reason` 的区间 **MAY** 重叠。按 `start_ms` 升序。
+- 每个区间两端各外扩一帧时长 + 该段 `alignment.error_ms`（null 按 1000 ms），与打码时间窗同一保守口径；`occluded` / `missing` 再各外扩一个采样周期（250 ms：采样记下的起止比遮挡者实际入画 / 离开最多晚一个周期）；同一 `reason` 内重叠或相接的合并，不同 `reason` 的区间 **MAY** 重叠。按 `start_ms` 升序。
 - 涂黑区间内的画面 **MUST NOT** 当作被测页面的证据：读方遇到时只能说明「该段画面已按隐私规则涂黑」。落在涂黑区间内的 step 行 `video_ms` 照常给出（时间轴不变），是否涂黑以本字段为准。
 
 **`keyframes`**：`count`（`keyframes/` 下的帧总数）、`limit`（上限，300）、`scene_threshold`（场景变化阈值）、`truncated`（是否因上限截断）、`skipped_reason`（没有抽帧的原因，自由文本；抽了为 null）、`scene[]`（没有挂到任何步骤上的场景帧 `{video_ms, file}`）。
@@ -267,7 +267,7 @@
 "masks": [ { "segment": 0, "case": 0, "step": 0, "start_ms": 0, "end_ms": 3840, "rect_px": { "x": 412, "y": 380, "w": 332, "h": 52 } } ],
 "blackouts": [
   { "segment": 0, "start_ms": 0, "end_ms": 540, "reason": "outside_case" },
-  { "segment": 0, "start_ms": 760, "end_ms": 1490, "reason": "occluded" },
+  { "segment": 0, "start_ms": 510, "end_ms": 1740, "reason": "occluded" },
   { "segment": 0, "start_ms": 3060, "end_ms": 4100, "reason": "outside_case" }
 ],
 "keyframes": {

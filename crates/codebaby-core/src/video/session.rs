@@ -4533,7 +4533,8 @@ exit 0
         }
     }
 
-    /// AC1 / AC2：manifest.blackouts = 用例外（开头、结尾）+ occluded 遮挡，两端各外扩对齐误差 + 一帧，裁到段内
+    /// AC1 / AC2：manifest.blackouts = 用例外（开头、结尾）+ occluded 遮挡，两端各外扩对齐误差 + 一帧
+    /// （遮挡再加一个采样周期），裁到段内
     #[cfg(unix)]
     #[test]
     fn manifest_lists_blackouts_outside_cases_and_occlusions() {
@@ -4546,12 +4547,12 @@ exit 0
         finish(&f, &mut results, true, false);
         assert_invariants(&f, &[0]);
         let m = f.manifest();
-        // 用例 A：视频 [1000, 6000]；遮挡 [1100, 1400]；外扩 120 + 100 = 220；段长 60_000
+        // 用例 A：视频 [1000, 6000]；遮挡 [1100, 1400]；外扩 120 + 100 = 220，遮挡再加采样周期 250；段长 60_000
         assert_eq!(
             m["blackouts"],
             serde_json::json!([
                 {"segment": 0, "start_ms": 0, "end_ms": 1_220, "reason": "outside_case"},
-                {"segment": 0, "start_ms": 880, "end_ms": 1_620, "reason": "occluded"},
+                {"segment": 0, "start_ms": 630, "end_ms": 1_870, "reason": "occluded"},
                 {"segment": 0, "start_ms": 5_780, "end_ms": 60_000, "reason": "outside_case"},
             ]),
             "{m:#}"

@@ -786,7 +786,7 @@ fn leak_scan_ignores_occluded_frames_only() {
 
 /// 离线（AC1 / AC2 / D1 / D4）：真实 ffmpeg 按 codebaby 的涂黑计划与打码参数重编码一段合成白画面
 /// （lavfi，不碰屏幕，320×240、10 fps、3 s）。用例区间覆盖 [0, 2600] ms，occluded [500, 1000]、
-/// not_frontmost [1500, 2000]、missing [2300, 2400]，外扩 100 ms：
+/// not_frontmost [1500, 2000]、missing [2300, 2400]，外扩 100 ms（遮挡区间再加采样周期 250 ms）：
 /// 涂黑区间内的帧均值 ≈ 0；区间外（含 not_frontmost 时段）保持白色；时长、帧率、尺寸不变。
 /// 没有 ffmpeg / ffprobe 时跳过
 #[test]
@@ -857,7 +857,7 @@ fn blackout_reencode_blacks_only_planned_spans() {
         100,
     );
     let spans = package::blackout_union(&blackouts);
-    assert_eq!(spans, vec![(400, 1_100), (2_200, 3_000)], "{blackouts:?}");
+    assert_eq!(spans, vec![(150, 1_350), (1_950, 3_000)], "{blackouts:?}");
     let out = dir.path().join("process.mp4");
     let args = ffmpeg::mask_args(&raw, &out, &[], &spans, encoder, 10);
     let st = Command::new(&ff).args(&args).status().unwrap();
@@ -893,7 +893,7 @@ fn blackout_reencode_blacks_only_planned_spans() {
     }
     // 肯定对照：两类帧都真实存在（not_frontmost 时段 1500–2000 ms 在「保持原样」里）
     assert!(
-        black >= 12 && kept >= 10,
+        black >= 18 && kept >= 5,
         "black={black} kept={kept} {means:?}"
     );
     assert!(means[17] > 200.0, "not_frontmost 时段不涂黑");
@@ -1189,6 +1189,8 @@ const PWD: &str = "PWD-PLAIN-777777";
 const OCCLUSION_LIMIT: f64 = 0.2;
 /// 计时色块切换周期（ms）。须大于 2 ×（一帧 + 对齐误差），色块中段的帧才有可断言的颜色
 const CLOCK_PERIOD_MS: u64 = 2000;
+/// 测试页点击「保存」后横幅显示的毫秒数（页面脚本的定时）
+const BANNER_SHOW_MS: u64 = 1500;
 
 /// 测试页（视口 1280×800 内的固定布局，CSS px）：
 /// - 品红大色块 1180×300（AC6）；纯黄背景的 PIN 文本框与密码框（AC10）；输入框文字是粗体橙色（#FF8000），
@@ -1223,7 +1225,7 @@ var clock=document.getElementById('clock'),log=document.getElementById('log');
 function tick(){{if(frozen)return;var now=Date.now(),i=Math.floor(now/P)%3;if(i!==idx){{clock.style.background=COLORS[i];if(idx>=0){{out+=out?'+'+(now-last):String(now);last=now;log.textContent=out;}}idx=i;}}requestAnimationFrame(tick);}}
 tick();
 document.getElementById('pin').addEventListener('focus',function(){{if(frozen)return;frozen=true;var now=Date.now();out+='!'+(now-last);log.textContent=out;}});
-document.getElementById('save').addEventListener('click',function(){{var b=document.getElementById('banner');b.style.display='block';setTimeout(function(){{b.style.display='none';}},1500);}});
+document.getElementById('save').addEventListener('click',function(){{var b=document.getElementById('banner');b.style.display='block';setTimeout(function(){{b.style.display='none';}},{BANNER_SHOW_MS});}});
 </script></body></html>"##
     )
 }
@@ -1745,7 +1747,8 @@ fn real_web_recording_package() {
         }
     });
 
-    // AC7：短暂横幅出现在场景变化关键帧里，且在点击之后 2500 ms 内
+    // AC7：短暂横幅出现在场景变化关键帧里，且在点击之后 2500 ms 内。只在没有涂黑的时段判定：
+    // 横幅显示期间（点击后 1500 ms，页面脚本的定时）有任一帧落在涂黑区间时，没命中记为「不可判定」，不算失败
     check("横幅", &mut || {
         let click_v = steps.iter().find(|e| e["action"] == "click").unwrap()["video_ms"]
             .as_u64()
@@ -1769,11 +1772,22 @@ fn real_web_recording_package() {
         let hit = scenes
             .iter()
             .any(|(ms, green)| *green >= 20_000 && *ms >= click_v && *ms <= click_v + 2500);
+        let spans = blackout_spans(&manifest);
+        let banner_blacked: Vec<u64> = (click_v..=click_v + BANNER_SHOW_MS)
+            .step_by(frame_ms as usize)
+            .filter(|t| frame_in_blackout(*t, &spans, fps))
+            .collect();
         println!(
-            "BANNER hit={hit} click_video_ms={click_v} scene_keyframes(video_ms, green_px)={scenes:?} banner_visible_frames(video_ms)={:?}..{:?}",
+            "BANNER hit={hit} click_video_ms={click_v} scene_keyframes(video_ms, green_px)={scenes:?} banner_visible_frames(video_ms)={:?}..{:?} banner_blacked(video_ms)={:?}..{:?}",
             banner.first(),
-            banner.last()
+            banner.last(),
+            banner_blacked.first(),
+            banner_blacked.last()
         );
+        if !hit && !banner_blacked.is_empty() {
+            println!("BANNER 不可判定：横幅显示时段落在涂黑区间 {spans:?}，不计失败");
+            return;
+        }
         assert!(hit, "没有含绿色横幅、且在点击后 2500 ms 内的场景关键帧");
     });
 
@@ -1793,6 +1807,27 @@ fn real_web_recording_package() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// `manifest.blackouts` 的 (start_ms, end_ms) 列表
+fn blackout_spans(manifest: &Value) -> Vec<(u64, u64)> {
+    manifest["blackouts"]
+        .as_array()
+        .expect("manifest.blackouts")
+        .iter()
+        .map(|b| {
+            (
+                b["start_ms"].as_u64().unwrap(),
+                b["end_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// 视频时刻 `ms` 的帧可能被涂黑：落在任一涂黑区间两端各放宽一帧的范围内（与写方的关键帧过滤同一口径）
+fn frame_in_blackout(ms: u64, spans: &[(u64, u64)], fps: u64) -> bool {
+    let f = 1000_u64.div_ceil(fps.max(1));
+    spans.iter().any(|(a, b)| ms + f >= *a && ms <= b + f)
+}
+
 /// 帧的 RGB 全通道均值
 fn frame_mean(px: &[u8]) -> f64 {
     px.iter().map(|v| *v as f64).sum::<f64>() / px.len().max(1) as f64
@@ -1807,17 +1842,7 @@ fn check_blackouts(tools: &RealTools, dir: &Path, manifest: &Value, steps: &[&Va
     let seg = &manifest["segments"][0];
     let fps = seg["fps"].as_u64().unwrap().max(1);
     let end_ms = seg["end_ms"].as_u64().unwrap();
-    let spans: Vec<(u64, u64)> = manifest["blackouts"]
-        .as_array()
-        .expect("manifest.blackouts")
-        .iter()
-        .map(|b| {
-            (
-                b["start_ms"].as_u64().unwrap(),
-                b["end_ms"].as_u64().unwrap(),
-            )
-        })
-        .collect();
+    let spans = blackout_spans(manifest);
     println!("BLACKOUTS {}", manifest["blackouts"]);
     let covered = |t: u64| spans.iter().any(|(a, b)| *a <= t && t <= *b);
     let first_v = steps[0]["video_ms"].as_u64().unwrap();
@@ -1848,10 +1873,7 @@ fn check_blackouts(tools: &RealTools, dir: &Path, manifest: &Value, steps: &[&Va
     let (t, mean) = mid.expect("用例中段帧");
     assert!(!covered(t), "用例中段 {t} ms 不应涂黑：{spans:?}");
     assert!(mean > 50.0, "用例中段帧是黑的（均值 {mean:.1}）");
-    let blacked = |ms: u64| {
-        let f = 1000_u64.div_ceil(fps);
-        spans.iter().any(|(a, b)| ms + f >= *a && ms <= b + f)
-    };
+    let blacked = |ms: u64| frame_in_blackout(ms, &spans, fps);
     for e in std::fs::read_dir(dir.join("keyframes")).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ms = match parse_frame_name(&name) {

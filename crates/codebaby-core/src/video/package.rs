@@ -1118,7 +1118,8 @@ pub fn case_index_by_dir(report: &RunReport) -> BTreeMap<String, usize> {
 /// D2：一段的整帧涂黑区间（视频毫秒，闭区间）。
 /// `outside_case` = 段内不在任何用例区间 `[steps_started_wall_ms, ended_wall_ms]` 的补集；
 /// `occluded` / `missing` = 对应种类的遮挡区间（`not_frontmost` 不涂，画面仍是 Chrome）。
-/// 每个区间两端各外扩 `pad_ms`（一帧 + 对齐误差），裁到段内 `[0, end_ms]`，同一原因内重叠或相接的合并；
+/// 每个区间两端各外扩 `pad_ms`（一帧 + 对齐误差），遮挡区间再各外扩一个采样周期（[`SAMPLE_PERIOD`]：
+/// 采样记下的起止比遮挡者实际入画 / 离开最多晚一个周期），裁到段内 `[0, end_ms]`，同一原因内重叠或相接的合并；
 /// 用例区间本身不收缩（补集按原始用例区间求，外扩只作用在涂黑区间上）。按起点排序
 pub fn plan_blackouts(
     cases: &[CaseClock],
@@ -1130,8 +1131,7 @@ pub fn plan_blackouts(
     let end = i128::from(seg.end_ms);
     let to_v = |wall: u64| i128::from(wall) - i128::from(seg.anchor_wall_ms);
     let clip = |a: i128, b: i128| (b >= 0 && a <= end && a <= b).then(|| (a.max(0), b.min(end)));
-    let pad = i128::from(pad_ms);
-    let widen = |spans: Vec<(i128, i128)>| -> Vec<(u64, u64)> {
+    let widen = |spans: Vec<(i128, i128)>, pad: i128| -> Vec<(u64, u64)> {
         merge_spans(
             spans
                 .into_iter()
@@ -1173,7 +1173,11 @@ pub fn plan_blackouts(
                 }),
         );
     };
-    push(widen(outside), BlackoutReason::OutsideCase);
+    push(
+        widen(outside, i128::from(pad_ms)),
+        BlackoutReason::OutsideCase,
+    );
+    let occ_pad = i128::from(pad_ms) + SAMPLE_PERIOD.as_millis() as i128;
     for (kind, reason) in [
         (OcclusionKind::Occluded, BlackoutReason::Occluded),
         (OcclusionKind::Missing, BlackoutReason::Missing),
@@ -1183,7 +1187,7 @@ pub fn plan_blackouts(
             .filter(|o| o.kind == kind)
             .map(|o| (to_v(o.start_wall_ms), to_v(o.end_wall_ms)))
             .collect();
-        push(widen(spans), reason);
+        push(widen(spans, occ_pad), reason);
     }
     out.sort_by_key(|b| b.start_ms); // 稳定排序：同起点保持 outside_case → occluded → missing
     out
@@ -2767,7 +2771,7 @@ mod tests {
         assert!(b.is_empty(), "{b:?}");
     }
 
-    /// AC2：occluded / missing 涂黑（外扩 pad、裁到段内、同种合并），not_frontmost 不涂；按起点排序
+    /// AC2：occluded / missing 涂黑（外扩 pad + 一个采样周期、裁到段内、同种合并），not_frontmost 不涂；按起点排序
     #[test]
     fn blackouts_cover_occluded_and_missing_but_not_not_frontmost() {
         let cases = [clock(10_000, 20_000)];
@@ -2781,16 +2785,34 @@ mod tests {
             // 完全在段外：不输出
             occ(25_000, 26_000, OcclusionKind::Missing),
         ];
+        // 遮挡区间两端各外扩 pad 100 + 采样周期 250 = 350
         let b = plan_blackouts(&cases, &occs, &seg10(), 100);
         assert_eq!(
             spans_of(&b, BlackoutReason::Occluded),
-            vec![(0, 50), (900, 1_800)],
+            vec![(0, 300), (650, 2_050)],
             "{b:?}"
         );
-        assert_eq!(spans_of(&b, BlackoutReason::Missing), vec![(9_800, 10_000)]);
+        assert_eq!(spans_of(&b, BlackoutReason::Missing), vec![(9_550, 10_000)]);
         assert!(spans_of(&b, BlackoutReason::OutsideCase).is_empty());
         assert_eq!(b.len(), 3, "not_frontmost 不涂：{b:?}");
         assert!(b.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        // pad 为 0 时遮挡区间仍各外扩一个采样周期（采样记下的起止最多比实际晚一个周期）；用例外的区间不加
+        let b = plan_blackouts(
+            &[clock(9_000, 21_000)],
+            &[
+                occ(13_000, 13_100, OcclusionKind::Occluded),
+                occ(16_000, 16_000, OcclusionKind::Missing),
+            ],
+            &seg10(),
+            0,
+        );
+        assert_eq!(spans_of(&b, BlackoutReason::Occluded), vec![(2_750, 3_350)]);
+        assert_eq!(spans_of(&b, BlackoutReason::Missing), vec![(5_750, 6_250)]);
+        let b = plan_blackouts(&[clock(12_000, 18_000)], &[], &seg10(), 0);
+        assert_eq!(
+            spans_of(&b, BlackoutReason::OutsideCase),
+            vec![(0, 2_000), (8_000, 10_000)]
+        );
         // 并集不分原因
         let all = plan_blackouts(&[clock(12_000, 18_000)], &occs, &seg10(), 0);
         assert_eq!(
