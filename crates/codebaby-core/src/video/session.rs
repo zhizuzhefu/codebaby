@@ -617,6 +617,9 @@ pub struct VideoSession {
     web_cases: usize,
     last_alive_wall_ms: u64,
     stop_error: Option<String>,
+    /// 被取消的运行打码 / 涂黑的时限：写方恒为 [`CANCEL_MASK_TIMEOUT`]。测试夹具的假 ffmpeg 是 bash 脚本，
+    /// 主机负载高时光启动就可能超过 1.5 s，验证「打好码后保留」的测试放宽它；时限本身由专门的测试用真实值验证
+    cancel_mask_timeout: std::time::Duration,
     /// 测试注入：渲染阶段 panic，验证写包故障不改变结论
     #[cfg(test)]
     inject_render_panic: bool,
@@ -788,6 +791,7 @@ impl VideoHandle {
             web_cases: 0,
             last_alive_wall_ms: 0,
             stop_error: None,
+            cancel_mask_timeout: CANCEL_MASK_TIMEOUT,
             #[cfg(test)]
             inject_render_panic: false,
             #[cfg(test)]
@@ -1701,7 +1705,7 @@ impl VideoSession {
             };
         }
         // 被取消时只在中断宽限内尝试打码，来不及就删除（interrupted）
-        let timeout = cancelled.then_some(CANCEL_MASK_TIMEOUT);
+        let timeout = cancelled.then_some(self.cancel_mask_timeout);
         #[cfg(test)]
         self.race(Race::BeforeMask);
         let masked = self.mask_video(&raw, &video, blackouts, timeout);
@@ -2486,6 +2490,9 @@ mod tests {
             display,
             vec![SECRET.to_string()],
         );
+        // 夹具的后处理是 bash 假 ffmpeg：主机负载高时启动就可能超过 1.5 s。这些测试验证的是「打好码之后」
+        // 的行为，不是时限；时限由 cancelled_mask_timeout_deletes_video_and_reaps_child 用真实值验证
+        h.inner().cancel_mask_timeout = std::time::Duration::from_secs(30);
         Fixture {
             dir,
             st,
@@ -3581,6 +3588,30 @@ mod tests {
         }
     }
 
+    /// 写方的取消时限恒为 1.5 s（CLI 中断宽限 2 s 之内）：夹具为假 ffmpeg 放宽的只是测试会话
+    #[test]
+    fn cancel_mask_budget_defaults_to_the_product_grace() {
+        assert_eq!(CANCEL_MASK_TIMEOUT, std::time::Duration::from_millis(1_500));
+        let dir = tempfile::tempdir().unwrap();
+        let h = VideoHandle::with_recorder(
+            VideoMode::Always,
+            VideoConfig::default(),
+            ArtifactsDir {
+                root: dir.path().to_path_buf(),
+                dir: dir.path().join(RUN),
+            },
+            Box::new(FakeRecorder {
+                st: Arc::new(Mutex::new(FakeState::default())),
+                raw: dir.path().join(RAW_FILE),
+                occlusions: vec![],
+            }),
+            None,
+            display,
+            vec![],
+        );
+        assert_eq!(h.inner().cancel_mask_timeout, CANCEL_MASK_TIMEOUT);
+    }
+
     /// 审查 Minor 13：被取消时打码超过时限（1.5 s）→ 删除视频、记 interrupted、打码子进程已回收，提示按实际时长写「1.5 秒」
     #[cfg(unix)]
     #[test]
@@ -3602,7 +3633,9 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        f.h.inner().tools = Some((bin, Encoder::X264));
+        f.h.inner().tools = Some((bin.clone(), Encoder::X264));
+        // 这条测试验证时限本身：用写方的真实值（夹具缺省放宽到 30 s）
+        f.h.inner().cancel_mask_timeout = CANCEL_MASK_TIMEOUT;
         let mut results = mixed_results();
         record_web_a(&f.h);
         let t = std::time::Instant::now();
@@ -3618,18 +3651,31 @@ mod tests {
         assert_eq!(m["video"]["removed_reason"], "interrupted");
         assert!(m["video"]["file"].is_null() && m["video"]["duration_ms"].is_null());
         assert!(!f.pkg().join(VIDEO_FILE).exists() && !f.pkg().join(RAW_FILE).exists());
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // SAFETY: 信号 0 只探测进程是否存在（僵尸仍返回 0，所以 ESRCH 证明已回收）
-        let r = unsafe { libc::kill(pid, 0) };
-        let err = std::io::Error::last_os_error().raw_os_error();
-        assert!(
-            r == -1 && err == Some(libc::ESRCH),
-            "打码子进程 {pid} 未回收"
-        );
+        match std::fs::read_to_string(&pid_file) {
+            Ok(text) => {
+                let pid: i32 = text.trim().parse().unwrap();
+                // SAFETY: 信号 0 只探测进程是否存在（僵尸仍返回 0，所以 ESRCH 证明已回收）
+                let r = unsafe { libc::kill(pid, 0) };
+                let err = std::io::Error::last_os_error().raw_os_error();
+                assert!(
+                    r == -1 && err == Some(libc::ESRCH),
+                    "打码子进程 {pid} 未回收"
+                );
+            }
+            // 主机负载高时，假 ffmpeg 还没执行到第一行就被时限杀掉：没有 pid 文件，
+            // 改为按唯一的脚本路径确认没有残留进程
+            Err(_) => {
+                let out = std::process::Command::new("pgrep")
+                    .args(["-f", &bin.to_string_lossy()])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.stdout.is_empty(),
+                    "打码子进程残留：{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+        }
         assert!(
             notices
                 .iter()
@@ -5067,7 +5113,8 @@ exit 0
         );
         r.display = display;
         r.windows = Vec::new;
-        r.ready_timeout = std::time::Duration::from_millis(3_000);
+        // 写方的就绪时限：假 ffmpeg 是 bash 脚本，主机负载高时 3 s 内可能还没打出第一个进度块
+        r.ready_timeout = READY_TIMEOUT;
         r.stop_timeouts = (
             std::time::Duration::from_millis(2_000),
             std::time::Duration::from_millis(500),
