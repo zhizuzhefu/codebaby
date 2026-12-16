@@ -4026,6 +4026,7 @@ fn web_case_runs_on_remote_browser_via_endpoint() {
             &format!("--remote-debugging-port={port}"),
             &format!("--user-data-dir={}", d.join("profile").display()),
             "--headless=new",
+            "--disable-features=MacAppCodeSignClone",
             "--no-first-run",
             "--no-default-browser-check",
             "about:blank",

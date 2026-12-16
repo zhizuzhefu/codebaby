@@ -668,30 +668,7 @@ impl Browser {
         let user_dir = std::env::temp_dir().join(user_data_dir_name());
         std::fs::create_dir_all(&user_dir)?;
         let mut cmd = Command::new(path);
-        cmd.args([
-            "--remote-debugging-port=0",
-            &format!("--user-data-dir={}", user_dir.display()),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-default-apps",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-features=Translate,MediaRouter,OptimizationHints",
-            "--disable-popup-blocking",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--metrics-recording-only",
-            "--password-store=basic",
-            "--use-mock-keychain",
-            "--hide-scrollbars",
-            "--mute-audio",
-            "--force-color-profile=srgb",
-        ]);
-        if !headed {
-            cmd.arg("--headless=new");
-        }
+        cmd.args(browser_args(&user_dir, headed));
         // 代理：浏览器只认不带认证的 SOCKS5，给它一个本地中转，出口按项目规则直连或经代理（含账号密码）；
         // 禁用时明确直连，不用系统代理设置
         let relay = match proxy {
@@ -878,6 +855,41 @@ impl Drop for Browser {
     }
 }
 
+/// 启动本机浏览器的固定参数（不含代理相关与起始页）。
+/// Chrome 只认最后一个 `--disable-features`，所有要关的特性必须合在这一个开关里：
+/// MacAppCodeSignClone 让 macOS 版每次启动把整个 .app 克隆进临时目录，强杀后克隆残留，
+/// 克隆在启动途中被删还会 dyld 报错崩溃并弹系统崩溃框。
+fn browser_args(user_dir: &Path, headed: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--remote-debugging-port=0",
+        &format!("--user-data-dir={}", user_dir.display()),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,MacAppCodeSignClone",
+        "--disable-popup-blocking",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--metrics-recording-only",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--hide-scrollbars",
+        "--mute-audio",
+        "--force-color-profile=srgb",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if !headed {
+        args.push("--headless=new".into());
+    }
+    args
+}
+
 /// 本机浏览器的 user-data-dir 目录名：pid + 进程内计数 + 亚秒时间。
 /// 计数保证同一进程里并行启动不撞名（macOS 的 SystemTime 只有微秒精度，撞名时 Chrome 报
 /// SingletonLock: File exists）；时间部分让 pid 被复用后的新进程也不撞上残留目录
@@ -894,6 +906,32 @@ fn user_data_dir_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 启动参数里只能有一个 --disable-features（Chrome 只认最后一个），且合并了全部要关的特性
+    #[test]
+    fn browser_args_has_single_merged_disable_features() {
+        for headed in [false, true] {
+            let args = browser_args(Path::new("/tmp/x"), headed);
+            let flags: Vec<_> = args
+                .iter()
+                .filter(|a| a.starts_with("--disable-features"))
+                .collect();
+            assert_eq!(flags.len(), 1, "只能有一个 --disable-features：{flags:?}");
+            let list: Vec<_> = flags[0]
+                .trim_start_matches("--disable-features=")
+                .split(',')
+                .collect();
+            for f in [
+                "MacAppCodeSignClone",
+                "Translate",
+                "MediaRouter",
+                "OptimizationHints",
+            ] {
+                assert!(list.contains(&f), "缺少 {f}：{list:?}");
+            }
+            assert_eq!(args.iter().any(|a| a == "--headless=new"), !headed);
+        }
+    }
 
     /// 最终审查 I3：同一进程里并行启动浏览器时 user-data-dir 不能撞名
     /// （macOS 的 SystemTime 只有微秒精度，撞名时 Chrome 报 SingletonLock: File exists）
