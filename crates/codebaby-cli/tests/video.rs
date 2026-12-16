@@ -860,7 +860,12 @@ fn assert_same(what: &str, rendered: &str, on_disk: &str) {
 }
 
 /// 过程包一致性检查（规范第 10 节 1–9 项）。返回 (manifest, trace 各行)
-fn check_package(dir: &Path, secrets: &[&str]) -> (Value, Vec<Value>) {
+///
+/// `text_carries_secret`：这个场景里 secret 是否本来就会走到文本出口（例如填进普通文本框时，步骤标题带填写值）。
+/// 为 true 时要求 trace / md / vtt 出现打码标记 `****`（R-214a 的肯定断言）；
+/// 为 false 时（例如 secret 只填进密码框，步骤标题不带值）文本出口里本来就没有 secret，
+/// 不能要求 `****`，调用方须在同一夹具里另给肯定断言，证明 secret 确实参与了这次运行。
+fn check_package(dir: &Path, secrets: &[&str], text_carries_secret: bool) -> (Value, Vec<Value>) {
     use codebaby_core::video::{package, Manifest, TraceEvent};
     let manifest_text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
     let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
@@ -1022,7 +1027,7 @@ fn check_package(dir: &Path, secrets: &[&str]) -> (Value, Vec<Value>) {
             assert!(!text.contains(s), "{name} 含 secret 原文");
         }
     }
-    if !secrets.is_empty() {
+    if !secrets.is_empty() && text_carries_secret {
         for (name, text) in [
             ("trace.jsonl", &trace_text),
             ("process.md", &md),
@@ -1328,7 +1333,7 @@ fn real_web_recording_package() {
 
     // AC8 + 规范第 10 节；AC10(a) 文本出口（含历史与终端报告）
     check("包一致性与文本出口", &mut || {
-        check_package(&dir, &[PIN, PWD]);
+        check_package(&dir, &[PIN, PWD], true);
         let history = f.history_files();
         assert_eq!(history.len(), 1);
         let history_text = std::fs::read_to_string(&history[0]).unwrap();
@@ -1818,8 +1823,20 @@ fn real_password_submit_then_navigate_keeps_video() {
         "对照失败：步骤截图里没有橙色文字（{control}）"
     );
 
-    // 3. 包一致（含文本出口不含密码原文、有 ****），跳转后的步骤仍在视频时间轴上
-    let (_, trace) = check_package(&dir, &[PWD]);
+    // 3. 包一致（文本出口不含密码原文），跳转后的步骤仍在视频时间轴上。
+    // 密码只填进密码框，步骤标题不带填写值，文本出口本来就不会出现 secret，所以不要求 ****；
+    // 肯定断言改为：这次运行确实登记了 secret——manifest 有打码区域，且有 fill 步骤被标为 masked
+    let (manifest, trace) = check_package(&dir, &[PWD], false);
+    assert!(
+        !manifest["masks"].as_array().unwrap().is_empty(),
+        "对照失败：密码填写没有登记打码区域"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|e| e["type"] == "step" && e["action"] == "fill" && e["masked"] == true),
+        "对照失败：没有 fill 步骤被标为 masked"
+    );
     for e in trace.iter().filter(|e| e["type"] == "step") {
         assert_eq!(e["recorded"], true, "{e}");
     }
