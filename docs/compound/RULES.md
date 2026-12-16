@@ -26,6 +26,7 @@
 - R-9a30 录屏模式下有头 Chrome 的截图参数必须与非录屏逐字一致，不得加 clip、scale 或设备像素比模拟；录屏中的页内保护（隐藏明文）不得靠文档级注入样式，须在页面内容所在的根（含 Shadow DOM）生效且不依赖脚本插入的 style。来源：docs/compound/solutions/video/2026-12-15-headed-chrome-recording.md · 2026-12-15
 - R-6e9f 录像成片改名或发布前必须先判定打码与跟踪是否失败，不能先改名再判；任何会让未打码录像保留下来的路径都要有对应测试。来源：docs/compound/solutions/video/2026-12-15-headed-chrome-recording.md · 2026-12-15
 - R-4ba4 录像与事件的时间对齐以停止时刻减成片时长为锚点，不用启动时刻；判断录像是否完整以 mp4 头能否解析为准，不以 ffmpeg 是否退出为准。来源：docs/compound/solutions/video/2026-12-15-ffmpeg-avfoundation-quirks.md · 2026-12-15
+- R-535e 录制启动时（rec.start 之前）就登记原始录像路径并置「需要后处理」，启动失败再复位；不要等算出涂黑区间或打码结果才置位，否则中断时原始未打码录像会被留下。来源：docs/compound/solutions/video/2026-12-16-ffmpeg-expr-limit-and-empty-scene.md · 2026-12-16
 
 ## 协议
 
