@@ -237,6 +237,7 @@ fn main() -> ExitCode {
             output,
             json_stream,
             no_history,
+            headed,
             video: VideoOpt { video },
             remote,
             local,
@@ -266,6 +267,7 @@ fn main() -> ExitCode {
                     output,
                     json_stream,
                     no_history,
+                    headed,
                     video,
                     selection,
                     remote_opts,
@@ -683,6 +685,7 @@ fn cmd_workflow(a: WorkflowArgs, remote_opts: RemoteCliOpts, proxy_override: Opt
         base: None,
         video: a.video,
         video_session: None,
+        headed: false,
     };
     let is_term = fmt == "term" && !a.json_stream;
     let hook = run_hook(a.json_stream, fmt == "term");
@@ -821,6 +824,7 @@ fn cmd_verify(
     output: Option<String>,
     json_stream: bool,
     no_history: bool,
+    headed: bool,
     video: Option<VideoMode>,
     selection: verify::Selection,
     remote_opts: RemoteCliOpts,
@@ -865,6 +869,7 @@ fn cmd_verify(
             .map(PathBuf::from);
         rspec.json_stream = json_stream;
         rspec.no_history = no_history;
+        rspec.headed = headed;
         rspec.proxy_override = proxy_override;
         rspec.source = run_source().into();
         return execute_remote(&rspec);
@@ -879,6 +884,7 @@ fn cmd_verify(
         record_history: !no_history,
         cancel: interrupt_cancel(),
         video,
+        headed,
     };
     let is_term = fmt == "term" && !json_stream;
     let outcome = verify::run(&spec, run_hook(json_stream, is_term), |phase| {

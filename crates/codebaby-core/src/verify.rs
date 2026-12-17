@@ -39,6 +39,8 @@ pub struct VerifySpec {
     pub cancel: Option<CancelToken>,
     /// 录屏模式覆盖；None = 按 codebaby.json 的 video
     pub video: Option<crate::video::VideoMode>,
+    /// Web 用例显示浏览器窗口（--headed）
+    pub headed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -156,13 +158,14 @@ impl VerifyOutcome {
 
 /// 等价 CLI 命令
 pub fn command_line(env: Option<&str>, output: Option<&str>) -> String {
-    command_line_with(env, output, &Selection::default(), None)
+    command_line_with(env, output, &Selection::default(), false, None)
 }
 
 fn command_line_with(
     env: Option<&str>,
     output: Option<&str>,
     selection: &Selection,
+    headed: bool,
     video: Option<crate::video::VideoMode>,
 ) -> String {
     let mut s = "codebaby verify".to_string();
@@ -177,6 +180,9 @@ fn command_line_with(
     }
     for file in &selection.required_cases {
         s.push_str(&format!(" --require-case {}", quote(file)));
+    }
+    if headed {
+        s.push_str(" --headed");
     }
     if let Some(v) = video {
         s.push_str(&format!(" --video={}", v.as_str()));
@@ -589,6 +595,7 @@ pub fn run(
                 let req = RunRequest {
                     env: Some(env.clone()),
                     output: spec.output.clone(),
+                    headed: spec.headed,
                     // 外层没有会话时显式关闭，防止内层按配置另建
                     video: Some(VideoMode::Off),
                     ..Default::default()
@@ -628,6 +635,7 @@ pub fn run(
                     base,
                     video: Some(VideoMode::Off),
                     video_session: video.clone(),
+                    headed: spec.headed,
                 };
                 match workflow::run(&ws, inner_hook.clone(), |_| {}) {
                     Ok(o) => {
@@ -672,6 +680,7 @@ pub fn run(
             Some(&env),
             spec.output.as_deref(),
             &spec.selection,
+            spec.headed,
             spec.video,
         ),
         env: env.clone(),
@@ -848,11 +857,15 @@ mod command_line_tests {
             required_cases: vec!["collections/a.json".into()],
         };
         assert_eq!(
-            command_line_with(Some("dev"), Some("out"), &sel, Some(VideoMode::Failed)),
+            command_line_with(Some("dev"), Some("out"), &sel, true, Some(VideoMode::Failed)),
+            "codebaby verify -e dev -o out --workflow e2e --require-case collections/a.json --headed --video=failed"
+        );
+        assert_eq!(
+            command_line_with(Some("dev"), Some("out"), &sel, false, Some(VideoMode::Failed)),
             "codebaby verify -e dev -o out --workflow e2e --require-case collections/a.json --video=failed"
         );
         assert_eq!(
-            command_line_with(Some("dev"), None, &Selection::default(), None),
+            command_line_with(Some("dev"), None, &Selection::default(), false, None),
             "codebaby verify -e dev"
         );
         assert_eq!(command_line(Some("dev"), None), "codebaby verify -e dev");
@@ -898,6 +911,7 @@ mod video_tests {
             record_history: true,
             cancel: None,
             video,
+            headed: false,
         }
     }
 

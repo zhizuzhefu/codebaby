@@ -304,10 +304,10 @@ impl Recorder for WebRecorder {
             bail!("录制已停止");
         }
         self.stopped = true;
-        let (occlusions, window_moves) = self
+        let (occlusions, window_moves, overlay_owners) = self
             .sampler
             .take()
-            .map(|s| s.stop_full())
+            .map(|s| s.stop_detailed())
             .unwrap_or_default();
         let Some(mut proc) = self.proc.take() else {
             bail!("录制没有开始");
@@ -400,6 +400,7 @@ impl Recorder for WebRecorder {
                 }),
             },
             occlusions,
+            overlay_owners,
             window_moves,
             masks: vec![],
             gaps,
@@ -634,6 +635,7 @@ struct Tracked {
     step: usize,
     rect_css: Rect,
     last_seen_wall_ms: u64,
+    gone: bool,
 }
 
 /// 诊断用（真机测试定位打码位移）：设了 `CODEBABY_VIDEO_GEOMETRY_LOG`（文件路径）时，
@@ -998,6 +1000,7 @@ impl VideoHandle {
                         step,
                         rect_css,
                         last_seen_wall_ms: wall_ms,
+                        gone: false,
                     },
                 );
             }
@@ -1091,24 +1094,41 @@ impl VideoHandle {
             g.content_origin_pt = o;
         }
         let mut added = vec![];
+        let mut gone_steps = vec![];
         if let Some(tracked) = s.tracked.get_mut(key) {
             for (id, t) in tracked.iter_mut() {
-                let SecretPos::At(rect) = list[id] else {
-                    continue;
-                };
-                if !same_rect(&t.rect_css, &rect) && rect.w > 0.0 && rect.h > 0.0 {
-                    if let Some(rect_px) = screen::viewport_rect_to_output(&rect, &g, MASK_PAD_PX) {
-                        added.push(MaskWall {
-                            case: key.to_string(),
-                            step: t.step,
-                            start_wall_ms: t.last_seen_wall_ms.saturating_sub(MASK_LEAD_MS),
-                            end_wall_ms: OPEN,
-                            rect_px,
-                        });
+                match list[id] {
+                    SecretPos::Gone => {
+                        if !t.gone {
+                            t.gone = true;
+                            gone_steps.push(t.step);
+                        }
                     }
-                    t.rect_css = rect;
+                    SecretPos::At(rect) => {
+                        if !same_rect(&t.rect_css, &rect) && rect.w > 0.0 && rect.h > 0.0 {
+                            if let Some(rect_px) =
+                                screen::viewport_rect_to_output(&rect, &g, MASK_PAD_PX)
+                            {
+                                added.push(MaskWall {
+                                    case: key.to_string(),
+                                    step: t.step,
+                                    start_wall_ms: t.last_seen_wall_ms.saturating_sub(MASK_LEAD_MS),
+                                    end_wall_ms: OPEN,
+                                    rect_px,
+                                });
+                            }
+                            t.rect_css = rect;
+                        }
+                        t.last_seen_wall_ms = wall_ms;
+                    }
                 }
-                t.last_seen_wall_ms = wall_ms;
+            }
+        }
+        if !gone_steps.is_empty() {
+            for m in s.masks.iter_mut() {
+                if m.case == key && m.end_wall_ms == OPEN && gone_steps.contains(&m.step) {
+                    m.end_wall_ms = wall_ms + MASK_TAIL_MS;
+                }
             }
         }
         if !added.is_empty() {
@@ -1484,6 +1504,14 @@ impl VideoSession {
                     }
                     if !complete {
                         self.stop_error = Some("录制器没有产出视频文件".into());
+                    }
+                    if !seg.overlay_owners.is_empty() {
+                        let msg = format!(
+                            "录制期间检测到系统局部通知浮层（{}），未整帧涂黑，部分画面可能被该浮层遮挡",
+                            seg.overlay_owners.join("、")
+                        );
+                        self.notes.push(msg.clone());
+                        self.notices.push(msg);
                     }
                     self.apply_window_moves(&seg);
                     self.widen_masks(&seg);
@@ -2391,6 +2419,7 @@ mod tests {
                     }),
                 },
                 occlusions: self.occlusions.clone(),
+                overlay_owners: vec![],
                 window_moves: st.window_moves.clone(),
                 masks: vec![],
                 gaps: st.gaps.clone(),
@@ -3135,6 +3164,41 @@ mod tests {
             vec![(1, px(94)), (1, px(144)), (2, px(194)), (2, px(244))]
         );
         assert_invariants(&f, &[0]);
+    }
+
+    /// 敏感输入框因页面跳转变为 Gone 时，对应打码区间立即收口；
+    /// 后续步骤或退出阶段的窗口尺寸变化不再追溯触发 mask_failed 删片
+    #[cfg(unix)]
+    #[test]
+    fn secret_gone_closes_mask_before_later_window_resize() {
+        if !fake_ready() {
+            return;
+        }
+        let f = fixture(VideoMode::Always, Some("normal"));
+        f.st.lock().unwrap().window_moves.push(WindowMove {
+            start_wall_ms: T0 + 7_000,
+            end_wall_ms: T0 + 7_500,
+            window_pt: PtRect {
+                x: 900.0,
+                y: 140.0,
+                w: 358.0,
+                h: 126.0,
+            },
+        });
+        assert_eq!(
+            f.h.window_ready(4242, &fit(), (1280, 800), (1280, 800), "A"),
+            None
+        );
+        f.h.case_begin(KEY_A, T0 + 1_000);
+        f.h.secret(KEY_A, 1, css(100.0, 200.0), T0 + 2_000, Ok(0));
+        // 跳转到非敏感页，输入框销毁 → 立即收口打码区间到 T0 + 3_300
+        f.h.track_secrets(KEY_A, Some(Ok(vec![(0, SecretPos::Gone)])), T0 + 3_000);
+        // 后续在 T0 + 7_000 出现窗口尺寸抖动，距收口已有 3.7s，不应重叠删片
+        f.h.case_end(KEY_A, T0 + 8_000);
+        let mut results = mixed_results();
+        finish(&f, &mut results, true, false);
+        assert_eq!(f.manifest()["video"]["file"], VIDEO_FILE);
+        assert_eq!(f.manifest()["video"]["removed_reason"], Value::Null);
     }
 
     /// 没有登记 secret 时重测失败不影响视频
@@ -4082,6 +4146,7 @@ exit 0
             record_history: true,
             cancel: None,
             video: None,
+            headed: false,
         };
         let out = crate::verify::run(&spec(root), None, |_| {});
         let out = out.unwrap_or_else(|e| panic!("{e:#}"));
@@ -5147,6 +5212,7 @@ exit 0
             ffmpeg: Ok(ff.path.clone()),
             caps: Some(caps),
             permission: Some(true),
+            overlay_windows: vec![],
         };
         let mut r = WebRecorder::new(
             facts,

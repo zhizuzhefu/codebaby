@@ -244,7 +244,7 @@ fn video_checks(f: &crate::video::preflight::PreflightFacts) -> Vec<Check> {
             caps.version
         ))
     });
-    vec![match ready {
+    let mut out = vec![match ready {
         Some(message) => Check {
             level: CheckLevel::Ok,
             message,
@@ -254,7 +254,17 @@ fn video_checks(f: &crate::video::preflight::PreflightFacts) -> Vec<Check> {
             level: CheckLevel::Error,
             message: "录屏：没有取得 ffmpeg 能力信息，无法确认能否录屏".into(),
         },
-    }]
+    }];
+    if !f.overlay_windows.is_empty() {
+        out.push(Check {
+            level: CheckLevel::Warn,
+            message: format!(
+                "录屏：当前桌面存在常驻高 layer 遮挡窗口（{}），录屏前建议先关闭，以免遮挡画面",
+                f.overlay_windows.join("、")
+            ),
+        });
+    }
+    out
 }
 
 /// 目录总大小（字节）
@@ -686,7 +696,24 @@ mod tests {
                 ],
             }),
             permission: Some(true),
+            overlay_windows: vec![],
         }
+    }
+
+    #[test]
+    fn video_checks_warns_on_persistent_overlay_windows() {
+        let mut f = ready_facts();
+        f.overlay_windows = vec!["UserNotificationCenter".into()];
+        let checks = video_checks(&f);
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert_eq!(checks[0].level, CheckLevel::Ok);
+        assert_eq!(checks[1].level, CheckLevel::Warn);
+        assert!(
+            checks[1].message.contains("UserNotificationCenter")
+                && checks[1].message.contains("关闭"),
+            "{}",
+            checks[1].message
+        );
     }
 
     #[test]
@@ -747,6 +774,7 @@ mod tests {
                 ffmpeg: Err("找不到 ffmpeg（测试桩）".into()),
                 caps: None,
                 permission: Some(true),
+                overlay_windows: vec![],
             };
         let mut checks = vec![];
         let off_project: Project = serde_json::from_str(r#"{"version":1}"#).unwrap();

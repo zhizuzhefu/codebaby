@@ -224,6 +224,9 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
     if check {
         return 1;
     }
+    if update::exe_in_app_bundle(&std::env::current_exe().unwrap_or_default()) {
+        return upgrade_app_bundle(&rel, &proxy);
+    }
     let Some(asset) = rel.cli_asset() else {
         return err(format!(
             "这个系统（{} {}）没有现成的命令行安装包：到 {} 下载，或用 cargo install 从源码安装",
@@ -232,9 +235,6 @@ pub(crate) fn cmd_upgrade(check: bool) -> u8 {
             rel.page
         ));
     };
-    if update::exe_in_app_bundle(&std::env::current_exe().unwrap_or_default()) {
-        return upgrade_app_bundle(&rel, &proxy);
-    }
     println!(
         "下载 {}（{:.1} MB）…",
         asset.name,

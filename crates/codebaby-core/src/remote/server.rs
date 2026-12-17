@@ -1353,6 +1353,9 @@ pub(crate) fn build_worker_args(spec: &RemoteJobSpec) -> Result<Vec<String>> {
             if spec.no_history {
                 args.push("--no-history".into());
             }
+            if spec.headed {
+                args.push("--headed".into());
+            }
         }
     }
 

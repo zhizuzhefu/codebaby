@@ -303,6 +303,9 @@ pub(crate) enum Cmd {
         /// 不写入运行历史
         #[arg(long)]
         no_history: bool,
+        /// Web 用例显示浏览器窗口（缺省无界面运行；也可设 CODEBABY_HEADED=1）
+        #[arg(long)]
+        headed: bool,
         #[command(flatten)]
         video: VideoOpt,
         /// 发往远端 Runner 执行（host[:port]，默认端口 17420；覆盖 codebaby.json remote）
@@ -1200,6 +1203,36 @@ mod tests {
             Cli::try_parse_from(["codebaby", "verify", "--remote", "test-host", "--local",])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn verify_accepts_headed_and_video_flags() {
+        let cli = Cli::try_parse_from([
+            "codebaby",
+            "verify",
+            "-e",
+            "dev",
+            "--workflow",
+            "full-e2e",
+            "--headed",
+            "--video=always",
+        ])
+        .expect("verify --headed --video=always");
+        match cli.cmd {
+            Cmd::Verify {
+                env,
+                workflow,
+                headed,
+                video: VideoOpt { video },
+                ..
+            } => {
+                assert_eq!(env.as_deref(), Some("dev"));
+                assert_eq!(workflow.as_deref(), Some("full-e2e"));
+                assert!(headed);
+                assert_eq!(video, Some(VideoMode::Always));
+            }
+            _ => panic!("expected Cmd::Verify"),
+        }
     }
 
     #[test]

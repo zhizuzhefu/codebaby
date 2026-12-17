@@ -246,9 +246,15 @@ pub fn verify_sha256(data: &[u8], checksum_text: &str, name: &str) -> Result<()>
     Ok(())
 }
 
-/// 当前可执行文件在 .app 里时不能就地替换（会破坏签名）：命令行升级只用于独立安装的 codebaby
+/// 当前可执行文件在 .app 里时不能就地替换（会破坏签名）：命令行升级只用于独立安装的 codebaby。
+/// 若传入的是软链（如 `/usr/local/bin/codebaby` → `/Applications/codebaby.app/Contents/MacOS/codebaby`），
+/// 解析真实路径后再判断，避免下载完整 tarball 之后才在 `install_cli` 里报错。
 pub fn exe_in_app_bundle(exe: &Path) -> bool {
-    exe.to_string_lossy().contains(".app/Contents/")
+    let check = |p: &Path| p.to_string_lossy().contains(".app/Contents/");
+    if check(exe) {
+        return true;
+    }
+    exe.canonicalize().ok().is_some_and(|real| check(&real))
 }
 
 /// 用 tar.gz 里的 codebaby 替换当前可执行文件；返回被替换的路径
@@ -393,5 +399,17 @@ mod tests {
             "/Applications/codebaby.app/Contents/MacOS/codebaby"
         )));
         assert!(!exe_in_app_bundle(Path::new("/usr/local/bin/codebaby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_in_app_bundle_follows_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("codebaby.app/Contents/MacOS/codebaby");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        let link = dir.path().join("codebaby");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(exe_in_app_bundle(&link));
     }
 }

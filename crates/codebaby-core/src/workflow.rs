@@ -39,6 +39,8 @@ pub struct WorkflowSpec {
     pub video: Option<crate::video::VideoMode>,
     /// 外层（verify）建好的共享录屏会话：有则直接使用，不做检查、不收尾
     pub video_session: Option<crate::video::session::VideoHandle>,
+    /// Web 用例显示浏览器窗口（--headed）
+    pub headed: bool,
 }
 
 /// 一组依赖流程跑完之后的登录态：`satisfied` 是这组依赖（含间接依赖）
@@ -428,6 +430,7 @@ pub fn run(
             cancel: spec.cancel.clone(),
             artifacts: artifacts.clone(),
             video: video.clone(),
+            headed: spec.headed,
             ..Default::default()
         };
         runner.switch_user(info.user.as_deref());
@@ -1111,6 +1114,7 @@ mod tests {
             base: None,
             video,
             video_session: None,
+            headed: false,
         }
     }
 

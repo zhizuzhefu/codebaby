@@ -24,6 +24,8 @@ pub struct PreflightFacts {
     pub caps: Option<FfmpegCaps>,
     /// 屏幕录制权限；无法查询（非 macOS）时为 None
     pub permission: Option<bool>,
+    /// 当前桌面常驻高 layer 遮挡窗口名单（仅 macOS 收集，供 doctor 提前告警，不阻断录屏）
+    pub overlay_windows: Vec<String>,
 }
 
 #[cfg(test)]
@@ -48,6 +50,14 @@ pub fn gather(project: Option<&Project>, root: Option<&Path>) -> PreflightFacts 
             }
         }
     }
+    let overlay_windows = if is_macos {
+        super::screen::persistent_overlay_owners(
+            &super::screen::window_list(),
+            super::screen::main_display(),
+        )
+    } else {
+        vec![]
+    };
     PreflightFacts {
         is_macos,
         remote_browser: crate::engine::cdp::endpoint(
@@ -61,6 +71,7 @@ pub fn gather(project: Option<&Project>, root: Option<&Path>) -> PreflightFacts 
         ffmpeg: located,
         caps,
         permission: super::screen::screen_capture_allowed(),
+        overlay_windows,
     }
 }
 
@@ -151,6 +162,7 @@ mod tests {
             ffmpeg: Ok(PathBuf::from("ffmpeg")),
             caps: Some(caps(&[(2, "Capture screen 0")], &["h264_videotoolbox"])),
             permission: Some(true),
+            overlay_windows: vec![],
         }
     }
 

@@ -262,8 +262,12 @@ impl CaseResult {
 pub struct ProjectCtx {
     pub project: Project,
     pub env_vars: BTreeMap<String, String>,
-    /// 敏感变量值清单（输出层脱敏用）
+    /// 敏感变量值清单（输出层脱敏用，保留兼容）
     pub secret_values: Vec<String>,
+    /// 敏感变量名 → 值映射（按需脱敏：仅对本次运行中引用的 secret 变量生效）
+    pub secret_vars: BTreeMap<String, String>,
+    /// 加载上下文阶段（如 proxy 配置）已引用的 secret 变量名
+    pub initial_used_secrets: std::collections::BTreeSet<String>,
     /// 代理规则（codebaby.json 的 proxy + CODEBABY_PROXY 覆盖）
     pub proxy: crate::engine::proxy::ProxyPolicy,
 }
@@ -333,10 +337,14 @@ pub struct Runner {
     notices: Vec<String>,
     /// 界面用例共享的浏览器 / 已安装的 APK（一次运行内复用）
     ui: std::sync::Arc<std::sync::Mutex<ui::UiResources>>,
+    /// 本次运行中实际引用过的变量名（跨并发用例共享，用于按需 secret 脱敏）
+    used_vars: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Runner {
     pub fn new(ctx: ProjectCtx) -> Self {
+        let used_vars =
+            std::sync::Arc::new(std::sync::Mutex::new(ctx.initial_used_secrets.clone()));
         Self {
             script: QuickJsHost::with_proxy(ctx.proxy.clone()),
             ctx,
@@ -349,6 +357,7 @@ impl Runner {
             hook: None,
             notices: vec![],
             ui: Default::default(),
+            used_vars,
         }
     }
 
@@ -438,6 +447,7 @@ impl Runner {
     /// 构建某个用例的变量作用域：project < env < 集合链 < runtime
     fn vars_for(&self, chain: &[Collection]) -> Vars {
         let mut v = Vars::new();
+        v.track_used(self.used_vars.clone());
         v.push_str_layer(self.ctx.project.vars.plain());
         v.push_str_layer(self.ctx.env_vars.clone());
         for c in chain {
@@ -445,6 +455,41 @@ impl Runner {
         }
         v.push_layer(self.runtime_vars.clone());
         v
+    }
+
+    /// 扫描脚本源码中提及的 secret 变量名，记入已使用集合（保守匹配变量名子串）
+    fn mark_script_secrets(&self, script: &str) {
+        if self.ctx.secret_vars.is_empty() || script.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.used_vars.lock() {
+            for name in self.ctx.secret_vars.keys() {
+                if script.contains(name.as_str()) {
+                    guard.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    /// 本次运行中实际被引用的 secret 值清单（未被引用的 secret 不参与全局子串脱敏）。
+    /// 若 `secret_vars` 为空但 `secret_values` 非空（手构上下文的兼容场景），退化为全部 `secret_values`。
+    pub(crate) fn active_secret_values(&self) -> Vec<String> {
+        if self.ctx.secret_vars.is_empty() {
+            return self.ctx.secret_values.clone();
+        }
+        let Ok(guard) = self.used_vars.lock() else {
+            return self.ctx.secret_values.clone();
+        };
+        let mut out: Vec<String> = guard
+            .iter()
+            .filter_map(|name| self.ctx.secret_vars.get(name))
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect();
+        // 长的优先替换，避免短子串截断长 secret
+        out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        out.dedup();
+        out
     }
 
     /// cur 相对 prev 新进入的目录层级（浅 → 深，含 cur 自身）
@@ -863,6 +908,7 @@ impl Runner {
             r.url = String::new();
             r
         };
+        self.mark_script_secrets(script);
         match self.script.run_scoped(&self.runtime_vars, &env, script) {
             Ok(out) => {
                 if let Some(e) = out.error {
@@ -956,6 +1002,11 @@ impl Runner {
         }
         let protocol = case.protocol();
         result.protocol = protocol;
+        self.mark_script_secrets(&case.pre);
+        self.mark_script_secrets(&case.post);
+        for t in &case.tests {
+            self.mark_script_secrets(t);
+        }
         let env_view = vars.env_snapshot();
         let exchanged = match protocol {
             Protocol::Http => self.exchange_http(dc, case, &vars, &env_view, &mut result, opts),
@@ -2197,10 +2248,10 @@ impl Runner {
         }
     }
 
-    /// 单段文本脱敏
+    /// 单段文本脱敏（仅对本次运行中实际引用的 secret 变量值生效）
     pub fn redact_str(&self, s: &str) -> String {
         let mut out = s.to_string();
-        for sv in &self.ctx.secret_values {
+        for sv in &self.active_secret_values() {
             if !sv.is_empty() && out.contains(sv.as_str()) {
                 out = out.replace(sv.as_str(), "****");
             }
@@ -2208,9 +2259,9 @@ impl Runner {
         out
     }
 
-    /// 输出层脱敏：secret 变量值在 curl 命令/URL/错误/预览/快照/完整响应中一律替换为 ****
+    /// 输出层脱敏：本次运行引用的 secret 变量值在 curl 命令/URL/错误/预览/快照/完整响应中一律替换为 ****
     fn redact_result(&self, result: &mut CaseResult) {
-        if self.ctx.secret_values.is_empty() {
+        if self.active_secret_values().is_empty() {
             return;
         }
         result.url = self.redact_str(&result.url);
@@ -2450,22 +2501,35 @@ pub fn load_project_ctx(start: &Path, env_name: &str) -> Result<ProjectCtx> {
         None => None,
     };
     let env_vars = env.as_ref().map(|e| e.vars.plain()).unwrap_or_default();
+    let mut secret_vars = project.vars.secret_entries();
+    if let Some(e) = &env {
+        secret_vars.extend(e.vars.secret_entries());
+    }
     let mut secret_values = project.vars.secret_values();
     secret_values.extend(
         env.as_ref()
             .map(|e| e.vars.secret_values())
             .unwrap_or_default(),
     );
+    let initial_used_secrets =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
     let proxy = {
         let mut v = crate::vars::Vars::new();
+        v.track_used(initial_used_secrets.clone());
         v.push_str_layer(project.vars.plain());
         v.push_str_layer(env_vars.clone());
         crate::engine::proxy::ProxyPolicy::resolve(project.proxy.as_ref(), |s| v.render(s))?
     };
+    let initial_used_secrets = initial_used_secrets
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     Ok(ProjectCtx {
         project,
         env_vars,
         secret_values,
+        secret_vars,
+        initial_used_secrets,
         proxy,
     })
 }
@@ -2539,5 +2603,41 @@ mod session_tests {
         assert_eq!(r2.cookies.iter().next().unwrap().name, "teacher");
         r2.switch_user(Some("student"));
         assert_eq!(r2.cookies.iter().next().unwrap().name, "student");
+    }
+
+    #[test]
+    fn unused_secret_var_does_not_redact_unrelated_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("envs")).unwrap();
+        std::fs::write(dir.path().join("codebaby.json"), r#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.path().join("envs/dev.json"),
+            serde_json::json!({
+                "vars": {
+                    "usedToken": {"value": "tok-998877", "secret": true},
+                    "verifyCode": {"value": "111111", "secret": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = load_project_ctx(dir.path(), "dev").unwrap();
+        let r = Runner::new(ctx);
+        let vars = r.vars_for(&[]);
+        // 仅引用 usedToken，不引用 verifyCode
+        assert_eq!(vars.render("Bearer {{usedToken}}"), "Bearer tok-998877");
+        let redacted = r.redact_str("token=tok-998877 task=11111111111");
+        assert!(
+            redacted.contains("token=****"),
+            "已引用的 secret 必须脱敏：{redacted}"
+        );
+        assert!(
+            !redacted.contains("tok-998877"),
+            "已引用的 secret 不得残留原文：{redacted}"
+        );
+        assert!(
+            redacted.contains("task=11111111111"),
+            "未引用的短 secret 不得误脱敏无关业务字段：{redacted}"
+        );
     }
 }

@@ -357,6 +357,8 @@ pub struct RecordedSegment {
     pub alignment: SegmentAlignment,
     pub params: SegmentParams,
     pub occlusions: Vec<OcclusionWall>,
+    /// 录制期间检测到的系统局部通知浮层名单（不触发整帧涂黑，仅写入 notes/notices 告警）
+    pub overlay_owners: Vec<String>,
     /// Chrome 窗口外框偏离录制区域的时段（遮挡采样线程检测）
     pub window_moves: Vec<WindowMove>,
     pub masks: Vec<MaskWall>,

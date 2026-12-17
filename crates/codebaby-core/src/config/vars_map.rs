@@ -42,6 +42,15 @@ impl StringVars {
             .map(|v| v.value.clone())
             .collect()
     }
+
+    /// secret 变量名 → 值映射（按需脱敏用：只对本次运行引用的 secret 变量生效）
+    pub fn secret_entries(&self) -> BTreeMap<String, String> {
+        self.0
+            .iter()
+            .filter(|(_, v)| v.secret)
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]

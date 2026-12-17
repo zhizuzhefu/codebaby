@@ -22,6 +22,18 @@ use std::time::{Duration, Instant};
 
 /// 每一步等待的缺省超时
 pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 10_000;
+/// `optional: true` 且未显式指定单步 timeout 时的短探测默认超时（避免无弹窗时空等完整用例级超时）
+pub const DEFAULT_OPTIONAL_TIMEOUT_MS: u64 = 2_000;
+
+fn effective_step_timeout_ms(step: &UiStep, default_timeout: u64) -> u64 {
+    match step.timeout_ms {
+        Some(ms) => ms.max(1),
+        None if step.optional == Some(true) => {
+            default_timeout.clamp(1, DEFAULT_OPTIONAL_TIMEOUT_MS)
+        }
+        None => default_timeout.max(1),
+    }
+}
 
 /// 一次运行里共享的界面资源：浏览器只启动一次（每个用例一个独立上下文），APK 只装一次
 #[derive(Default)]
@@ -1417,7 +1429,7 @@ impl Runner {
             let title = describe_ui_step(&step, kind);
             let at = started.elapsed().as_millis() as u64;
             let step_wall_ms = crate::history::now_ms();
-            let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(default_timeout).max(1));
+            let timeout = Duration::from_millis(effective_step_timeout_ms(&step, default_timeout));
             let deadline = Instant::now() + timeout;
             let key = step.action().map(|a| a.key(kind)).unwrap_or("step");
             let shot_name = |suffix: &str| format!("{n:02}-{suffix}.jpg");
@@ -1521,12 +1533,10 @@ impl Runner {
                         // D14：secret 目标先加保护（fill 按圆点显示）并登记视频打码区域，再填写 / 选择；
                         // fill 与 select 用同一个判定、同一套由页面驱动分配的标记号
                         if let (UiKind::Web, Some(v)) = (kind, &opts.video) {
-                            if let Some(dots) = secret_protection(
-                                action,
-                                el.secret,
-                                &value,
-                                &self.ctx.secret_values,
-                            ) {
+                            let active_secrets = self.active_secret_values();
+                            if let Some(dots) =
+                                secret_protection(action, el.secret, &value, &active_secrets)
+                            {
                                 let protected = d.protect_secret(&el, dots);
                                 v.secret(&ev.dir, n, el.rect, step_wall_ms, protected);
                             }
@@ -2792,5 +2802,25 @@ mod tests {
             describe_ui_step(&more, UiKind::Web),
             "向下滚动，直到 文字「行」变多"
         );
+    }
+
+    #[test]
+    fn optional_step_uses_short_default_timeout_unless_explicit() {
+        let plain: UiStep = serde_json::from_str(r#"{"click":{"text":"确定"}}"#).unwrap();
+        assert_eq!(effective_step_timeout_ms(&plain, 15_000), 15_000);
+
+        let opt: UiStep =
+            serde_json::from_str(r#"{"click":{"text":"取消"},"optional":true}"#).unwrap();
+        assert_eq!(
+            effective_step_timeout_ms(&opt, 15_000),
+            DEFAULT_OPTIONAL_TIMEOUT_MS
+        );
+        // 用例级默认超时本身更短时不拉长
+        assert_eq!(effective_step_timeout_ms(&opt, 500), 500);
+
+        let opt_explicit: UiStep =
+            serde_json::from_str(r#"{"click":{"text":"取消"},"optional":true,"timeoutMs":8000}"#)
+                .unwrap();
+        assert_eq!(effective_step_timeout_ms(&opt_explicit, 15_000), 8_000);
     }
 }

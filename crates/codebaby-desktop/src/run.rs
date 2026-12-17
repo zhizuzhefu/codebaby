@@ -423,6 +423,7 @@ impl RunState {
                         base: None,
                         video: None,
                         video_session: None,
+                        headed: false,
                     };
                     workflow::run(&spec, Some(hook), |_| {})
                         .map(|o| (o.results, o.report, Some(o.state)))
@@ -438,6 +439,7 @@ impl RunState {
                         record_history: true,
                         cancel: Some(cancel),
                         video: None,
+                        headed: false,
                     };
                     verify::run(&spec, Some(hook), |_| {}).map(|o| (o.results, o.report, None))
                 }

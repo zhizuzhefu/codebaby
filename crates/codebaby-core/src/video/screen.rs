@@ -127,6 +127,8 @@ pub fn viewport_rect_to_output(rect_css: &Rect, g: &CaptureGeometry, pad: u32) -
 /// 窗口列表的一项（只含判定所需字段；不含窗口标题）
 #[derive(Debug, Clone, PartialEq)]
 pub struct WinInfo {
+    /// macOS `kCGWindowNumber`（0 表示未知 / 测试未指定）
+    pub window_id: u32,
     pub pid: i32,
     pub layer: i32,
     pub alpha: f64,
@@ -148,15 +150,53 @@ pub enum Visibility {
 /// 不是用户会感知为「挡住了画面」的应用窗口（依据见 Task 5 报告的真机窗口列表校准）。
 pub const IGNORED_OWNERS: &[&str] = &["Window Server", "Dock", "SystemUIServer", "Control Center"];
 
+/// 系统通知浮层进程名单：局部浮层只记 warning、不整帧涂黑；全屏遮挡仍按 Occluded 处理
+pub const SYSTEM_OVERLAY_OWNERS: &[&str] = &["UserNotificationCenter", "NotificationCenter"];
+
+/// 系统通知浮层被视为「局部浮层」的最大面积占比（相对录制区域）
+const SYSTEM_OVERLAY_MAX_COVERAGE: f64 = 0.5;
+
 fn intersects(a: &PtRect, b: &PtRect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
-/// 按列表前后顺序（前 = 上层）判定。跳过 alpha ≤ 0.01、忽略名单内的窗口；
-/// 遇到第一个与区域相交且属于 chrome 的窗口即停，之前相交的他人窗口为遮挡者；
+fn intersection_area(a: &PtRect, b: &PtRect) -> f64 {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    if x1 <= x0 || y1 <= y0 {
+        0.0
+    } else {
+        (x1 - x0) * (y1 - y0)
+    }
+}
+
+/// 判断一个窗口是否为「系统局部通知浮层」：属于系统通知进程、位于高 layer（> 0），
+/// 且与录制区域的交集面积占录制区域不足 50%。全屏或大面积系统弹窗仍按普通遮挡涂黑。
+pub fn is_system_local_overlay(w: &WinInfo, region: PtRect) -> bool {
+    if w.layer <= 0 || !SYSTEM_OVERLAY_OWNERS.contains(&w.owner.as_str()) {
+        return false;
+    }
+    let reg_area = region.w * region.h;
+    if !reg_area.is_finite() || reg_area <= 0.0 {
+        return false;
+    }
+    let cover = intersection_area(&w.bounds, &region);
+    cover > 0.0 && (cover / reg_area) < SYSTEM_OVERLAY_MAX_COVERAGE
+}
+
+/// 按列表前后顺序（前 = 上层）判定，并返回同时检测到的系统局部通知浮层名单（去重，按顺序）。
+/// 跳过 alpha ≤ 0.01、忽略名单内的窗口；系统局部通知浮层只记入 overlays 不触发整帧涂黑；
+/// 遇到第一个与区域相交且属于 chrome 的窗口即停，之前相交的其他应用窗口为遮挡者；
 /// 无遮挡时若第一个 layer = 0 的窗口不属于 chrome 则 NotFrontmost；没有任何 chrome 窗口与区域相交则 Missing。
-pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility {
+pub fn classify_with_overlays(
+    wins: &[WinInfo],
+    chrome_pid: i32,
+    region: PtRect,
+) -> (Visibility, Vec<String>) {
     let mut occluders: Vec<String> = Vec::new();
+    let mut overlays: Vec<String> = Vec::new();
     let mut first_normal: Option<i32> = None;
     for w in wins {
         if w.alpha.is_nan() || w.alpha <= 0.01 || !w.bounds.is_finite() {
@@ -173,18 +213,90 @@ pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility
         }
         if w.pid == chrome_pid {
             if !occluders.is_empty() {
-                return Visibility::Occluded(occluders);
+                return (Visibility::Occluded(occluders), overlays);
             }
-            return match first_normal {
+            let vis = match first_normal {
                 Some(pid) if pid != chrome_pid => Visibility::NotFrontmost,
                 _ => Visibility::Clear,
             };
+            return (vis, overlays);
+        }
+        if is_system_local_overlay(w, region) {
+            if !overlays.contains(&w.owner) {
+                overlays.push(w.owner.clone());
+            }
+            continue;
         }
         if !occluders.contains(&w.owner) {
             occluders.push(w.owner.clone());
         }
     }
-    Visibility::Missing
+    (Visibility::Missing, overlays)
+}
+
+/// 按列表前后顺序（前 = 上层）判定。
+pub fn classify(wins: &[WinInfo], chrome_pid: i32, region: PtRect) -> Visibility {
+    classify_with_overlays(wins, chrome_pid, region).0
+}
+
+/// 桌面当前常驻的高 layer（> 0）非忽略可见窗口名单（去重，按前后顺序）：供 `doctor` 录屏检查提前告警。
+pub fn persistent_overlay_owners(wins: &[WinInfo], display: Option<DisplayInfo>) -> Vec<String> {
+    let mut owners = Vec::new();
+    for w in wins {
+        if w.layer <= 0
+            || w.alpha.is_nan()
+            || w.alpha <= 0.01
+            || !w.bounds.is_finite()
+            || w.bounds.w < 50.0
+            || w.bounds.h < 50.0
+            || w.owner.is_empty()
+            || IGNORED_OWNERS.contains(&w.owner.as_str())
+        {
+            continue;
+        }
+        if let Some(d) = display {
+            if !intersects(&w.bounds, &d.bounds_pt) {
+                continue;
+            }
+        }
+        if !owners.contains(&w.owner) {
+            owners.push(w.owner.clone());
+        }
+    }
+    owners
+}
+
+/// 录制启动时按 `pid` + 录制开始时的主窗口外框锁定目标主窗口的 `CGWindowID`（忽略同 PID 的气泡 / 辅助小窗）。
+pub fn pick_target_window_id(wins: &[WinInfo], chrome_pid: i32, frame: PtRect) -> Option<u32> {
+    wins.iter()
+        .find(|w| {
+            w.window_id != 0
+                && w.pid == chrome_pid
+                && w.layer == 0
+                && w.alpha > 0.01
+                && w.bounds.is_finite()
+                && same_frame(&w.bounds, &frame)
+        })
+        .map(|w| w.window_id)
+}
+
+/// 按锁定的 `CGWindowID` 查找 Chrome 主窗口外框；已锁定 ID 时只跟踪该主窗口，忽略同 PID 的气泡 / 辅助小窗；
+/// 未锁定（如单测未指定 window_id）时退化为 [`chrome_window`]。
+pub fn chrome_window_for_id(
+    wins: &[WinInfo],
+    chrome_pid: i32,
+    region: PtRect,
+    target_id: Option<u32>,
+) -> Option<PtRect> {
+    if let Some(id) = target_id.filter(|id| *id != 0) {
+        return wins
+            .iter()
+            .find(|w| {
+                w.window_id == id && w.pid == chrome_pid && w.alpha > 0.01 && w.bounds.is_finite()
+            })
+            .map(|w| w.bounds);
+    }
+    chrome_window(wins, chrome_pid, region)
 }
 
 /// Chrome 自己 z 序最前、与录制区域相交的普通窗口（0 层、不透明）的外框；没有为 None（D14 ② 窗口外框跟踪）。
@@ -304,8 +416,12 @@ pub struct OcclusionSampler {
     frame: PtRect,
 }
 
-/// 采样线程的结果：遮挡判定与 Chrome 窗口外框
-type Samples = (Vec<(u64, Visibility)>, Vec<(u64, Option<PtRect>)>);
+/// 采样线程的结果：遮挡判定、Chrome 主窗口外框与系统局部通知浮层名单
+type Samples = (
+    Vec<(u64, Visibility)>,
+    Vec<(u64, Option<PtRect>)>,
+    Vec<String>,
+);
 
 impl OcclusionSampler {
     /// `region`：录制区域（页面内容区），判定遮挡、找 Chrome 窗口；`frame`：录制开始时的窗口外框，检测窗口移动
@@ -324,16 +440,32 @@ impl OcclusionSampler {
         let active = Arc::new(AtomicBool::new(false));
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let flag = active.clone();
+        // 录制启动时即尝试锁定目标主窗口 CGWindowID（后续忽略同 PID 的气泡 / 辅助小窗）
+        let initial_target_id = pick_target_window_id(&sample(), chrome_pid, frame);
         let handle = std::thread::spawn(move || {
             let mut samples: Vec<(u64, Visibility)> = Vec::new();
             let mut frames: Vec<(u64, Option<PtRect>)> = Vec::new();
+            let mut overlays: Vec<String> = Vec::new();
+            let mut target_id = initial_target_id;
             let mut was_active = false;
             loop {
                 if flag.load(Ordering::SeqCst) {
                     let now = now_ms();
                     let wins = sample();
-                    samples.push((now, classify(&wins, chrome_pid, region)));
-                    frames.push((now, chrome_window(&wins, chrome_pid, region)));
+                    if target_id.is_none() {
+                        target_id = pick_target_window_id(&wins, chrome_pid, frame);
+                    }
+                    let (vis, ov) = classify_with_overlays(&wins, chrome_pid, region);
+                    for owner in ov {
+                        if !overlays.contains(&owner) {
+                            overlays.push(owner);
+                        }
+                    }
+                    samples.push((now, vis));
+                    frames.push((
+                        now,
+                        chrome_window_for_id(&wins, chrome_pid, region, target_id),
+                    ));
                     was_active = true;
                 } else if was_active {
                     // 非活动期间不采样：落一个 Clear 把前后的区间隔开，避免跨用例合并
@@ -345,7 +477,7 @@ impl OcclusionSampler {
                     _ => break,
                 }
             }
-            (samples, frames)
+            (samples, frames, overlays)
         });
         Self {
             active,
@@ -366,9 +498,15 @@ impl OcclusionSampler {
     }
 
     /// 线程退出并合并：遮挡区间与 Chrome 窗口外框偏离录制区域的区间
-    pub fn stop_full(mut self) -> (Vec<OcclusionWall>, Vec<WindowMove>) {
+    pub fn stop_full(self) -> (Vec<OcclusionWall>, Vec<WindowMove>) {
+        let (occlusions, moves, _) = self.stop_detailed();
+        (occlusions, moves)
+    }
+
+    /// 线程退出并合并：遮挡区间、Chrome 主窗口外框偏离录制区域的区间、以及检测到的系统局部通知浮层名单
+    pub fn stop_detailed(mut self) -> (Vec<OcclusionWall>, Vec<WindowMove>, Vec<String>) {
         let _ = self.stop_tx.send(());
-        let (samples, frames) = self
+        let (samples, frames, overlays) = self
             .handle
             .take()
             .and_then(|h| h.join().ok())
@@ -376,6 +514,7 @@ impl OcclusionSampler {
         (
             merge_samples(&samples, self.period_ms),
             merge_moves(&frames, self.frame, self.period_ms),
+            overlays,
         )
     }
 }
@@ -440,8 +579,9 @@ pub fn screen_capture_allowed() -> Option<bool> {
 pub fn window_list() -> Vec<WinInfo> {
     use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
     use objc2_core_graphics::{
-        kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
-        CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+        kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerName,
+        kCGWindowOwnerPID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+        CGWindowListOption,
     };
     use std::ffi::c_void;
 
@@ -466,6 +606,7 @@ pub fn window_list() -> Vec<WinInfo> {
                     None => false,
                 }
             };
+            let mut window_id: i32 = 0;
             let mut pid: i32 = 0;
             let mut layer: i32 = 0;
             let mut alpha: f64 = 1.0;
@@ -476,6 +617,11 @@ pub fn window_list() -> Vec<WinInfo> {
             ) {
                 continue;
             }
+            num(
+                get(kCGWindowNumber),
+                CFNumberType::IntType,
+                &mut window_id as *mut i32 as *mut c_void,
+            );
             num(
                 get(kCGWindowLayer),
                 CFNumberType::IntType,
@@ -496,6 +642,7 @@ pub fn window_list() -> Vec<WinInfo> {
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             out.push(WinInfo {
+                window_id: u32::try_from(window_id).unwrap_or(0),
                 pid,
                 layer,
                 alpha,
@@ -722,6 +869,7 @@ mod tests {
 
     fn win(pid: i32, owner: &str, layer: i32, alpha: f64, b: PtRect) -> WinInfo {
         WinInfo {
+            window_id: 0,
             pid,
             layer,
             alpha,
@@ -1031,6 +1179,7 @@ mod tests {
 
     fn cwin(pid: i32, layer: i32, alpha: f64, b: (f64, f64, f64, f64)) -> WinInfo {
         WinInfo {
+            window_id: 0,
             pid,
             layer,
             alpha,
@@ -1129,5 +1278,98 @@ mod tests {
             ]
         );
         assert!(merge_moves(&samples[..2], home, 250).is_empty());
+    }
+
+    #[test]
+    fn target_window_id_ignores_chrome_auxiliary_popup() {
+        let home = pt(0.0, 33.0, 1280.0, 847.0);
+        let content = pt(0.0, 120.0, 1280.0, 760.0);
+        let main_win = WinInfo {
+            window_id: 1001,
+            pid: CHROME,
+            layer: 0,
+            alpha: 1.0,
+            bounds: home,
+            owner: "Google Chrome Dev".into(),
+        };
+        let aux_popup = WinInfo {
+            window_id: 1002,
+            pid: CHROME,
+            layer: 0,
+            alpha: 1.0,
+            bounds: pt(900.0, 140.0, 358.0, 126.0),
+            owner: "Google Chrome Dev".into(),
+        };
+        let target = pick_target_window_id(std::slice::from_ref(&main_win), CHROME, home);
+        assert_eq!(target, Some(1001));
+        // 即使辅助小窗排在最前面，按已锁定的 window_id 仍只追踪主窗口 bounds
+        let got = chrome_window_for_id(
+            &[aux_popup.clone(), main_win.clone()],
+            CHROME,
+            content,
+            target,
+        );
+        assert_eq!(got, Some(home));
+        // 若主窗口真的改了尺寸，按 window_id 依然能准确检测到
+        let mut resized = main_win;
+        resized.bounds.w = 1000.0;
+        let got_resized =
+            chrome_window_for_id(&[aux_popup, resized.clone()], CHROME, content, target);
+        assert_eq!(got_resized, Some(resized.bounds));
+    }
+
+    #[test]
+    fn system_local_overlay_warns_without_occluding_but_large_overlay_still_occludes() {
+        let content = pt(0.0, 120.0, 1280.0, 760.0);
+        let chrome = win(CHROME, "Google Chrome", 0, 1.0, content);
+        let notif_local = win(
+            500,
+            "UserNotificationCenter",
+            8,
+            1.0,
+            pt(755.0, 113.0, 410.0, 342.0),
+        );
+        let (vis, overlays) =
+            classify_with_overlays(&[notif_local, chrome.clone()], CHROME, content);
+        assert_eq!(vis, Visibility::Clear);
+        assert_eq!(overlays, vec!["UserNotificationCenter".to_string()]);
+
+        // 覆盖 >= 50% 录制区域的系统弹窗仍按 Occluded 处理
+        let notif_large = win(
+            500,
+            "UserNotificationCenter",
+            8,
+            1.0,
+            pt(0.0, 120.0, 1000.0, 600.0),
+        );
+        let (vis_large, overlays_large) =
+            classify_with_overlays(&[notif_large, chrome], CHROME, content);
+        assert_eq!(
+            vis_large,
+            Visibility::Occluded(vec!["UserNotificationCenter".into()])
+        );
+        assert!(overlays_large.is_empty());
+    }
+
+    #[test]
+    fn persistent_overlay_owners_detects_high_layer_windows() {
+        let d = disp(1920.0, 1080.0, 1920, 1080);
+        let wins = vec![
+            win(10, "Dock", 20, 1.0, pt(0.0, 1000.0, 1920.0, 80.0)),
+            win(
+                20,
+                "UserNotificationCenter",
+                8,
+                1.0,
+                pt(755.0, 113.0, 410.0, 342.0),
+            ),
+            win(30, "TinyBadge", 8, 1.0, pt(10.0, 10.0, 20.0, 20.0)),
+            win(40, "Ghost", 8, 0.0, pt(100.0, 100.0, 400.0, 400.0)),
+            win(50, "Google Chrome", 0, 1.0, pt(0.0, 0.0, 1280.0, 800.0)),
+        ];
+        assert_eq!(
+            persistent_overlay_owners(&wins, Some(d)),
+            vec!["UserNotificationCenter".to_string()]
+        );
     }
 }

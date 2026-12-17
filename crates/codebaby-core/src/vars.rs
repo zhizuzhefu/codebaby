@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 /// 变量值：保留原生类型（脚本捕获的 number/bool 在注入与断言时还原，
 /// 渲染 {{x}} 时按字符串展开）
@@ -42,11 +43,21 @@ fn fmt_num(n: f64) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Vars {
     layers: Vec<BTreeMap<String, VarVal>>,
+    /// 可选：记录本次运行实际读取/渲染到的变量名（用于按需脱敏，避免未使用的短 secret 误脱敏无关业务字段）
+    used: Option<Arc<Mutex<BTreeSet<String>>>>,
 }
 
 impl Vars {
     pub fn new() -> Self {
-        Self { layers: vec![] }
+        Self {
+            layers: vec![],
+            used: None,
+        }
+    }
+
+    /// 绑定变量引用记录器：之后通过 `get` / `render` 命中的变量名都会记入其中
+    pub fn track_used(&mut self, tracker: Arc<Mutex<BTreeSet<String>>>) {
+        self.used = Some(tracker);
     }
 
     /// 压入一层（按调用顺序即优先级升序）
@@ -62,7 +73,15 @@ impl Vars {
 
     /// 从低到高解析，最后命中者胜
     pub fn get(&self, name: &str) -> Option<&VarVal> {
-        self.layers.iter().rev().find_map(|l| l.get(name))
+        let hit = self.layers.iter().rev().find_map(|l| l.get(name));
+        if hit.is_some() {
+            if let Some(used) = &self.used {
+                if let Ok(mut guard) = used.lock() {
+                    guard.insert(name.to_string());
+                }
+            }
+        }
+        hit
     }
 
     /// 环境快照（注入脚本 env/vars 对象，保留原生类型）
