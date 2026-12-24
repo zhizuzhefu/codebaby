@@ -1,5 +1,6 @@
 //! 运行控制：在后台线程执行 core 的 `session::run` / `workflow::run` / `verify::run`，
 //! 通过与 CLI `--json-stream` 相同的 [`RunEvent`] 协议把进度流回界面。
+use codebaby_core::engine::{Frame, StreamFormat};
 use codebaby_core::report::{CaseReport, RunReport, StepStatus};
 use codebaby_core::runner::{CancelToken, CaseResult, EventHook, RunEvent, SessionState};
 use codebaby_core::session::{self, RunRequest};
@@ -11,7 +12,7 @@ use gpui_kit::{Context, EventEmitter, Task};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 一次执行任务：与 CLI 的 `run` / `send` / `workflow` 一一对应
 #[derive(Debug, Clone)]
@@ -107,9 +108,27 @@ pub struct LiveCase {
     pub progress: Option<String>,
 }
 
+/// 正在接收的 HTTP 流式响应：50ms 批刷到响应面板
+#[derive(Debug, Clone)]
+pub struct LiveStream {
+    pub file: String,
+    pub status: u16,
+    pub format: StreamFormat,
+    pub ttfb_ms: u64,
+    pub headers: Vec<(String, String)>,
+    pub frames: Vec<Frame>,
+    pub bytes: u64,
+    pub started_at: Instant,
+}
+
 pub enum RunStateEvent {
     /// 界面用例刚完成一步（实时展示用，内容见 [`RunState::live`]）
     LiveStep {
+        file: String,
+        send: bool,
+    },
+    /// HTTP 流式响应收到响应头或批刷新帧（内容见 [`RunState::live_stream`]）
+    LiveStream {
         file: String,
         send: bool,
     },
@@ -144,6 +163,10 @@ pub struct RunState {
     elapsed_ms: u64,
     current: Option<String>,
     live: Option<LiveCase>,
+    live_stream: Option<LiveStream>,
+    stream_dirty: bool,
+    stream_flush_pending: bool,
+    stream_flush_task: Option<Task<()>>,
     rows: Vec<CaseReport>,
     steps: Vec<StepView>,
     workflow: Option<String>,
@@ -182,6 +205,10 @@ impl RunState {
             elapsed_ms: 0,
             current: None,
             live: None,
+            live_stream: None,
+            stream_dirty: false,
+            stream_flush_pending: false,
+            stream_flush_task: None,
             rows: vec![],
             steps: vec![],
             workflow: None,
@@ -221,6 +248,81 @@ impl RunState {
     /// 正在运行的界面用例及其已完成的步骤
     pub fn live(&self) -> Option<&LiveCase> {
         self.live.as_ref()
+    }
+
+    /// 正在接收的 HTTP 流式响应
+    pub fn live_stream(&self) -> Option<&LiveStream> {
+        self.live_stream.as_ref()
+    }
+
+    fn on_stream_started(
+        &mut self,
+        file: String,
+        status: u16,
+        format: StreamFormat,
+        ttfb_ms: u64,
+        headers: Vec<(String, String)>,
+    ) -> bool {
+        self.stream_flush_task = None;
+        self.stream_flush_pending = false;
+        self.stream_dirty = false;
+        self.live_stream = Some(LiveStream {
+            file,
+            status,
+            format,
+            ttfb_ms,
+            headers,
+            frames: vec![],
+            bytes: 0,
+            started_at: Instant::now(),
+        });
+        true
+    }
+
+    fn on_stream_frame(&mut self, file: &str, frame: Frame) -> bool {
+        let Some(live) = self.live_stream.as_mut().filter(|l| l.file == file) else {
+            return false;
+        };
+        live.bytes = live.bytes.saturating_add(frame.data.len() as u64);
+        live.frames.push(frame);
+        self.stream_dirty = true;
+        if self.stream_flush_pending {
+            false
+        } else {
+            self.stream_flush_pending = true;
+            true
+        }
+    }
+
+    fn take_stream_flush(&mut self) -> Option<String> {
+        self.stream_flush_pending = false;
+        self.stream_flush_task = None;
+        if !self.stream_dirty {
+            return None;
+        }
+        self.stream_dirty = false;
+        self.live_stream.as_ref().map(|l| l.file.clone())
+    }
+
+    fn clear_live_stream(&mut self) {
+        self.live_stream = None;
+        self.stream_dirty = false;
+        self.stream_flush_pending = false;
+        self.stream_flush_task = None;
+    }
+
+    fn request_cancel(&mut self) -> bool {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+            self.logs.push(LogLine {
+                file: String::new(),
+                text: "已请求停止：正在中断当前流/请求".into(),
+                notice: true,
+            });
+            true
+        } else {
+            false
+        }
     }
 
     pub fn rows(&self) -> &[CaseReport] {
@@ -297,6 +399,7 @@ impl RunState {
         self.report = None;
         self.current = None;
         self.live = None;
+        self.clear_live_stream();
         self.phase = Phase::Idle;
         cx.notify();
     }
@@ -339,13 +442,7 @@ impl RunState {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(c) = &self.cancel {
-            c.cancel();
-            self.logs.push(LogLine {
-                file: String::new(),
-                text: "已请求停止：当前请求结束后中止".into(),
-                notice: true,
-            });
+        if self.request_cancel() {
             cx.notify();
         }
     }
@@ -366,6 +463,7 @@ impl RunState {
         self.phase = Phase::Running;
         self.started_at = Some(Instant::now());
         self.current = None;
+        self.clear_live_stream();
         self.cancel = Some(cancel.clone());
         // 单发只更新响应面板，结果表保持原运行不变
         if !send {
@@ -509,6 +607,7 @@ impl RunState {
                 RunEvent::CaseStarted { file, .. } => {
                     self.current = Some(file);
                     self.live = None;
+                    self.clear_live_stream();
                 }
                 RunEvent::UiStep { file, dir, step } => {
                     if self.live.as_ref().is_none_or(|l| l.file != file) {
@@ -545,7 +644,34 @@ impl RunState {
                     text: line,
                     notice: false,
                 }),
-                RunEvent::StreamStarted { .. } | RunEvent::StreamFrame { .. } => {}
+                RunEvent::StreamStarted {
+                    file,
+                    status,
+                    format,
+                    ttfb_ms,
+                    headers,
+                } => {
+                    if self.on_stream_started(file.clone(), status, format, ttfb_ms, headers) {
+                        cx.emit(RunStateEvent::LiveStream { file, send });
+                    }
+                }
+                RunEvent::StreamFrame { file, frame } => {
+                    if self.on_stream_frame(&file, frame) {
+                        self.stream_flush_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            let _ = this.update(cx, |state, cx| {
+                                if let Some(file) = state.take_stream_flush() {
+                                    cx.emit(RunStateEvent::LiveStream { file, send });
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    // 帧按 50ms 批刷节流，不每帧 cx.notify()
+                    return;
+                }
                 RunEvent::Notice { message } => {
                     if send && message.starts_with("先运行前置用例") {
                         cx.emit(RunStateEvent::Prerequisite(message.clone()));
@@ -557,6 +683,7 @@ impl RunState {
                     })
                 }
                 RunEvent::CaseFinished { result } => {
+                    self.clear_live_stream();
                     if !send {
                         let file = result.file.clone();
                         self.rows.push(result);
@@ -574,6 +701,7 @@ impl RunState {
                 }
                 self.current = None;
                 self.live = None;
+                self.clear_live_stream();
                 self.cancel = None;
                 // 未执行的步骤（前序失败 / 取消 / 出错）
                 for s in &mut self.steps {
@@ -627,5 +755,113 @@ impl RunState {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codebaby_core::engine::{Frame, StreamFormat};
+
+    fn sample_frame(data: &str, at_ms: u64) -> Frame {
+        Frame {
+            sent: false,
+            kind: "sse".into(),
+            data: data.into(),
+            event: Some("message".into()),
+            id: None,
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn stream_started_sets_live_stream_immediately() {
+        let mut state = RunState::new();
+        assert!(state.live_stream().is_none());
+
+        let emit_now = state.on_stream_started(
+            "collections/chat/stream.json".into(),
+            200,
+            StreamFormat::Sse,
+            85,
+            vec![("content-type".into(), "text/event-stream".into())],
+        );
+        assert!(emit_now);
+        let live = state.live_stream().expect("live_stream should be set");
+        assert_eq!(live.file, "collections/chat/stream.json");
+        assert_eq!(live.status, 200);
+        assert_eq!(live.format, StreamFormat::Sse);
+        assert_eq!(live.ttfb_ms, 85);
+        assert_eq!(live.headers.len(), 1);
+        assert!(live.frames.is_empty());
+        assert_eq!(live.bytes, 0);
+    }
+
+    #[test]
+    fn stream_frames_batch_and_coalesce_without_per_frame_emit() {
+        let mut state = RunState::new();
+        state.on_stream_started(
+            "collections/chat/stream.json".into(),
+            200,
+            StreamFormat::Sse,
+            40,
+            vec![],
+        );
+
+        // 高频连发 20 帧：仅首帧需要调度 50ms 批刷定时器，后续 19 帧合并入队不重复调度
+        let mut schedule_count = 0;
+        for i in 0..20 {
+            let need_schedule = state.on_stream_frame(
+                "collections/chat/stream.json",
+                sample_frame(&format!("chunk-{i}"), 50 + i as u64),
+            );
+            if need_schedule {
+                schedule_count += 1;
+            }
+        }
+        assert_eq!(schedule_count, 1, "高频连发帧应合并为一次定时批刷");
+        let live = state.live_stream().unwrap();
+        assert_eq!(live.frames.len(), 20);
+        assert!(live.bytes > 0);
+
+        // 定时器触发批刷：派发一次并清空脏标记
+        let flushed = state.take_stream_flush();
+        assert_eq!(flushed.as_deref(), Some("collections/chat/stream.json"));
+        // 再次触发但无新帧：不派发
+        assert!(state.take_stream_flush().is_none());
+
+        // 下一批新帧到来：再次调度一次定时器
+        assert!(state.on_stream_frame(
+            "collections/chat/stream.json",
+            sample_frame("next-batch", 200),
+        ));
+        assert!(!state.on_stream_frame(
+            "collections/chat/stream.json",
+            sample_frame("next-batch-2", 201),
+        ));
+        assert_eq!(state.live_stream().unwrap().frames.len(), 22);
+    }
+
+    #[test]
+    fn stop_cancels_token_and_clear_live_stream_resets_pending_state() {
+        let mut state = RunState::new();
+        let token = CancelToken::new();
+        state.cancel = Some(token.clone());
+        state.on_stream_started("a.json".into(), 200, StreamFormat::Ndjson, 12, vec![]);
+        assert!(state.on_stream_frame("a.json", sample_frame("{}", 20)));
+
+        // stop 置位 CancelToken 并写入新提示文案
+        assert!(!token.is_cancelled());
+        assert!(state.request_cancel());
+        assert!(token.is_cancelled());
+        assert_eq!(
+            state.logs.last().map(|l| l.text.as_str()),
+            Some("已请求停止：正在中断当前流/请求")
+        );
+
+        // 结束时清理 live_stream 与挂起批刷状态
+        state.clear_live_stream();
+        assert!(state.live_stream().is_none());
+        assert!(state.take_stream_flush().is_none());
     }
 }

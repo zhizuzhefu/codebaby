@@ -10,7 +10,8 @@
 use crate::step_viewer::{StepViewer, ViewerStep};
 use crate::style;
 use codebaby_core::config::Protocol;
-use codebaby_core::engine::Frame;
+use codebaby_core::engine::stream::concat_frames;
+use codebaby_core::engine::{Frame, StopReason, StreamSummary};
 use codebaby_core::report::{CaseReport, TestReport};
 use codebaby_core::runner::CaseResult;
 use codebaby_core::suggest::{self, Addition, JsonField};
@@ -31,8 +32,17 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     WeakEntity, Window,
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StreamPanelView {
+    #[default]
+    Events,
+    Concat,
+    Raw,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RespTab {
@@ -69,8 +79,12 @@ struct Shown {
     protocol: Protocol,
     /// 拿到了响应（gRPC 的 OK 是 0，不能用 status 判断）
     responded: bool,
-    /// 消息时间线（WebSocket 收发 / gRPC 请求与响应消息）
+    /// 消息时间线（WebSocket 收发 / gRPC 请求与响应消息 / HTTP 流式帧）
     frames: Vec<Frame>,
+    /// HTTP 流式响应汇总
+    stream: Option<StreamSummary>,
+    /// HTTP 流式接收开始时刻（接收中实时计算已持续时长）
+    stream_started_at: Option<Instant>,
     /// 界面用例的证据（每一步的记录与截图）
     evidence: Option<codebaby_core::engine::ui::UiEvidence>,
     status: u16,
@@ -116,6 +130,16 @@ pub struct ResponsePanel {
     stderr: Entity<EditorState>,
     /// 响应体按原始文本展示（默认 JSON 格式化）
     raw_body: bool,
+    /// HTTP 流式「事件流」页的三视图切换
+    stream_view: StreamPanelView,
+    /// HTTP 流式事件流关键词筛选
+    stream_filter: Entity<InputState>,
+    /// HTTP 流式拼接预览的临时 JSON 路径（不改用例文件）
+    stream_concat_path: Entity<InputState>,
+    /// HTTP 流式隐藏 `:comment` 心跳帧
+    hide_comments: bool,
+    /// HTTP 流式展开格式化 JSON 的帧下标
+    expanded_frames: BTreeSet<usize>,
     /// 项目根：界面用例的截图路径相对它
     root: Option<std::path::PathBuf>,
     /// 「步骤」页的滚动位置（进行中时跟到最新一步）
@@ -159,7 +183,27 @@ impl ResponsePanel {
                 .placeholder("筛选字段路径 / 值")
                 .clean_on_escape()
         });
-        let sub = cx.subscribe(&field_filter, |_, _, ev: &InputEvent, cx| {
+        let stream_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选事件 / 帧内容")
+                .clean_on_escape()
+        });
+        let stream_concat_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("临时路径重拼（如 choices[0].delta.content，不改用例）")
+                .clean_on_escape()
+        });
+        let sub_field = cx.subscribe(&field_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_stream_filter = cx.subscribe(&stream_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_stream_concat = cx.subscribe(&stream_concat_path, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
@@ -172,11 +216,16 @@ impl ResponsePanel {
             body,
             stderr,
             raw_body: false,
+            stream_view: StreamPanelView::Events,
+            stream_filter,
+            stream_concat_path,
+            hide_comments: false,
+            expanded_frames: BTreeSet::new(),
             root: None,
             steps_scroll: ScrollHandle::new(),
             copied: None,
             _copied_reset: None,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub_field, sub_stream_filter, sub_stream_concat],
         }
     }
 
@@ -225,6 +274,7 @@ impl ResponsePanel {
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = None;
+        self.expanded_frames.clear();
         self.body.update(cx, |s, cx| s.set_value("", window, cx));
         self.stderr.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -246,6 +296,10 @@ impl ResponsePanel {
             protocol: r.protocol,
             responded: r.responded(),
             frames: resp.map(|x| x.frames.clone()).unwrap_or_default(),
+            stream: resp
+                .and_then(|x| x.stream.clone())
+                .or_else(|| r.response_snapshot.as_ref().and_then(|s| s.stream.clone())),
+            stream_started_at: None,
             evidence: resp.and_then(|x| x.evidence.clone()).or_else(|| {
                 r.response_snapshot
                     .as_ref()
@@ -319,6 +373,70 @@ impl ResponsePanel {
             .scroll_to_item(live.steps.len().saturating_sub(1));
     }
 
+    /// 正在接收的 HTTP 流式响应：边收边刷新，不等待流结束
+    pub fn show_live_stream(
+        &mut self,
+        live: &crate::run::LiveStream,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_live = self
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.live && s.file == live.file);
+        let (method, url) = self
+            .shown
+            .as_ref()
+            .filter(|s| s.file == live.file && !s.url.is_empty())
+            .map(|s| (s.method.clone(), s.url.clone()))
+            .unwrap_or_else(|| ("HTTP".into(), String::new()));
+        let event_count = live.frames.iter().filter(|f| f.kind != "comment").count();
+        let concat_text = concat_frames(&live.frames, None);
+        let raw_body = live
+            .frames
+            .iter()
+            .map(|f| f.data.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary = StreamSummary {
+            format: live.format,
+            ttfb_ms: live.ttfb_ms,
+            event_count,
+            stop_reason: StopReason::Eof,
+            concat_text,
+            concat_truncated: false,
+        };
+        let shown = Shown {
+            file: live.file.clone(),
+            method,
+            url,
+            protocol: Protocol::Http,
+            responded: true,
+            frames: live.frames.clone(),
+            stream: Some(summary),
+            stream_started_at: Some(live.started_at),
+            status: live.status,
+            duration_ms: live.started_at.elapsed().as_millis() as u64,
+            size: Some(live.bytes),
+            passed: true,
+            headers: live.headers.clone(),
+            body: Some(raw_body.clone()),
+            origin: format!("流式接收中 · {}", live.format),
+            live: true,
+            ..Default::default()
+        };
+        if !same_live {
+            self.expanded_frames.clear();
+            self.tab = RespTab::Dialog;
+            self.stream_view = StreamPanelView::Events;
+        }
+        self.fields.clear();
+        self.shown = Some(shown);
+        self.body
+            .update(cx, |s, cx| s.set_value(raw_body, window, cx));
+        cx.notify();
+    }
+
     /// 共享历史中的协议结果（可能来自 CLI / CI / AI）
     pub fn show_report(
         &mut self,
@@ -336,6 +454,8 @@ impl ResponsePanel {
             responded: snap.is_some()
                 || (matches!(r.protocol, Protocol::Http | Protocol::Ws) && r.status > 0),
             frames: snap.map(|s| s.frames.clone()).unwrap_or_default(),
+            stream: snap.and_then(|s| s.stream.clone()),
+            stream_started_at: None,
             evidence: snap.and_then(|s| s.evidence.clone()),
             status: r.status,
             duration_ms: r.duration_ms,
@@ -359,6 +479,9 @@ impl ResponsePanel {
     }
 
     fn set(&mut self, mut shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.as_ref().map(|p| p.file.as_str()) != Some(shown.file.as_str()) {
+            self.expanded_frames.clear();
+        }
         shown.body_pretty = shown.body.as_deref().and_then(pretty);
         self.fields = if shown.body_truncated || shown.raw.is_some() {
             vec![]
@@ -372,7 +495,7 @@ impl ResponsePanel {
         if self.tab == RespTab::Fields && self.fields.is_empty() {
             self.tab = RespTab::Body;
         }
-        // 失败时直接把视线引到断言；WebSocket 默认看对话
+        // 失败时直接把视线引到断言；WebSocket 与 HTTP 流式默认看对话 / 事件流
         let failed_assertions =
             !shown.passed && !shown.skipped && !shown.tests.is_empty() && shown.error.is_none();
         if failed_assertions || (shown.body.is_none() && !shown.tests.is_empty()) {
@@ -380,8 +503,8 @@ impl ResponsePanel {
         } else if self.tab == RespTab::Tests && shown.tests.is_empty() {
             self.tab = RespTab::Body;
         }
-        if shown.protocol == Protocol::Ws
-            && !shown.frames.is_empty()
+        if ((shown.protocol == Protocol::Ws && !shown.frames.is_empty())
+            || Self::is_http_stream(&shown))
             && !failed_assertions
             && matches!(self.tab, RespTab::Body | RespTab::Tests)
         {
@@ -409,13 +532,17 @@ impl ResponsePanel {
         cx.notify();
     }
 
-    /// 有消息时间线可看：WebSocket，或 gRPC 的流式调用
+    fn is_http_stream(s: &Shown) -> bool {
+        s.protocol == Protocol::Http && (s.stream.is_some() || !s.frames.is_empty())
+    }
+
+    /// 有消息时间线可看：HTTP 流式、WebSocket，或 gRPC 的流式调用
     fn has_dialog(s: &Shown) -> bool {
         match s.protocol {
+            Protocol::Http => s.stream.is_some() || !s.frames.is_empty(),
             Protocol::Ws => !s.frames.is_empty(),
             Protocol::Grpc => s.frames.len() > 2,
-            Protocol::Http
-            | Protocol::Web
+            Protocol::Web
             | Protocol::Android
             | Protocol::Desktop
             | Protocol::Vnc
@@ -445,10 +572,26 @@ impl ResponsePanel {
                 Some(ev) => format!("步骤 {}", ev.steps.len()),
                 None => "步骤".into(),
             },
-            RespTab::Dialog => match s.map(|s| s.frames.len()).filter(|n| *n > 0) {
-                Some(n) => format!("对话 {n}"),
-                None => "对话".into(),
-            },
+            RespTab::Dialog => {
+                if s.is_some_and(Self::is_http_stream) {
+                    let count = s
+                        .and_then(|s| s.stream.as_ref().map(|st| st.event_count))
+                        .unwrap_or_else(|| {
+                            s.map(|s| s.frames.iter().filter(|f| f.kind != "comment").count())
+                                .unwrap_or(0)
+                        });
+                    if count > 0 {
+                        format!("事件流 {count}")
+                    } else {
+                        "事件流".into()
+                    }
+                } else {
+                    match s.map(|s| s.frames.len()).filter(|n| *n > 0) {
+                        Some(n) => format!("对话 {n}"),
+                        None => "对话".into(),
+                    }
+                }
+            }
             RespTab::Body => match protocol {
                 Protocol::Http => "响应体".into(),
                 Protocol::Grpc => "响应消息".into(),
@@ -869,7 +1012,9 @@ impl ResponsePanel {
 
     fn render_summary(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
         let text = codebaby_core::runner::status_text(s.protocol, s.status, s.responded);
-        let status_tag = if s.live {
+        let status_tag = if s.live && s.protocol == Protocol::Http && s.status > 0 {
+            Tag::info().xsmall().child(format!("{text} · 接收中"))
+        } else if s.live {
             Tag::info().xsmall().child("运行中")
         } else if s.skipped {
             Tag::secondary().xsmall().child("SKIPPED")
@@ -891,10 +1036,23 @@ impl ResponsePanel {
         } else {
             (IconName::CircleX, cx.theme().danger, "失败")
         };
-        let mut meta = format!("{} ms", s.duration_ms);
-        if let Some(size) = s.size {
-            meta.push_str(&format!(" · {}", human_size(size)));
-        }
+        let meta = if let Some(summary) = &s.stream {
+            let elapsed = if s.live {
+                s.stream_started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(s.duration_ms)
+            } else {
+                s.duration_ms
+            };
+            let size = s.size.or_else(|| s.body.as_ref().map(|b| b.len() as u64));
+            stream_meta_text(summary, elapsed, size, s.live)
+        } else {
+            let mut meta = format!("{} ms", s.duration_ms);
+            if let Some(size) = s.size {
+                meta.push_str(&format!(" · {}", human_size(size)));
+            }
+            meta
+        };
         let view = cx.entity().downgrade();
         let (method, url, curl, protocol) =
             (s.method.clone(), s.url.clone(), s.curl.clone(), s.protocol);
@@ -1676,8 +1834,11 @@ impl ResponsePanel {
 }
 
 impl ResponsePanel {
-    /// 对话：按时间列出发出（→）与收到（←）的每条消息；点击复制内容
+    /// 对话：WS / gRPC 按时间列出收发消息；HTTP 流式展示「事件流 / 拼接预览 / 原始响应」三视图
     fn render_dialog(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+        if Self::is_http_stream(s) {
+            return self.render_http_stream(s, cx).into_any_element();
+        }
         let theme = cx.theme();
         let (muted, primary, success, border) = (
             theme.muted_foreground,
@@ -1799,7 +1960,443 @@ impl ResponsePanel {
                             )
                     })),
             )
+            .into_any_element()
     }
+
+    /// HTTP 流式面板：事件流 / 拼接预览 / 原始响应 三视图
+    fn render_http_stream(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+        let view_switch = ButtonGroup::new("stream-panel-view")
+            .xsmall()
+            .outline()
+            .compact()
+            .child(
+                Button::new("stream-view-events")
+                    .label("事件流")
+                    .selected(self.stream_view == StreamPanelView::Events),
+            )
+            .child(
+                Button::new("stream-view-concat")
+                    .label("拼接预览")
+                    .selected(self.stream_view == StreamPanelView::Concat),
+            )
+            .child(
+                Button::new("stream-view-raw")
+                    .label("原始响应")
+                    .selected(self.stream_view == StreamPanelView::Raw),
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _, cx| {
+                if let Some(&ix) = clicks.first() {
+                    this.stream_view = match ix {
+                        0 => StreamPanelView::Events,
+                        1 => StreamPanelView::Concat,
+                        _ => StreamPanelView::Raw,
+                    };
+                    cx.notify();
+                }
+            }));
+
+        let body_el = match self.stream_view {
+            StreamPanelView::Events => self.render_stream_events(s, cx).into_any_element(),
+            StreamPanelView::Concat => self.render_stream_concat(s, cx).into_any_element(),
+            StreamPanelView::Raw => self.render_stream_raw(s, cx).into_any_element(),
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(view_switch)
+                    .child(div().flex_1()),
+            )
+            .child(body_el)
+    }
+
+    fn render_stream_events(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, border, muted_bg, radius) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.muted,
+            theme.radius,
+        );
+        let mono = theme.mono_font_family.clone();
+        let query = self.stream_filter.read(cx).value().to_string();
+        let comments = s.frames.iter().filter(|f| f.kind == "comment").count();
+        let filtered = filter_stream_frames(&s.frames, &query, self.hide_comments);
+        let hide_label = if comments > 0 {
+            format!("隐藏心跳 ({comments})")
+        } else {
+            "隐藏心跳".into()
+        };
+        let hide_btn = if self.hide_comments {
+            Button::new("stream-hide-comments")
+                .xsmall()
+                .primary()
+                .label(hide_label)
+        } else {
+            Button::new("stream-hide-comments")
+                .xsmall()
+                .outline()
+                .label(hide_label)
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.hide_comments = !this.hide_comments;
+            cx.notify();
+        }));
+
+        let filtered_count = filtered.len();
+        let total_count = s.frames.len();
+        let rows: Vec<_> = filtered
+            .into_iter()
+            .map(|(ix, f)| {
+                let key = format!("stream-frame:{ix}");
+                let delta = frame_delta_ms(&s.frames, ix);
+                let pretty_opt = pretty_frame_json(&f.data);
+                let expanded = self.expanded_frames.contains(&ix);
+                let display_text = if expanded {
+                    pretty_opt.clone().unwrap_or_else(|| f.data.clone())
+                } else {
+                    f.data.clone()
+                };
+                let copy_text = display_text.clone();
+                let tag_text = match &f.event {
+                    Some(ev) if !ev.is_empty() => ev.clone(),
+                    _ => f.kind.clone(),
+                };
+                let is_comment = f.kind == "comment";
+                v_flex()
+                    .id(("stream-frame-row", ix))
+                    .group("stream-frame")
+                    .px_1()
+                    .py_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(muted_bg))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(56.))
+                                    .flex_shrink_0()
+                                    .text_color(muted)
+                                    .font_family(mono.clone())
+                                    .child(format!("{} ms", f.at_ms)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_color(muted)
+                                    .font_family(mono.clone())
+                                    .child(format!("+{delta} ms")),
+                            )
+                            .child(Tag::secondary().xsmall().child(tag_text))
+                            .when_some(f.id.clone(), |this, id| {
+                                this.child(
+                                    div()
+                                        .text_color(muted)
+                                        .font_family(mono.clone())
+                                        .child(format!("#{id}")),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when(pretty_opt.is_some(), |this| {
+                                this.child(
+                                    Button::new(("stream-json-toggle", ix))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if expanded { "收起 JSON" } else { "格式化" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_frames.remove(&ix) {
+                                                this.expanded_frames.insert(ix);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(self.copy_mark(&key, "stream-frame", cx)),
+                    )
+                    .child(
+                        div()
+                            .pl(px(116.))
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .when(is_comment, |d| d.text_color(muted))
+                            .when(expanded, |d| d.p_2().rounded(radius).bg(muted_bg))
+                            .child(display_text),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy(&key, copy_text.clone(), cx);
+                    }))
+            })
+            .collect();
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&self.stream_filter).xsmall().cleanable(true)),
+                    )
+                    .child(hide_btn)
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "显示 {filtered_count}/{total_count} 帧 · 点击一条复制内容"
+                    )))
+                    .child(div().flex_1())
+                    .child(self.copy_button(
+                        "copy-stream-events",
+                        "复制全部",
+                        |this| {
+                            this.shown.as_ref().map(|s| {
+                                s.frames
+                                    .iter()
+                                    .map(|f| {
+                                        let label = f.event.as_deref().unwrap_or(&f.kind);
+                                        format!("{:>6}ms [{}] {}", f.at_ms, label, f.data)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        },
+                        cx,
+                    )),
+            )
+            .child(if rows.is_empty() {
+                empty_hint(
+                    if s.live {
+                        "等待流式帧到达…"
+                    } else {
+                        "没有匹配的流式帧"
+                    },
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                v_flex()
+                    .id("resp-stream-events")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .into_any_element()
+            })
+    }
+
+    fn render_stream_concat(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+        let (foreground, muted_bg, radius, warning, mono) = {
+            let theme = cx.theme();
+            (
+                theme.foreground,
+                theme.muted,
+                theme.radius,
+                theme.warning,
+                theme.mono_font_family.clone(),
+            )
+        };
+        let custom_path = self.stream_concat_path.read(cx).value().to_string();
+        let preview = resolve_concat_preview(&s.frames, s.stream.as_ref(), &custom_path);
+        let truncated = custom_path.trim().is_empty()
+            && s.stream.as_ref().is_some_and(|st| st.concat_truncated);
+        let preview_for_copy = preview.clone();
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.stream_concat_path)
+                                .xsmall()
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(self.copy_button(
+                        "copy-stream-concat",
+                        "复制拼接结果",
+                        move |_| Some(preview_for_copy.clone()),
+                        cx,
+                    )),
+            )
+            .when(truncated, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(warning)
+                        .child("拼接结果超过展示上限，已截断"),
+                )
+            })
+            .child(if preview.is_empty() {
+                empty_hint(
+                    if custom_path.trim().is_empty() {
+                        "当前没有可拼接文本（可在上方输入临时 JSON 路径重拼）"
+                    } else {
+                        "该临时路径未提取到内容，请检查帧内 JSON 结构"
+                    },
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .id("resp-stream-concat")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .rounded(radius)
+                    .bg(muted_bg)
+                    .text_xs()
+                    .font_family(mono)
+                    .text_color(foreground)
+                    .child(preview)
+                    .into_any_element()
+            })
+    }
+
+    fn render_stream_raw(&self, s: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+        let (radius, muted_bg, mono) = {
+            let theme = cx.theme();
+            (theme.radius, theme.muted, theme.mono_font_family.clone())
+        };
+        let raw = s.body.clone().unwrap_or_default();
+        let size = s.size.unwrap_or(raw.len() as u64);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                self.toolbar(format!("原始流式响应 · {}", human_size(size)), cx)
+                    .child(self.copy_button(
+                        "copy-stream-raw",
+                        "复制原始响应",
+                        |this| this.shown.as_ref().and_then(|s| s.body.clone()),
+                        cx,
+                    )),
+            )
+            .child(if raw.is_empty() {
+                empty_hint("暂无原始响应内容", cx).into_any_element()
+            } else {
+                div()
+                    .id("resp-stream-raw")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .rounded(radius)
+                    .bg(muted_bg)
+                    .text_xs()
+                    .font_family(mono)
+                    .child(raw)
+                    .into_any_element()
+            })
+    }
+}
+
+/// 筛选 HTTP 流式帧（支持关键词与隐藏 `:comment` 心跳）
+fn filter_stream_frames<'a>(
+    frames: &'a [Frame],
+    query: &str,
+    hide_comments: bool,
+) -> Vec<(usize, &'a Frame)> {
+    let q = query.trim().to_lowercase();
+    frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !hide_comments || f.kind != "comment")
+        .filter(|(_, f)| {
+            q.is_empty()
+                || f.data.to_lowercase().contains(&q)
+                || f.kind.to_lowercase().contains(&q)
+                || f.event
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(&q))
+                || f.id
+                    .as_deref()
+                    .is_some_and(|id| id.to_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+/// 计算第 `ix` 帧相对前一帧的增量毫秒（`+Δms`）
+fn frame_delta_ms(frames: &[Frame], ix: usize) -> u64 {
+    if ix == 0 {
+        return 0;
+    }
+    let cur = frames.get(ix).map(|f| f.at_ms).unwrap_or(0);
+    let prev = frames.get(ix - 1).map(|f| f.at_ms).unwrap_or(0);
+    cur.saturating_sub(prev)
+}
+
+/// 顶部状态条的 HTTP 流式摘要文本
+fn stream_meta_text(
+    summary: &StreamSummary,
+    elapsed_ms: u64,
+    size: Option<u64>,
+    live: bool,
+) -> String {
+    let mut parts = vec![
+        format!("TTFB {} ms", summary.ttfb_ms),
+        if live {
+            format!("接收中 {elapsed_ms} ms")
+        } else {
+            format!("总耗时 {elapsed_ms} ms")
+        },
+        format!("{} 事件", summary.event_count),
+    ];
+    if let Some(sz) = size {
+        parts.push(human_size(sz));
+    }
+    if !live {
+        parts.push(summary.stop_reason.as_str().to_string());
+    }
+    parts.join(" · ")
+}
+
+/// 判定单帧数据是否为可展开格式化的 JSON 对象/数组
+fn pretty_frame_json(data: &str) -> Option<String> {
+    let trimmed = data.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .filter(|v| v.is_object() || v.is_array())
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+}
+
+/// 拼接预览文本：填写临时路径时动态重拼（不改用例），否则展示汇总里的 `concat_text`
+fn resolve_concat_preview(
+    frames: &[Frame],
+    summary: Option<&StreamSummary>,
+    custom_path: &str,
+) -> String {
+    let custom = custom_path.trim();
+    if !custom.is_empty() {
+        return concat_frames(frames, Some(custom));
+    }
+    if let Some(s) = summary {
+        return s.concat_text.clone();
+    }
+    concat_frames(frames, None)
 }
 
 fn human_size(n: u64) -> String {
@@ -1887,7 +2484,22 @@ fn dirs_download() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::path_and_query;
+    use super::{
+        filter_stream_frames, frame_delta_ms, path_and_query, pretty_frame_json,
+        resolve_concat_preview, stream_meta_text,
+    };
+    use codebaby_core::engine::{Frame, StopReason, StreamFormat, StreamSummary};
+
+    fn make_frame(kind: &str, event: Option<&str>, data: &str, at_ms: u64) -> Frame {
+        Frame {
+            sent: false,
+            kind: kind.into(),
+            data: data.into(),
+            event: event.map(String::from),
+            id: None,
+            at_ms,
+        }
+    }
 
     #[test]
     fn path_and_query_strips_scheme_and_host() {
@@ -1899,6 +2511,102 @@ mod tests {
         assert_eq!(
             path_and_query("/already/relative?x=1"),
             "/already/relative?x=1"
+        );
+    }
+
+    #[test]
+    fn filter_stream_frames_handles_query_and_hide_comments() {
+        let frames = vec![
+            make_frame("comment", None, "keepalive", 10),
+            make_frame("sse", Some("delta"), r#"{"text":"你好"}"#, 30),
+            make_frame("sse", Some("done"), "[DONE]", 80),
+        ];
+
+        let all = filter_stream_frames(&frames, "", false);
+        assert_eq!(all.len(), 3);
+
+        let no_hb = filter_stream_frames(&frames, "", true);
+        assert_eq!(no_hb.len(), 2);
+        assert_eq!(no_hb[0].0, 1);
+        assert_eq!(no_hb[1].0, 2);
+
+        let by_data = filter_stream_frames(&frames, "你好", true);
+        assert_eq!(by_data.len(), 1);
+        assert_eq!(by_data[0].0, 1);
+
+        let by_event = filter_stream_frames(&frames, "DONE", true);
+        assert_eq!(by_event.len(), 1);
+        assert_eq!(by_event[0].0, 2);
+    }
+
+    #[test]
+    fn frame_delta_ms_computes_incremental_gap() {
+        let frames = vec![
+            make_frame("sse", None, "a", 120),
+            make_frame("sse", None, "b", 185),
+            make_frame("sse", None, "c", 180),
+        ];
+        assert_eq!(frame_delta_ms(&frames, 0), 0);
+        assert_eq!(frame_delta_ms(&frames, 1), 65);
+        assert_eq!(frame_delta_ms(&frames, 2), 0);
+    }
+
+    #[test]
+    fn stream_meta_text_formats_live_and_finished_states() {
+        let summary = StreamSummary {
+            format: StreamFormat::Sse,
+            ttfb_ms: 42,
+            event_count: 5,
+            stop_reason: StopReason::Until,
+            concat_text: "hello".into(),
+            concat_truncated: false,
+        };
+        let live_text = stream_meta_text(&summary, 350, Some(2048), true);
+        assert!(live_text.contains("TTFB 42 ms"), "{live_text}");
+        assert!(live_text.contains("350 ms"), "{live_text}");
+        assert!(live_text.contains("5 事件"), "{live_text}");
+        assert!(live_text.contains("2.0 KB"), "{live_text}");
+        assert!(!live_text.contains("until"), "{live_text}");
+
+        let done_text = stream_meta_text(&summary, 520, Some(2048), false);
+        assert!(done_text.contains("TTFB 42 ms"), "{done_text}");
+        assert!(done_text.contains("520 ms"), "{done_text}");
+        assert!(done_text.contains("5 事件"), "{done_text}");
+        assert!(done_text.contains("2.0 KB"), "{done_text}");
+        assert!(done_text.contains("until"), "{done_text}");
+    }
+
+    #[test]
+    fn pretty_frame_json_detects_json_and_ignores_plain_text() {
+        let formatted = pretty_frame_json(r#"{"a":1,"b":[true]}"#).expect("valid JSON");
+        assert!(formatted.contains('\n'));
+        assert!(formatted.contains("\"a\": 1"));
+        assert!(pretty_frame_json("[DONE]").is_none());
+        assert!(pretty_frame_json("plain text").is_none());
+    }
+
+    #[test]
+    fn resolve_concat_preview_uses_summary_or_custom_path() {
+        let frames = vec![
+            make_frame("comment", None, "ping", 5),
+            make_frame("sse", None, r#"{"delta":{"content":"Hel"}}"#, 10),
+            make_frame("sse", None, r#"{"delta":{"content":"lo"}}"#, 20),
+        ];
+        let summary = StreamSummary {
+            format: StreamFormat::Sse,
+            ttfb_ms: 10,
+            event_count: 2,
+            stop_reason: StopReason::Eof,
+            concat_text: "from-summary".into(),
+            concat_truncated: false,
+        };
+        assert_eq!(
+            resolve_concat_preview(&frames, Some(&summary), ""),
+            "from-summary"
+        );
+        assert_eq!(
+            resolve_concat_preview(&frames, Some(&summary), "delta.content"),
+            "Hello"
         );
     }
 }

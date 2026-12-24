@@ -1942,4 +1942,79 @@ mod tests {
         bad.ws.steps[2].content = "soon".into();
         assert!(bad.to_doc(&base).unwrap_err().contains("第 3 步"));
     }
+
+    /// HTTP 流式字段（request.stream 对象与 false、expect.stream）在修改共享字段后原样保留（R-d3bd）
+    #[test]
+    fn http_stream_fields_preserved_across_edits() {
+        let base_obj = json!({
+            "name": "流式对话",
+            "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/v1/chat/completions",
+                "timeoutMs": 30000,
+                "stream": {
+                    "format": "sse",
+                    "idleTimeoutMs": 5000,
+                    "maxEvents": 50,
+                    "until": "[DONE]",
+                    "concat": "choices[0].delta.content"
+                }
+            },
+            "expect": {
+                "status": 200,
+                "stream": {
+                    "ttfbMs": { "lte": 1500 },
+                    "events": { "gte": 2 },
+                    "stopReason": "until",
+                    "concat": { "contains": "你好" },
+                    "items": {
+                        "[-1].data": "[DONE]"
+                    }
+                }
+            }
+        });
+        let mut f = CaseForm::from_doc(&base_obj);
+        f.name = "流式对话-已编辑".into();
+        f.timeout = "60000".into();
+        f.retry = "2".into();
+        f.insecure = true;
+        f.follow_redirects = true;
+        f.status = "200, 201".into();
+        let out = f.to_doc(&base_obj).unwrap();
+        assert_eq!(out["request"]["stream"], base_obj["request"]["stream"]);
+        assert_eq!(out["expect"]["stream"], base_obj["expect"]["stream"]);
+        assert_eq!(out["name"], "流式对话-已编辑");
+        assert_eq!(out["request"]["timeoutMs"], 60000);
+        assert_eq!(out["request"]["retry"], 2);
+        assert_eq!(out["request"]["insecure"], true);
+        assert_eq!(out["request"]["followRedirects"], true);
+        assert_eq!(out["expect"]["status"], json!([200, 201]));
+
+        // request.stream: false 同样在修改共享字段及清空 status 后保留
+        let base_false = json!({
+            "name": "禁用自动流式",
+            "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/sse-raw",
+                "stream": false
+            },
+            "expect": {
+                "status": 200,
+                "stream": {
+                    "stopReason": "eof"
+                }
+            }
+        });
+        let mut f2 = CaseForm::from_doc(&base_false);
+        f2.name = "禁用自动流式-改名".into();
+        f2.timeout = "10000".into();
+        f2.retry = "1".into();
+        f2.insecure = true;
+        f2.follow_redirects = true;
+        f2.status = String::new();
+        let out2 = f2.to_doc(&base_false).unwrap();
+        assert_eq!(out2["request"]["stream"], json!(false));
+        assert_eq!(out2["expect"]["stream"], base_false["expect"]["stream"]);
+        assert!(out2["expect"].get("status").is_none());
+    }
 }

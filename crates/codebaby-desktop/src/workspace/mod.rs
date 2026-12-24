@@ -1408,6 +1408,17 @@ impl Workspace {
                     }
                 }
             }
+            // HTTP 流式响应：响应头到达或 50ms 批刷更新响应面板
+            RunStateEvent::LiveStream { file, send } => {
+                let follow = self.editor.read(cx).rel() == Some(file.as_str())
+                    || (!*send && self.selected_row.is_none());
+                if follow {
+                    if let Some(live) = self.run.read(cx).live_stream().cloned() {
+                        self.response
+                            .update(cx, |p, cx| p.show_live_stream(&live, window, cx));
+                    }
+                }
+            }
             // 批量运行里一个用例结束：面板还停在它的「进行中」就换成最终结论
             RunStateEvent::CaseFinished { file } => {
                 if self.response.read(cx).is_live_for(file) {
