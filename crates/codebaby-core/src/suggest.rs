@@ -473,8 +473,14 @@ mod tests {
         let exp_lines = stream_expect_snippets(&summary, &frames);
         let cap_lines = stream_capture_snippets(&summary, &frames);
         assert!(exp_lines.len() >= 4, "{exp_lines:?}");
-        assert!(cap_lines.iter().any(|l| l.contains("stream:concat")), "{cap_lines:?}");
-        assert!(cap_lines.iter().any(|l| l.contains("stream:[-1].id")), "{cap_lines:?}");
+        assert!(
+            cap_lines.iter().any(|l| l.contains("stream:concat")),
+            "{cap_lines:?}"
+        );
+        assert!(
+            cap_lines.iter().any(|l| l.contains("stream:[-1].id")),
+            "{cap_lines:?}"
+        );
 
         let exp_json = format!(r#"{{"stream": {{{}}}}}"#, exp_lines.join(", "));
         let cap_json = format!(r#"{{{}}}"#, cap_lines.join(", "));
@@ -496,7 +502,10 @@ mod tests {
         }
         let captured = crate::expect::capture(&cap_map, &actual);
         assert!(captured.failures.is_empty(), "{:?}", captured.failures);
-        assert!(captured.vars.iter().any(|(_, v)| v.to_render() == "Hello World"));
+        assert!(captured
+            .vars
+            .iter()
+            .any(|(_, v)| v.to_render() == "Hello World"));
         assert!(captured.vars.iter().any(|(_, v)| v.to_render() == "evt-2"));
     }
 }

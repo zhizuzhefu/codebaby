@@ -998,7 +998,9 @@ fn print_stream_suggestions(
     }
     let cap_lines = codebaby_core::suggest::stream_capture_snippets(summary, frames);
     if !cap_lines.is_empty() {
-        println!("{dim}── 建议捕获：粘贴进 \"capture\": {{ … }}，后续用例用 {{{{名称}}}} 引用{reset}");
+        println!(
+            "{dim}── 建议捕获：粘贴进 \"capture\": {{ … }}，后续用例用 {{{{名称}}}} 引用{reset}"
+        );
         for l in &cap_lines {
             println!("  {l},");
         }
@@ -1095,7 +1097,11 @@ fn cmd_send(
                     st.concat_started = false;
                     st.concat_ended_with_newline = false;
                     let mut out = std::io::stdout().lock();
-                    let code_color = if *status >= 400 { "\x1b[31m" } else { "\x1b[32m" };
+                    let code_color = if *status >= 400 {
+                        "\x1b[31m"
+                    } else {
+                        "\x1b[32m"
+                    };
                     let _ = writeln!(
                         out,
                         "\x1b[2m──\x1b[0m 状态 {code_color}\x1b[1m{status}\x1b[0m \x1b[2m· TTFB {ttfb_ms}ms · stream:{format}\x1b[0m"

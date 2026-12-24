@@ -66,9 +66,7 @@ where
 
 fn cli_cmd(cwd: &std::path::Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_remove("NO_COLOR");
+    cmd.args(args).current_dir(cwd).env_remove("NO_COLOR");
     cmd
 }
 
@@ -83,7 +81,13 @@ fn raw_and_stream_view_conflict_and_reject_invalid_view() {
     );
     let out = cli_cmd(
         dir.path(),
-        &["send", "collections/01-a.json", "--raw", "--stream-view", "events"],
+        &[
+            "send",
+            "collections/01-a.json",
+            "--raw",
+            "--stream-view",
+            "events",
+        ],
     )
     .output()
     .unwrap();
@@ -91,7 +95,9 @@ fn raw_and_stream_view_conflict_and_reject_invalid_view() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("unexpected argument"), "{err}");
     assert!(
-        err.contains("cannot be used with") && err.contains("--raw") && err.contains("--stream-view"),
+        err.contains("cannot be used with")
+            && err.contains("--raw")
+            && err.contains("--stream-view"),
         "{err}"
     );
 
@@ -189,7 +195,8 @@ fn send_streams_incrementally_before_process_exit() {
 #[test]
 fn send_stream_views_and_defaults() {
     let port = spawn_stream_server(|mut s, _| {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
         let _ = s.write_all(head.as_bytes());
         let _ = s.write_all(b":keepalive\n\n");
         let _ = s.write_all(b"event: delta\nid: 1\ndata: {\"text\":\"Hello \"}\n\n");
@@ -218,21 +225,38 @@ fn send_stream_views_and_defaults() {
         .unwrap();
     assert!(out.status.success());
     let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
-    assert!(text.contains("Hello World"), "默认应按 concat 拼接:\n{text}");
-    assert!(!text.contains("keepalive"), "concat 视图应跳过心跳:\n{text}");
+    assert!(
+        text.contains("Hello World"),
+        "默认应按 concat 拼接:\n{text}"
+    );
+    assert!(
+        !text.contains("keepalive"),
+        "concat 视图应跳过心跳:\n{text}"
+    );
     assert!(text.contains("── 流结束：eof · 2 事件 · TTFB "), "{text}");
 
     // 2. 显式 --stream-view events 覆盖默认 concat
     let out = cli_cmd(
         dir.path(),
-        &["send", "collections/01-concat.json", "--stream-view", "events"],
+        &[
+            "send",
+            "collections/01-concat.json",
+            "--stream-view",
+            "events",
+        ],
     )
     .output()
     .unwrap();
     assert!(out.status.success());
     let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
-    assert!(text.contains("[delta]") && text.contains(r#"{"text":"Hello "}"#), "{text}");
-    assert!(text.contains("[comment]") && text.contains("keepalive"), "{text}");
+    assert!(
+        text.contains("[delta]") && text.contains(r#"{"text":"Hello "}"#),
+        "{text}"
+    );
+    assert!(
+        text.contains("[comment]") && text.contains("keepalive"),
+        "{text}"
+    );
 
     // 3. 默认 events（无 concat）
     let out = cli_cmd(dir.path(), &["send", "collections/02-events.json"])
@@ -240,12 +264,20 @@ fn send_stream_views_and_defaults() {
         .unwrap();
     assert!(out.status.success());
     let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
-    assert!(text.contains("[delta]") && text.contains(r#"{"text":"World"}"#), "{text}");
+    assert!(
+        text.contains("[delta]") && text.contains(r#"{"text":"World"}"#),
+        "{text}"
+    );
 
     // 4. --stream-view concat（无 concat 路径时直接拼接整段 data）
     let out = cli_cmd(
         dir.path(),
-        &["send", "collections/02-events.json", "--stream-view", "concat"],
+        &[
+            "send",
+            "collections/02-events.json",
+            "--stream-view",
+            "concat",
+        ],
     )
     .output()
     .unwrap();
@@ -326,7 +358,8 @@ fn non_stream_json_and_401_sse_fallback_have_no_stream_footer() {
 #[test]
 fn send_suggest_outputs_stream_expect_and_capture() {
     let port = spawn_stream_server(|mut s, _| {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
         let _ = s.write_all(head.as_bytes());
         let _ = s.write_all(b"event: delta\nid: evt-1\ndata: {\"delta\":\"Hi \"}\n\n");
         let _ = s.write_all(b"event: delta\nid: evt-2\ndata: {\"delta\":\"there\"}\n\n");
@@ -352,9 +385,15 @@ fn send_suggest_outputs_stream_expect_and_capture() {
     assert!(text.contains(r#""stopReason": "eof""#), "{text}");
     assert!(text.contains(r#""events": 2"#), "{text}");
     assert!(text.contains(r#""ttfbMs""#), "{text}");
-    assert!(text.contains(r#""concat": {"contains": "Hi there"}"#), "{text}");
+    assert!(
+        text.contains(r#""concat": {"contains": "Hi there"}"#),
+        "{text}"
+    );
     assert!(text.contains(r#""streamText": "stream:concat""#), "{text}");
-    assert!(text.contains(r#""lastEventId": "stream:[-1].id""#), "{text}");
+    assert!(
+        text.contains(r#""lastEventId": "stream:[-1].id""#),
+        "{text}"
+    );
 }
 
 #[test]
@@ -397,7 +436,12 @@ fn json_stream_redacts_while_send_interactive_keeps_non_secret_fields() {
     // 1. --json-stream：同时打码 secret: 变量、Set-Cookie 与 JSON "token" 字段（R-214a 肯定 + 否定双断言）
     let out = cli_cmd(
         dir.path(),
-        &["run", "collections/01-sec.json", "--json-stream", "--no-history"],
+        &[
+            "run",
+            "collections/01-sec.json",
+            "--json-stream",
+            "--no-history",
+        ],
     )
     .output()
     .unwrap();
@@ -405,7 +449,10 @@ fn json_stream_redacts_while_send_interactive_keeps_non_secret_fields() {
     let stream_out = String::from_utf8_lossy(&out.stdout);
     assert!(stream_out.contains("streamStarted"), "{stream_out}");
     assert!(stream_out.contains("streamFrame"), "{stream_out}");
-    assert!(stream_out.contains("****"), "肯定断言：应出现脱敏标记:\n{stream_out}");
+    assert!(
+        stream_out.contains("****"),
+        "肯定断言：应出现脱敏标记:\n{stream_out}"
+    );
     assert!(
         !stream_out.contains(field_token),
         "否定断言：--json-stream 不应泄露 JSON token:\n{stream_out}"
@@ -443,7 +490,8 @@ fn json_stream_redacts_while_send_interactive_keeps_non_secret_fields() {
 #[test]
 fn send_sigint_gracefully_stops_stream_saves_body_and_prints_suggest() {
     let port = spawn_stream_server(|mut s, _| {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
         let _ = s.write_all(head.as_bytes());
         let _ = s.flush();
         for i in 1..=100 {
@@ -533,7 +581,8 @@ fn send_sigint_gracefully_stops_stream_saves_body_and_prints_suggest() {
 #[test]
 fn send_preserves_sig_ign_for_sigint() {
     let port = spawn_stream_server(|mut s, _| {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
         let _ = s.write_all(head.as_bytes());
         let _ = s.write_all(b"data: part-1\n\n");
         let _ = s.flush();

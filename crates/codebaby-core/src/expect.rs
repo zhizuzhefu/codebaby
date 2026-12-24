@@ -159,6 +159,16 @@ pub fn event_array(frames: &[crate::engine::Frame]) -> Value {
 
 /// 求值全部声明式断言（exitCode → stdout → stderr → 状态码 → 响应头 → 响应体，按书写顺序）
 pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOutcome> {
+    evaluate_with_redact(expect, actual, vars, &|s| s.to_string())
+}
+
+/// 求值全部声明式断言，并在生成截断展示文本（`actual` / `detail`）前先调用 `redact` 脱敏（R-acec）
+pub fn evaluate_with_redact(
+    expect: &Expect,
+    actual: &Actual<'_>,
+    vars: &Vars,
+    redact: &dyn Fn(&str) -> String,
+) -> Vec<TestOutcome> {
     let mut out = vec![];
     if let Some(st) = &expect.exit_code {
         if actual.protocol == Protocol::Exec {
@@ -263,20 +273,30 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
                 let loose = from_text_var(raw, vars);
                 let got = Value::String(summary.concat_text.clone());
                 let expr = format!("stream.concat {}", describe(&want));
-                let detail = check(Some(&got), &want, loose).err();
+                // R-acec：断言匹配在原文上进行，但失败展示文本 actual/detail 必须先脱敏再截断
+                let redacted_concat = redact(&summary.concat_text);
+                let detail = check(Some(&got), &want, loose).err().map(|d| {
+                    let raw_shown = show(&got);
+                    let red_shown = show(&Value::String(redacted_concat.clone()));
+                    d.replace(&raw_shown, &red_shown)
+                });
                 out.push(with_actual(
                     outcome(expr, detail),
-                    Some(clip(&summary.concat_text, 120)),
+                    Some(clip(&redacted_concat, 120)),
                 ));
             }
             if !se.items.is_empty() {
                 let root = event_array(actual.frames);
+                let redacted_root = redact_json_strings(&root, redact);
                 for (path, raw) in &se.items {
                     let want = render(raw, vars);
                     let loose = from_text_var(raw, vars);
                     let expr = format!("stream.items{} {}", display_path(path), describe(&want));
                     let detail = check_path(&root, path, &want, loose).err();
-                    out.push(with_actual(outcome(expr, detail), actual_at(&root, path)));
+                    out.push(with_actual(
+                        outcome(expr, detail),
+                        actual_at(&redacted_root, path),
+                    ));
                 }
             }
         } else {
@@ -400,10 +420,8 @@ pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
         let expr = format!("capture {name} ← {from}");
         if let Some(sub) = from.strip_prefix("stream:") {
             if actual.protocol != Protocol::Http {
-                res.failures.push(outcome(
-                    expr,
-                    Some("stream: 来源只能用在 HTTP 用例".into()),
-                ));
+                res.failures
+                    .push(outcome(expr, Some("stream: 来源只能用在 HTTP 用例".into())));
                 continue;
             }
             let Some(summary) = actual.stream else {
@@ -1164,6 +1182,21 @@ fn clip(s: &str, max: usize) -> String {
         return s.to_string();
     }
     format!("{}…", s.chars().take(max).collect::<String>())
+}
+
+fn redact_json_strings(v: &Value, redact: &dyn Fn(&str) -> String) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact(s)),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|x| redact_json_strings(x, redact)).collect())
+        }
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), redact_json_strings(x, redact)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn outcome(expr: String, detail: Option<String>) -> TestOutcome {

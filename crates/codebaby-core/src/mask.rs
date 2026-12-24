@@ -714,9 +714,9 @@ fn mask_body_check(t: &mut TestReport) {
             *a = MASK.to_string();
         }
     }
-    // 实际值是对象 / 数组时，里面的敏感字段照常打码
+    // 实际值是对象 / 数组 / 转义串（如 body.$ 原始 SSE）时，里面的敏感字段照常打码
     for s in t.actual.iter_mut().chain(t.detail.iter_mut()) {
-        *s = mask_json_fields(s);
+        *s = mask_fields_in_detail(s);
     }
 }
 
@@ -724,7 +724,7 @@ fn detail_json_str_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     regex(
         &RE,
-        r#"(?:(实际 |期望 )"((?:[^"\\]|\\.)*?\\?)…([，；]|$)|"((?:[^"\\]|\\.)*)")"#,
+        r#"(?:(^|实际 |期望 )"((?:[^"\\]|\\.)*?\\?)…([，；]|$)|"((?:[^"\\]|\\.)*)")"#,
     )
 }
 
@@ -760,7 +760,7 @@ fn mask_fields_in_detail(detail: &str) -> String {
         .replace_all(detail, |c: &Captures| {
             if let (Some(prefix), Some(raw), Some(sep)) = (c.get(1), c.get(2), c.get(3)) {
                 let inner = unescape_partial_json_str(raw.as_str());
-                let masked = mask_fields_in_text(&inner, false);
+                let masked = mask_stream_text(&inner);
                 if masked == inner {
                     return c[0].to_string();
                 }
@@ -774,7 +774,7 @@ fn mask_fields_in_detail(detail: &str) -> String {
                 let Ok(inner) = serde_json::from_str::<String>(&c[0]) else {
                     return c[0].to_string();
                 };
-                let masked = mask_fields_in_text(&inner, false);
+                let masked = mask_stream_text(&inner);
                 if masked == inner {
                     c[0].to_string()
                 } else {
@@ -830,7 +830,7 @@ fn mask_stream_assert_check(t: &mut TestReport) {
         }
     }
     if let Some(a) = &mut t.actual {
-        *a = mask_stream_text(a);
+        *a = mask_fields_in_detail(&mask_stream_text(a));
     }
     if let Some(d) = &mut t.detail {
         *d = mask_fields_in_detail(d);
@@ -2102,7 +2102,9 @@ mod tests {
         assert_eq!(headers[0].1, "Bearer ****");
         assert_eq!(headers[1].1, "sid=****; HttpOnly");
         assert_eq!(headers[2].1, "text/event-stream");
-        assert!(!headers.iter().any(|(_, v)| v.contains(SECRET_TOK) || v.contains(SECRET_PW)));
+        assert!(!headers
+            .iter()
+            .any(|(_, v)| v.contains(SECRET_TOK) || v.contains(SECRET_PW)));
 
         let ev_frame = RunEvent::StreamFrame {
             file: "a.json".into(),
@@ -2146,7 +2148,10 @@ mod tests {
 
         // 2. CaseReport / mask_for_export: 真实非空 SSE resp.body、非 JSON 起始帧、带前缀 concat_text、frames event/id、stream.* 断言
         let mut c = case("stream");
-        c.request = Some(request(&[("Authorization", &format!("Bearer {TOKEN}"))], ""));
+        c.request = Some(request(
+            &[("Authorization", &format!("Bearer {TOKEN}"))],
+            "",
+        ));
         let raw_sse_body = format!(
             "event: delta\ndata: {{\"token\":\"{SECRET_TOK}\",\"password\":\"{SECRET_PW}\"}}\n\ndata: [DONE]\n\n"
         );
@@ -2193,6 +2198,32 @@ mod tests {
                     "期望包含 \"x\"，实际 \"{{\\\"password\\\":\\\"{SECRET_PW}\\\",\\\"pad\\\":\\\"{pad}…"
                 )),
                 actual: Some(format!(r#"{{"password":"{SECRET_PW}","pad":"{pad}…"#)),
+            },
+            TestReport {
+                expr: "stream.concat contains \"y\"".into(),
+                pass: false,
+                detail: Some(format!(
+                    "期望包含 \"y\"，实际 \"prefix {{\\\"password\\\":\\\"{SECRET_PW}\\\",\\\"pad\\\":\\\"{pad}…"
+                )),
+                actual: Some(format!(r#"prefix {{"password":"{SECRET_PW}","pad":"{pad}…"#)),
+            },
+            TestReport {
+                expr: "stream.items[-1].data = \"ok\"".into(),
+                pass: false,
+                detail: Some(format!(
+                    "期望 \"ok\"，实际 \"prefix {{\\\"token\\\":\\\"{SECRET_TOK}\\\"}}\""
+                )),
+                actual: Some(format!(r#""prefix {{\"token\":\"{SECRET_TOK}\"}}""#)),
+            },
+            TestReport {
+                expr: "body.$ contains \"z\"".into(),
+                pass: false,
+                detail: Some(format!(
+                    "期望包含 \"z\"，实际 \"event: delta\\ndata: {{\\\"token\\\":\\\"{SECRET_TOK}\\\"}}…\""
+                )),
+                actual: Some(format!(
+                    r#""event: delta\ndata: {{\"token\":\"{SECRET_TOK}\"}}…"#
+                )),
             },
         ];
         let out = mask_for_export(&report(vec![c]));
@@ -2248,6 +2279,30 @@ mod tests {
         let d1 = r.tests[1].detail.as_deref().unwrap();
         assert!(d1.contains(r#"\"password\":\"****\""#), "{d1}");
         assert!(!d1.contains(SECRET_PW), "{d1}");
+
+        // R-214a: 带非 JSON 前缀的 stream.concat 截断 detail 与 actual
+        let a2 = r.tests[2].actual.as_deref().unwrap();
+        assert!(a2.contains(r#""password":"****""#), "{a2}");
+        assert!(!a2.contains(SECRET_PW), "{a2}");
+        let d2 = r.tests[2].detail.as_deref().unwrap();
+        assert!(d2.contains(r#"\"password\":\"****\""#), "{d2}");
+        assert!(!d2.contains(SECRET_PW), "{d2}");
+
+        // R-214a: 带非 JSON 前缀的 stream.items 完整转义 detail 与 actual
+        let a3 = r.tests[3].actual.as_deref().unwrap();
+        assert!(a3.contains(r#"\"token\":\"****\""#), "{a3}");
+        assert!(!a3.contains(SECRET_TOK), "{a3}");
+        let d3 = r.tests[3].detail.as_deref().unwrap();
+        assert!(d3.contains(r#"\"token\":\"****\""#), "{d3}");
+        assert!(!d3.contains(SECRET_TOK), "{d3}");
+
+        // R-214a: body.$ 原始 SSE 文本的 detail 与 actual
+        let a4 = r.tests[4].actual.as_deref().unwrap();
+        assert!(a4.contains(r#"\"token\":\"****\""#), "{a4}");
+        assert!(!a4.contains(SECRET_TOK), "{a4}");
+        let d4 = r.tests[4].detail.as_deref().unwrap();
+        assert!(d4.contains(r#"\"token\":\"****\""#), "{d4}");
+        assert!(!d4.contains(SECRET_TOK), "{d4}");
 
         // 幂等性
         let out2 = mask_for_export(&out);

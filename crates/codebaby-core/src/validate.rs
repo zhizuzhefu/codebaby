@@ -2689,10 +2689,7 @@ mod tests {
         let r = check_case(
             r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"ttfbMs":{"ltee":100}}}}"#,
         );
-        assert!(
-            r.iter().any(|m| m.starts_with("expect-matcher:")),
-            "{r:?}"
-        );
+        assert!(r.iter().any(|m| m.starts_with("expect-matcher:")), "{r:?}");
         let r = check_case(
             r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"items":{"[0]..data":"x"}}}}"#,
         );
@@ -2700,10 +2697,7 @@ mod tests {
         let r = check_case(
             r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"items":{"[0].data":{"containz":"x"}}}}}"#,
         );
-        assert!(
-            r.iter().any(|m| m.starts_with("expect-matcher:")),
-            "{r:?}"
-        );
+        assert!(r.iter().any(|m| m.starts_with("expect-matcher:")), "{r:?}");
 
         // guide ref 包含 request.stream 与 expect.stream
         let ref_doc = crate::guide::topic("ref").expect("ref 主题");

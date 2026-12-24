@@ -48,13 +48,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
     }
     // expect 内部：exitCode → stdout → stderr（exec 用例）→ status → headers → body → stream（body 内按书写顺序，不重排）
     const EXPECT_ORDER: [&str; 7] = [
-        "exitCode",
-        "stdout",
-        "stderr",
-        "status",
-        "headers",
-        "body",
-        "stream",
+        "exitCode", "stdout", "stderr", "status", "headers", "body", "stream",
     ];
     if let Some(exp) = out.get_mut("expect").and_then(|e| e.as_object_mut()) {
         let mut ordered = serde_json::Map::new();

@@ -1086,7 +1086,12 @@ impl Runner {
         if !expect.is_empty() {
             let mut with_runtime = env_vars.clone();
             with_runtime.push_layer(self.runtime_vars.clone());
-            outcomes.extend(crate::expect::evaluate(&expect, &actual, &with_runtime));
+            outcomes.extend(crate::expect::evaluate_with_redact(
+                &expect,
+                &actual,
+                &with_runtime,
+                &|s| self.redact_str(s),
+            ));
         }
         if !case.tests.is_empty() {
             let env_now = env_vars.env_snapshot();
@@ -1308,50 +1313,49 @@ impl Runner {
 
         // ---- 执行 ----
         let rel = dc.rel.clone();
-        let resp: Response = match self.transport.execute_streaming(
-            &req,
-            opts.cancel.as_ref(),
-            &|ev| match ev {
-                crate::engine::StreamCallbackEvent::Started {
-                    status,
-                    format,
-                    ttfb_ms,
-                    headers,
-                } => {
-                    let headers = headers
-                        .iter()
-                        .map(|(k, v)| (k.clone(), self.redact_str(v)))
-                        .collect();
-                    self.emit(RunEvent::StreamStarted {
-                        file: rel.clone(),
-                        status: *status,
-                        format: *format,
-                        ttfb_ms: *ttfb_ms,
+        let resp: Response =
+            match self
+                .transport
+                .execute_streaming(&req, opts.cancel.as_ref(), &|ev| match ev {
+                    crate::engine::StreamCallbackEvent::Started {
+                        status,
+                        format,
+                        ttfb_ms,
                         headers,
-                    });
+                    } => {
+                        let headers = headers
+                            .iter()
+                            .map(|(k, v)| (k.clone(), self.redact_str(v)))
+                            .collect();
+                        self.emit(RunEvent::StreamStarted {
+                            file: rel.clone(),
+                            status: *status,
+                            format: *format,
+                            ttfb_ms: *ttfb_ms,
+                            headers,
+                        });
+                    }
+                    crate::engine::StreamCallbackEvent::Frame(f) => {
+                        let frame = crate::engine::Frame {
+                            sent: f.sent,
+                            kind: f.kind.clone(),
+                            data: self.redact_str(&f.data),
+                            event: f.event.as_ref().map(|s| self.redact_str(s)),
+                            id: f.id.as_ref().map(|s| self.redact_str(s)),
+                            at_ms: f.at_ms,
+                        };
+                        self.emit(RunEvent::StreamFrame {
+                            file: rel.clone(),
+                            frame,
+                        });
+                    }
+                }) {
+                Ok(r) => r,
+                Err(e) => {
+                    result.error = Some(format!("{e:#}"));
+                    return None;
                 }
-                crate::engine::StreamCallbackEvent::Frame(f) => {
-                    let frame = crate::engine::Frame {
-                        sent: f.sent,
-                        kind: f.kind.clone(),
-                        data: self.redact_str(&f.data),
-                        event: f.event.as_ref().map(|s| self.redact_str(s)),
-                        id: f.id.as_ref().map(|s| self.redact_str(s)),
-                        at_ms: f.at_ms,
-                    };
-                    self.emit(RunEvent::StreamFrame {
-                        file: rel.clone(),
-                        frame,
-                    });
-                }
-            },
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                result.error = Some(format!("{e:#}"));
-                return None;
-            }
-        };
+            };
         result.status = resp.status;
         result.duration_ms = resp.time_ms;
         if self.ctx.project.cookies && resp.status > 0 {
@@ -2824,7 +2828,10 @@ mod session_tests {
         assert_eq!(snap.status, 200);
         assert!(snap.stream.is_none());
         let out = serde_json::to_value(&snap).unwrap();
-        assert!(out.get("stream").is_none(), "非流式快照不应序列化 stream 键");
+        assert!(
+            out.get("stream").is_none(),
+            "非流式快照不应序列化 stream 键"
+        );
     }
 
     #[test]
@@ -3024,7 +3031,11 @@ mod session_tests {
         assert!(r1.passed(), "01 应通过: {:?} {:?}", r1.error, r1.tests);
         let snap1 = r1.response_snapshot.as_ref().unwrap();
         // R-acec + R-214a: frame 500 字符截断边界
-        assert!(snap1.frames[0].data.contains("****"), "{}", snap1.frames[0].data);
+        assert!(
+            snap1.frames[0].data.contains("****"),
+            "{}",
+            snap1.frames[0].data
+        );
         assert!(!snap1.frames[0].data.contains(SECRET));
         assert!(!snap1.frames[0].data.contains(SECRET_HALF));
         assert_eq!(snap1.frames[0].id.as_deref(), Some("id-****"));
@@ -3100,10 +3111,103 @@ mod session_tests {
             Some(crate::engine::StopReason::IdleTimeout)
         );
 
-        // 验证 05: idleTimeoutMs 写了 expect.stream.stopReason → 通过
+        // 验证 05: idleTimeoutMs 写了 expect.stream.stopReason → 交由 expect.stream 求值并通过
         let r5 = &results[4];
-        assert!(r5.error.is_none(), "05 写了 stopReason 不应报错: {:?}", r5.error);
+        assert!(
+            r5.error.is_none(),
+            "05 写了 stopReason 不应报错: {:?}",
+            r5.error
+        );
         assert!(r5.passed(), "05 应通过: {:?}", r5.tests);
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn stream_concat_redacts_secret_before_120_char_clip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        const SECRET: &str = "secret-concat-boundary-9876543210-tail";
+        const SECRET_HALF: &str = "secret-concat-boundary";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            // 105 个 'a' + SECRET（38 字符）+ 20 个 'z'，使 SECRET 恰好跨越第 120 字符截断边界
+            let payload = format!("{}{SECRET}{}", "a".repeat(105), "z".repeat(20));
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let _ = s.write_all(format!("data: {payload}\n\n").as_bytes());
+            let _ = s.flush();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("envs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("collections/stream")).unwrap();
+        std::fs::write(dir.path().join("codebaby.json"), r#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.path().join("envs/dev.json"),
+            serde_json::json!({
+                "vars": {
+                    "base": format!("http://{addr}"),
+                    "apiSecret": {"value": SECRET, "secret": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("collections/stream/01-clip.json"),
+            serde_json::json!({
+                "name": "concat-clip-redaction",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse",
+                    "headers": { "X-Key": "{{apiSecret}}" }
+                },
+                "expect": {
+                    "status": 200,
+                    "stream": {
+                        "concat": { "contains": "never-matches-needle" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = load_project_ctx(dir.path(), "dev").unwrap();
+        let mut runner = Runner::new(ctx);
+        let cases = discover::discover(&[dir.path().join("collections/stream")]).unwrap();
+        let results = runner.run(&cases, &RunOptions::default(), |_| {}).unwrap();
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+        assert!(!r.passed(), "concat 断言应失败以验证失败展示文本");
+        let t = r
+            .tests
+            .iter()
+            .find(|t| t.expr.starts_with("stream.concat "))
+            .expect("应有 stream.concat 断言");
+        let actual = t.actual.as_deref().expect("应有 actual");
+        let detail = t.detail.as_deref().expect("应有 detail");
+        // R-214a + R-acec：肯定出现 ****，否定不含完整密值也不含截断前半截
+        assert!(actual.contains("****"), "actual 应含 ****：{actual}");
+        assert!(!actual.contains(SECRET), "actual 不应含完整密值：{actual}");
+        assert!(
+            !actual.contains(SECRET_HALF),
+            "actual 不应泄露跨 120 边界前半截：{actual}"
+        );
+        assert!(detail.contains("****"), "detail 应含 ****：{detail}");
+        assert!(!detail.contains(SECRET), "detail 不应含完整密值：{detail}");
+        assert!(
+            !detail.contains(SECRET_HALF),
+            "detail 不应泄露跨 120 边界前半截：{detail}"
+        );
 
         let _ = server.join();
     }
