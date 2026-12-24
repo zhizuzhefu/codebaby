@@ -3211,4 +3211,116 @@ mod session_tests {
 
         let _ = server.join();
     }
+
+    #[test]
+    fn stream_items_redacts_secret_before_120_char_clip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        const SECRET: &str = "secret-items-boundary-9876543210-tail";
+        const SECRET_HALF: &str = "secret-items-boundary";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let long_val = format!("{}{SECRET}{}", "a".repeat(105), "z".repeat(20));
+            let json_frame = serde_json::json!({ "msg": long_val }).to_string();
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let _ = s.write_all(format!("data: {json_frame}\n\ndata: {long_val}\n\n").as_bytes());
+            let _ = s.flush();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("envs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("collections/stream")).unwrap();
+        std::fs::write(dir.path().join("codebaby.json"), r#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.path().join("envs/dev.json"),
+            serde_json::json!({
+                "vars": {
+                    "base": format!("http://{addr}"),
+                    "apiSecret": {"value": SECRET, "secret": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("collections/stream/01-items-clip.json"),
+            serde_json::json!({
+                "name": "items-clip-redaction",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse",
+                    "headers": { "X-Key": "{{apiSecret}}" }
+                },
+                "expect": {
+                    "status": 200,
+                    "stream": {
+                        "items": {
+                            "[0].data.msg": { "contains": "never-matches" },
+                            "[-1].data": { "contains": "never-matches" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = load_project_ctx(dir.path(), "dev").unwrap();
+        let mut runner = Runner::new(ctx);
+        let cases = discover::discover(&[dir.path().join("collections/stream")]).unwrap();
+        let results = runner.run(&cases, &RunOptions::default(), |_| {}).unwrap();
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+        assert!(!r.passed(), "items 断言应失败以验证失败展示文本");
+        let item_tests: Vec<_> = r
+            .tests
+            .iter()
+            .filter(|t| t.expr.starts_with("stream.items"))
+            .collect();
+        assert_eq!(item_tests.len(), 2);
+        for t in item_tests {
+            let actual = t.actual.as_deref().expect("应有 actual");
+            let detail = t.detail.as_deref().expect("应有 detail");
+            assert!(
+                actual.contains("****"),
+                "{} actual 应含 ****：{actual}",
+                t.expr
+            );
+            assert!(
+                !actual.contains(SECRET),
+                "{} actual 不应含完整密值：{actual}",
+                t.expr
+            );
+            assert!(
+                !actual.contains(SECRET_HALF),
+                "{} actual 不应泄露跨 120 边界前半截：{actual}",
+                t.expr
+            );
+            assert!(
+                detail.contains("****"),
+                "{} detail 应含 ****：{detail}",
+                t.expr
+            );
+            assert!(
+                !detail.contains(SECRET),
+                "{} detail 不应含完整密值：{detail}",
+                t.expr
+            );
+            assert!(
+                !detail.contains(SECRET_HALF),
+                "{} detail 不应泄露跨 120 边界前半截：{detail}",
+                t.expr
+            );
+        }
+
+        let _ = server.join();
+    }
 }

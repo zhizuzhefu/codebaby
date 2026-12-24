@@ -292,7 +292,8 @@ pub fn evaluate_with_redact(
                     let want = render(raw, vars);
                     let loose = from_text_var(raw, vars);
                     let expr = format!("stream.items{} {}", display_path(path), describe(&want));
-                    let detail = check_path(&root, path, &want, loose).err();
+                    let detail =
+                        check_path_with_display(&root, &redacted_root, path, &want, loose).err();
                     out.push(with_actual(
                         outcome(expr, detail),
                         actual_at(&redacted_root, path),
@@ -773,9 +774,27 @@ fn select<'a>(root: &'a Value, path: &str) -> Result<Selection<'a>, String> {
 }
 
 fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(), String> {
+    check_path_with_display(root, root, path, want, loose)
+}
+
+/// 断言真假判定基于真实未脱敏的 `root`，失败展示文本中的实际值改用已脱敏的 `display_root`（R-acec）
+fn check_path_with_display(
+    root: &Value,
+    display_root: &Value,
+    path: &str,
+    want: &Value,
+    loose: bool,
+) -> Result<(), String> {
     let sel = select(root, path)?;
+    let disp_sel = select(display_root, path)?;
+    let swap_shown = |err: String, raw: Option<&Value>, disp: Option<&Value>| match (raw, disp) {
+        (Some(r), Some(d)) if r != d => err.replace(&show(r), &show(d)),
+        _ => err,
+    };
     if !sel.wildcard {
-        return check(sel.items.first().and_then(|(_, v)| *v), want, loose);
+        let raw_v = sel.items.first().and_then(|(_, v)| *v);
+        let disp_v = disp_sel.items.first().and_then(|(_, v)| *v);
+        return check(raw_v, want, loose).map_err(|e| swap_shown(e, raw_v, disp_v));
     }
     // values：比较收集到的整列（按顺序）；同一对象里的其他运算符仍逐个元素检查
     if let Some(expected) = want
@@ -784,13 +803,29 @@ fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(),
         .and_then(|m| m.get("values"))
     {
         let got: Vec<Option<&Value>> = sel.items.iter().map(|(_, v)| *v).collect();
-        values_eq(&got, expected)?;
+        let disp_got: Vec<Option<&Value>> = disp_sel.items.iter().map(|(_, v)| *v).collect();
+        values_eq(&got, expected).map_err(|e| {
+            let format_list = |items: &[Option<&Value>]| {
+                clip(
+                    &items
+                        .iter()
+                        .map(|g| {
+                            g.map(|v| v.to_string())
+                                .unwrap_or_else(|| "（缺失）".into())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    160,
+                )
+            };
+            e.replace(&format_list(&got), &format_list(&disp_got))
+        })?;
         let mut rest = want.as_object().cloned().unwrap_or_default();
         rest.remove("values");
         if rest.is_empty() {
             return Ok(());
         }
-        return check_path(root, path, &Value::Object(rest), loose);
+        return check_path_with_display(root, display_root, path, &Value::Object(rest), loose);
     }
     // [*]：每个元素都要满足；一个都没有视为失败（除非期望不存在）
     if sel.items.is_empty() {
@@ -799,8 +834,9 @@ fn check_path(root: &Value, path: &str, want: &Value, loose: bool) -> Result<(),
             false => Err(format!("没有匹配 {} 的元素（数组为空）", trim_root(path))),
         };
     }
-    for (at, v) in &sel.items {
+    for ((at, v), (_, dv)) in sel.items.iter().zip(disp_sel.items.iter()) {
         if let Err(e) = check(*v, want, loose) {
+            let e = swap_shown(e, *v, *dv);
             return Err(format!(
                 "{}：{e}（共 {} 个）",
                 at.trim_start_matches('.'),
