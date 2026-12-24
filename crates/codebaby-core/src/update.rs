@@ -398,7 +398,11 @@ mod tests {
         assert!(exe_in_app_bundle(Path::new(
             "/Applications/codebaby.app/Contents/MacOS/codebaby"
         )));
-        assert!(!exe_in_app_bundle(Path::new("/usr/local/bin/codebaby")));
+        let dir = tempfile::tempdir().unwrap();
+        let standalone = dir.path().join("bin/codebaby");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, b"").unwrap();
+        assert!(!exe_in_app_bundle(&standalone));
     }
 
     #[cfg(unix)]
