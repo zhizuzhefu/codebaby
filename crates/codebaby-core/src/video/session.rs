@@ -2582,6 +2582,7 @@ mod tests {
                 environment: vec![],
                 artifacts: vec![],
             }),
+            stream: None,
         });
         r
     }
@@ -2631,6 +2632,7 @@ mod tests {
             protocol: Protocol::Http,
             frames: vec![],
             evidence: None,
+            stream: None,
         });
         let mut ex = CaseResult::placeholder("collections/ex/a.json", "脚本", None);
         ex.protocol = Protocol::Exec;

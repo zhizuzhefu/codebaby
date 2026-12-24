@@ -487,7 +487,14 @@ fn replace_in_case(c: &mut CaseReport, secrets: &[String]) {
         r(&mut resp.body);
         r(&mut resp.stderr);
         resp.headers.iter_mut().for_each(|(_, v)| r(v));
-        resp.frames.iter_mut().for_each(|f| r(&mut f.data));
+        for f in &mut resp.frames {
+            r(&mut f.data);
+            f.event.iter_mut().for_each(r);
+            f.id.iter_mut().for_each(r);
+        }
+        if let Some(st) = &mut resp.stream {
+            r(&mut st.concat_text);
+        }
     }
     for t in &mut c.tests {
         r(&mut t.expr);
@@ -792,6 +799,38 @@ fn mask_stream_check(t: &mut TestReport) {
     }
 }
 
+/// `stream.*` 断言：敏感叶路径打码，同时对 actual 与 detail（含截断 JSON 转义串）按字段名打码
+fn mask_stream_assert_check(t: &mut TestReport) {
+    if !t.expr.starts_with("stream.") {
+        return;
+    }
+    if let Some(rest) = t.expr.strip_prefix("stream.items") {
+        let path = rest.split(' ').next().unwrap_or_default();
+        let last = path.rsplit('.').next().unwrap_or_default();
+        let last = last.split('[').next().unwrap_or_default();
+        let keep = |a: &str| a == ABSENT || a == "null" || a == "\"\"";
+        if !last.is_empty() && is_sensitive_field(last) {
+            if let Some(a) = t.actual.as_mut().filter(|a| !keep(a)) {
+                if let Some(d) = &mut t.detail {
+                    let shown = format!("实际 {a}");
+                    *d = if d.contains(&shown) {
+                        d.replace(&shown, &format!("实际 {MASK}"))
+                    } else {
+                        d.replace(a.as_str(), MASK)
+                    };
+                }
+                *a = MASK.to_string();
+            }
+        }
+    }
+    if let Some(a) = &mut t.actual {
+        *a = mask_json_fields(&mask_fields_in_text(a, false));
+    }
+    if let Some(d) = &mut t.detail {
+        *d = mask_fields_in_detail(d);
+    }
+}
+
 /// 单个用例的字段名打码（导出层的后半段；`--json-stream` 的 caseFinished 也用它）。
 /// 只做字段名打码，凭据的基础层打码由调用方保证已经做过
 pub fn mask_case_fields(c: &mut CaseReport) {
@@ -827,10 +866,14 @@ pub fn mask_case_fields(c: &mut CaseReport) {
         for f in &mut resp.frames {
             f.data = mask_fields_in_text(&f.data, false);
         }
+        if let Some(st) = &mut resp.stream {
+            st.concat_text = mask_fields_in_text(&st.concat_text, false);
+        }
     }
     for t in &mut c.tests {
         mask_body_check(t);
         mask_stream_check(t);
+        mask_stream_assert_check(t);
     }
     c.logs.iter_mut().for_each(|l| *l = mask_fields_in_log(l));
 }
@@ -857,6 +900,33 @@ pub fn mask_event_fields(ev: &RunEvent) -> Option<RunEvent> {
             file: file.clone(),
             line: mask_fields_in_log(line),
         }),
+        RunEvent::StreamStarted {
+            file,
+            status,
+            format,
+            ttfb_ms,
+            headers,
+        } => {
+            let headers = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), mask_header_value(k, v).0))
+                .collect();
+            Some(RunEvent::StreamStarted {
+                file: file.clone(),
+                status: *status,
+                format: *format,
+                ttfb_ms: *ttfb_ms,
+                headers,
+            })
+        }
+        RunEvent::StreamFrame { file, frame } => {
+            let mut frame = frame.clone();
+            frame.data = mask_fields_in_text(&frame.data, false);
+            Some(RunEvent::StreamFrame {
+                file: file.clone(),
+                frame,
+            })
+        }
         _ => None,
     }
 }
@@ -999,6 +1069,7 @@ mod tests {
             protocol: Default::default(),
             frames: vec![],
             evidence: None,
+            stream: None,
         }
     }
 
@@ -1989,6 +2060,126 @@ mod tests {
         assert_eq!(
             m.text("env-tok-0123456789 lit-pass-0123456789"),
             "**** ****"
+        );
+    }
+
+    #[test]
+    fn stream_redaction_events_concat_asserts_and_idempotency() {
+        const SECRET_TOK: &str = "st-0123456789abcdef";
+        const SECRET_PW: &str = "pw-fedcba9876543210";
+
+        // 1. RunEvent::StreamStarted / StreamFrame 脱敏
+        let ev_started = RunEvent::StreamStarted {
+            file: "a.json".into(),
+            status: 200,
+            format: crate::engine::StreamFormat::Sse,
+            ttfb_ms: 10,
+            headers: vec![
+                ("Authorization".into(), format!("Bearer {SECRET_TOK}")),
+                ("Set-Cookie".into(), format!("sid={SECRET_PW}; HttpOnly")),
+                ("Content-Type".into(), "text/event-stream".into()),
+            ],
+        };
+        let masked_started = mask_event_fields(&ev_started).expect("StreamStarted 应返回打码副本");
+        let RunEvent::StreamStarted { headers, .. } = masked_started else {
+            panic!("应为 StreamStarted");
+        };
+        assert_eq!(headers[0].1, "Bearer ****");
+        assert_eq!(headers[1].1, "sid=****; HttpOnly");
+        assert_eq!(headers[2].1, "text/event-stream");
+        assert!(!headers.iter().any(|(_, v)| v.contains(SECRET_TOK) || v.contains(SECRET_PW)));
+
+        let ev_frame = RunEvent::StreamFrame {
+            file: "a.json".into(),
+            frame: crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: format!(r#"{{"token":"{SECRET_TOK}","msg":"hi"}}"#),
+                event: Some("delta".into()),
+                id: Some("1".into()),
+                at_ms: 15,
+            },
+        };
+        let masked_frame = mask_event_fields(&ev_frame).expect("StreamFrame 应返回打码副本");
+        let RunEvent::StreamFrame { frame, .. } = masked_frame else {
+            panic!("应为 StreamFrame");
+        };
+        assert!(frame.data.contains(r#""token":"****""#), "{}", frame.data);
+        assert!(!frame.data.contains(SECRET_TOK), "{}", frame.data);
+
+        // 2. CaseReport / mask_for_export: concat_text、frames event/id、stream.* 断言（含截断 JSON 转义串）
+        let mut c = case("stream");
+        c.request = Some(request(&[("Authorization", &format!("Bearer {TOKEN}"))], ""));
+        let mut resp = response(&[("Content-Type", "text/event-stream")], "");
+        resp.frames = vec![crate::engine::Frame {
+            sent: false,
+            kind: "sse".into(),
+            data: format!(r#"{{"token":"{SECRET_TOK}","echo":"{TOKEN}"}}"#),
+            event: Some(format!("ev-{TOKEN}")),
+            id: Some(format!("id-{TOKEN}")),
+            at_ms: 10,
+        }];
+        resp.stream = Some(crate::engine::StreamSummary {
+            format: crate::engine::StreamFormat::Sse,
+            ttfb_ms: 8,
+            event_count: 1,
+            stop_reason: crate::engine::StopReason::Eof,
+            concat_text: format!(r#"{{"password":"{SECRET_PW}","echo":"{TOKEN}"}}"#),
+            concat_truncated: false,
+        });
+        c.response = Some(resp);
+        let pad = "a".repeat(80);
+        c.tests = vec![
+            TestReport {
+                expr: "stream.items[-1].data.token = \"ok\"".into(),
+                pass: false,
+                detail: Some(format!("期望 \"ok\"，实际 \"{SECRET_TOK}\"")),
+                actual: Some(format!("\"{SECRET_TOK}\"")),
+            },
+            TestReport {
+                expr: "stream.concat contains \"x\"".into(),
+                pass: false,
+                detail: Some(format!(
+                    "期望包含 \"x\"，实际 \"{{\\\"password\\\":\\\"{SECRET_PW}\\\",\\\"pad\\\":\\\"{pad}…"
+                )),
+                actual: Some(format!(r#"{{"password":"{SECRET_PW}","pad":"{pad}…"#)),
+            },
+        ];
+        let out = mask_for_export(&report(vec![c]));
+        let r = &out.results[0];
+        let resp = r.response.as_ref().unwrap();
+        // R-214a: 肯定 + 否定断言
+        assert!(resp.frames[0].data.contains("****"));
+        assert!(!resp.frames[0].data.contains(SECRET_TOK));
+        assert!(!resp.frames[0].data.contains(TOKEN));
+        assert_eq!(resp.frames[0].event.as_deref(), Some("ev-****"));
+        assert_eq!(resp.frames[0].id.as_deref(), Some("id-****"));
+
+        let st = resp.stream.as_ref().unwrap();
+        assert!(st.concat_text.contains(r#""password":"****""#), "{}", st.concat_text);
+        assert!(st.concat_text.contains(r#""echo":"****""#), "{}", st.concat_text);
+        assert!(!st.concat_text.contains(SECRET_PW));
+        assert!(!st.concat_text.contains(TOKEN));
+
+        // stream.items[-1].data.token 断言
+        assert_eq!(r.tests[0].actual.as_deref(), Some("****"));
+        let d0 = r.tests[0].detail.as_deref().unwrap();
+        assert!(d0.contains("实际 ****"), "{d0}");
+        assert!(!d0.contains(SECRET_TOK), "{d0}");
+
+        // stream.concat 截断转义 JSON 断言
+        let a1 = r.tests[1].actual.as_deref().unwrap();
+        assert!(a1.contains(r#""password":"****""#), "{a1}");
+        assert!(!a1.contains(SECRET_PW), "{a1}");
+        let d1 = r.tests[1].detail.as_deref().unwrap();
+        assert!(d1.contains(r#"\"password\":\"****\""#), "{d1}");
+        assert!(!d1.contains(SECRET_PW), "{d1}");
+
+        // 幂等性
+        let out2 = mask_for_export(&out);
+        assert_eq!(
+            serde_json::to_value(&out2).unwrap(),
+            serde_json::to_value(&out).unwrap()
         );
     }
 }

@@ -888,6 +888,7 @@ mod tests {
             protocol: Protocol::Exec,
             frames: vec![],
             evidence: None,
+            stream: None,
         });
         assert_eq!(CaseReport::from_result(&ok, false).status_text, "0");
         let mut bad = ok.clone();
@@ -914,6 +915,7 @@ mod tests {
             protocol: Default::default(),
             frames: vec![],
             evidence: None,
+            stream: None,
         });
         let mut me = CaseResult::placeholder("collections/api/02-me.json", "查询", None);
         me.request = Some(RequestSnapshot {

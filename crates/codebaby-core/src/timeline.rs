@@ -299,6 +299,7 @@ mod tests {
                 environment: vec![],
                 artifacts: vec![],
             }),
+            stream: None,
         });
         c
     }

@@ -1599,6 +1599,8 @@ mod tests {
                             body,
                             stderr: "",
                             protocol: crate::config::Protocol::Http,
+                            frames: &[],
+                            stream: None,
                         },
                         &vars,
                     )

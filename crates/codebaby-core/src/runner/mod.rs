@@ -12,7 +12,7 @@ use crate::config::{
     WsAction,
 };
 use crate::cookies::CookieJar;
-use crate::engine::{CurlTransport, FormPart, PartValue, ResolvedRequest, Response, Transport};
+use crate::engine::{CurlTransport, FormPart, PartValue, ResolvedRequest, Response};
 use crate::script::{QuickJsHost, ReqData, RespData, ScriptHost, TestOutcome};
 use crate::vars::{VarVal, Vars};
 use anyhow::Result;
@@ -100,6 +100,9 @@ pub struct ResponseSnapshot {
     /// 界面用例的证据：每一步的记录与截图（截图文件在证据目录里）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::engine::ui::UiEvidence>,
+    /// HTTP 流式响应汇总（非流式省略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<crate::engine::StreamSummary>,
 }
 
 /// 状态文字：HTTP / WebSocket 显示数字，gRPC 显示状态名，界面用例执行完为「完成」（Web 有页面状态码时显示数字）；没有响应为 -
@@ -1038,6 +1041,8 @@ impl Runner {
             body: &resp_data.body,
             stderr: &resp_data.stderr,
             protocol,
+            frames: &resp_data.frames,
+            stream: resp_data.stream.as_ref(),
         };
         // ---- capture：声明式捕获，先于 post 脚本（脚本里可直接用捕获到的变量）----
         let mut outcomes: Vec<TestOutcome> = step_outcomes;
@@ -1161,6 +1166,11 @@ impl Runner {
         let query: Vec<(String, String)> = enabled_kv(&spec.query)
             .map(|(k, v)| (vars.render(k), vars.render(v)))
             .collect();
+        let stream_disabled = spec.stream.as_ref().is_some_and(|s| s.is_disabled());
+        let stream_opts = spec
+            .stream
+            .as_ref()
+            .and_then(|s| s.to_options(|t| vars.render(t)));
         let mut req = ResolvedRequest {
             method: spec.method.clone(),
             url: append_query(&vars.render(&spec.url), &query),
@@ -1172,8 +1182,8 @@ impl Runner {
             insecure: spec.insecure.unwrap_or(false),
             follow_redirects: spec.follow_redirects.unwrap_or(false),
             proxy: self.ctx.proxy.clone(),
-            stream: None,
-            stream_disabled: false,
+            stream: stream_opts,
+            stream_disabled,
         };
 
         // ---- pre 脚本 ----
@@ -1209,6 +1219,14 @@ impl Runner {
                     }
                 }
             }
+            if let Some(so) = &mut req.stream {
+                if let Some(u) = &mut so.until {
+                    *u = vars2.render(u);
+                }
+                if let Some(c) = &mut so.concat {
+                    *c = vars2.render(c);
+                }
+            }
         }
 
         result.url = req.url.clone();
@@ -1226,6 +1244,10 @@ impl Runner {
                     PartValue::Text(t) => t.clone(),
                     PartValue::File { path, .. } => path.to_string_lossy().into_owned(),
                 });
+            }
+            if let Some(so) = &req.stream {
+                texts.extend(so.until.iter().cloned());
+                texts.extend(so.concat.iter().cloned());
             }
             if let Some(e) = leftover_error(&texts) {
                 result.error = Some(e);
@@ -1285,7 +1307,45 @@ impl Runner {
         }
 
         // ---- 执行 ----
-        let resp: Response = match self.transport.execute(&req) {
+        let rel = dc.rel.clone();
+        let resp: Response = match self.transport.execute_streaming(
+            &req,
+            opts.cancel.as_ref(),
+            &|ev| match ev {
+                crate::engine::StreamCallbackEvent::Started {
+                    status,
+                    format,
+                    ttfb_ms,
+                    headers,
+                } => {
+                    let headers = headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), self.redact_str(v)))
+                        .collect();
+                    self.emit(RunEvent::StreamStarted {
+                        file: rel.clone(),
+                        status: *status,
+                        format: *format,
+                        ttfb_ms: *ttfb_ms,
+                        headers,
+                    });
+                }
+                crate::engine::StreamCallbackEvent::Frame(f) => {
+                    let frame = crate::engine::Frame {
+                        sent: f.sent,
+                        kind: f.kind.clone(),
+                        data: self.redact_str(&f.data),
+                        event: f.event.as_ref().map(|s| self.redact_str(s)),
+                        id: f.id.as_ref().map(|s| self.redact_str(s)),
+                        at_ms: f.at_ms,
+                    };
+                    self.emit(RunEvent::StreamFrame {
+                        file: rel.clone(),
+                        frame,
+                    });
+                }
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
                 result.error = Some(format!("{e:#}"));
@@ -1304,23 +1364,45 @@ impl Runner {
                 .store(&req.url, set_cookies, crate::history::now_ms());
         }
 
-        if let Some(e) = &resp.transport_error {
-            result.error = Some(format!("传输错误: {e}"));
-            self.redact_result(result);
-            return None;
-        }
-
         let binary = is_binary(&resp.headers, &resp.body);
-        if opts.send_mode && binary {
+        if opts.send_mode && binary && resp.stream.is_none() {
             result.raw_body = Some(std::sync::Arc::new(resp.body.clone()));
         }
-        let resp_data = RespData::http(
+        let body_text = resp.body_text();
+        let mut resp_data = RespData::http(
             resp.status,
             resp.time_ms,
             resp.size,
             resp.headers.clone(),
-            resp.body_text(),
+            body_text,
         );
+        resp_data.frames = resp.frames;
+        resp_data.stream = resp.stream;
+
+        if let Some(e) = &resp.transport_error {
+            let expects_stop_reason = case
+                .expect
+                .as_ref()
+                .and_then(|ex| ex.stream.as_ref())
+                .is_some_and(|se| se.stop_reason.is_some());
+            let is_expected_stream_timeout = expects_stop_reason
+                && resp_data.stream.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.stop_reason,
+                        crate::engine::StopReason::IdleTimeout | crate::engine::StopReason::Timeout
+                    )
+                });
+            if !is_expected_stream_timeout {
+                result.error = Some(format!("传输错误: {e}"));
+                if resp_data.stream.is_some() {
+                    self.finalize_result(result, dc, &resp_data, opts);
+                } else {
+                    self.redact_result(result);
+                }
+                return None;
+            }
+        }
+
         Some(Exchanged {
             resp: resp_data,
             outcomes: vec![],
@@ -1939,6 +2021,8 @@ impl Runner {
                                     body: &data,
                                     stderr: "",
                                     protocol: Protocol::Ws,
+                                    frames: &[],
+                                    stream: None,
                                 };
                                 let checks = crate::expect::evaluate(&expect, &actual, &v);
                                 if checks.iter().all(|c| c.pass) {
@@ -2000,6 +2084,8 @@ impl Runner {
                                     body: &data,
                                     stderr: "",
                                     protocol: Protocol::Ws,
+                                    frames: &[],
+                                    stream: None,
                                 };
                                 let captured = crate::expect::capture(&step.capture, &actual);
                                 self.runtime_vars.extend(captured.vars);
@@ -2088,42 +2174,79 @@ impl Runner {
         } else {
             SNAPSHOT_BODY_CHARS_FAILED
         };
-        let binary = is_binary(&resp_data.headers, resp_data.body.as_bytes())
-            || resp_data.body.contains('\u{FFFD}');
-        let body = if binary {
-            format!(
-                "<二进制响应 {} 字节，未保存到历史；发送该用例可预览 / 另存为>",
-                resp_data.size
+        let binary = resp_data.stream.is_none()
+            && (is_binary(&resp_data.headers, resp_data.body.as_bytes())
+                || resp_data.body.contains('\u{FFFD}'));
+        // R-acec：先脱敏再截断，避免密值被截断点劈开漏出半截
+        let (body, body_truncated) = if binary {
+            (
+                format!(
+                    "<二进制响应 {} 字节，未保存到历史；发送该用例可预览 / 另存为>",
+                    resp_data.size
+                ),
+                false,
             )
         } else {
-            resp_data.body.chars().take(limit).collect::<String>()
+            let redacted = self.redact_str(&resp_data.body);
+            let truncated = redacted.chars().count() > limit;
+            let text = if truncated {
+                redacted.chars().take(limit).collect()
+            } else {
+                redacted
+            };
+            (text, truncated)
         };
         // exec 的标准错误：与 body 同一截断上限，任一路截断都算截断
-        let stderr_truncated = resp_data.stderr.chars().count() > limit;
-        let stderr: String = resp_data.stderr.chars().take(limit).collect();
+        let redacted_stderr = self.redact_str(&resp_data.stderr);
+        let stderr_truncated = redacted_stderr.chars().count() > limit;
+        let stderr: String = if stderr_truncated {
+            redacted_stderr.chars().take(limit).collect()
+        } else {
+            redacted_stderr
+        };
+        let stream = resp_data.stream.as_ref().map(|s| {
+            let redacted = self.redact_str(&s.concat_text);
+            let truncated = s.concat_truncated || redacted.chars().count() > limit;
+            let concat_text = if redacted.chars().count() > limit {
+                redacted.chars().take(limit).collect()
+            } else {
+                redacted
+            };
+            crate::engine::StreamSummary {
+                concat_text,
+                concat_truncated: truncated,
+                ..s.clone()
+            }
+        });
         result.response_snapshot = Some(ResponseSnapshot {
             status: resp_data.status,
             headers: resp_data.headers.clone(),
-            truncated: (!binary && resp_data.body.chars().count() > limit) || stderr_truncated,
+            truncated: body_truncated || stderr_truncated,
             body,
             stderr,
             size: resp_data.size,
             duration_ms: resp_data.time_ms,
             protocol: resp_data.protocol,
-            // 时间线进历史：最多 200 条，每条 500 字符
+            // 时间线进历史：最多 200 条，先脱敏再每条截到 500 字符（R-acec）
             frames: resp_data
                 .frames
                 .iter()
                 .take(200)
                 .map(|f| {
                     let mut f = f.clone();
-                    if f.data.chars().count() > 500 {
-                        f.data = format!("{}…", f.data.chars().take(500).collect::<String>());
-                    }
+                    let data = self.redact_str(&f.data);
+                    f.data = if data.chars().count() > 500 {
+                        format!("{}…", data.chars().take(500).collect::<String>())
+                    } else {
+                        data
+                    };
+                    f.event = f.event.as_ref().map(|s| self.redact_str(s));
+                    f.id = f.id.as_ref().map(|s| self.redact_str(s));
                     f
                 })
                 .collect(),
             evidence: resp_data.evidence.clone(),
+            stream,
         });
         if let Some(dir) = &opts.output_dir {
             let file = dir.join(format!("{}.resp.json", dc.rel.trim_end_matches(".json")));
@@ -2157,6 +2280,14 @@ impl Runner {
                 .iter()
                 .map(|f| crate::engine::Frame {
                     data: crate::mask::replace_secrets(&self.redact_str(&f.data), &secrets),
+                    event: f
+                        .event
+                        .as_ref()
+                        .map(|s| crate::mask::replace_secrets(&self.redact_str(s), &secrets)),
+                    id: f
+                        .id
+                        .as_ref()
+                        .map(|s| crate::mask::replace_secrets(&self.redact_str(s), &secrets)),
                     ..f.clone()
                 })
                 .collect();
@@ -2170,6 +2301,12 @@ impl Runner {
                 "frames": frames,
                 "evidence": resp_data.evidence,
             });
+            if let Some(st) = &resp_data.stream {
+                let mut st = st.clone();
+                st.concat_text =
+                    crate::mask::replace_secrets(&self.redact_str(&st.concat_text), &secrets);
+                payload["stream"] = serde_json::to_value(st).unwrap_or(serde_json::Value::Null);
+            }
             if resp_data.protocol == Protocol::Exec {
                 payload["stderr"] = serde_json::Value::String(crate::mask::replace_secrets(
                     &self.redact_str(&resp_data.stderr),
@@ -2298,6 +2435,18 @@ impl Runner {
             for (_k, v) in &mut snap.headers {
                 *v = self.redact_str(v);
             }
+            for f in &mut snap.frames {
+                f.data = self.redact_str(&f.data);
+                if let Some(ev) = &mut f.event {
+                    *ev = self.redact_str(ev);
+                }
+                if let Some(id) = &mut f.id {
+                    *id = self.redact_str(id);
+                }
+            }
+            if let Some(st) = &mut snap.stream {
+                st.concat_text = self.redact_str(&st.concat_text);
+            }
             if let Some(ev) = &mut snap.evidence {
                 self.redact_evidence(ev);
             }
@@ -2307,6 +2456,18 @@ impl Runner {
             fr.stderr = self.redact_str(&fr.stderr);
             for (_k, v) in &mut fr.headers {
                 *v = self.redact_str(v);
+            }
+            for f in &mut fr.frames {
+                f.data = self.redact_str(&f.data);
+                if let Some(ev) = &mut f.event {
+                    *ev = self.redact_str(ev);
+                }
+                if let Some(id) = &mut f.id {
+                    *id = self.redact_str(id);
+                }
+            }
+            if let Some(st) = &mut fr.stream {
+                st.concat_text = self.redact_str(&st.concat_text);
             }
             if let Some(ev) = &mut fr.evidence {
                 self.redact_evidence(ev);
@@ -2649,5 +2810,301 @@ mod session_tests {
             redacted.contains("task=11111111111"),
             "未引用的短 secret 不得误脱敏无关业务字段：{redacted}"
         );
+    }
+
+    #[test]
+    fn response_snapshot_legacy_json_deserializes_without_stream() {
+        let old_json = r#"{
+            "status": 200,
+            "headers": [["Content-Type", "application/json"]],
+            "body": "{\"ok\":true}",
+            "duration_ms": 12
+        }"#;
+        let snap: ResponseSnapshot = serde_json::from_str(old_json).unwrap();
+        assert_eq!(snap.status, 200);
+        assert!(snap.stream.is_none());
+        let out = serde_json::to_value(&snap).unwrap();
+        assert!(out.get("stream").is_none(), "非流式快照不应序列化 stream 键");
+    }
+
+    #[test]
+    fn stream_e2e_redaction_output_capture_and_idle_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        const SECRET: &str = "sec-0123456789ABCDEF";
+        const SECRET_HALF: &str = "sec-0123";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                let Ok(mut s) = stream else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/sse-secret" {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-Secret-Echo: sec-0123456789ABCDEF\r\nConnection: close\r\n\r\n",
+                    );
+                    let pad495 = "a".repeat(495);
+                    let f1 = format!(
+                        "id: id-{SECRET}\nevent: ev-{SECRET}\ndata: {pad495}{SECRET}END1\n\n"
+                    );
+                    let _ = s.write_all(f1.as_bytes());
+                    let pad7495 = "x".repeat(7495);
+                    let f2 = format!("data: {pad7495}{SECRET}END2\n\n");
+                    let _ = s.write_all(f2.as_bytes());
+                    let _ = s.flush();
+                } else if path == "/sse-chain" {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.write_all(
+                        "id: msg-1\ndata: {\"text\":\"你好\"}\n\nid: msg-2\ndata: {\"text\":\"世界\"}\n\n"
+                            .as_bytes(),
+                    );
+                    let _ = s.flush();
+                } else if path.starts_with("/echo") {
+                    let body = serde_json::json!({ "path": path }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                } else if path == "/sse-idle" {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.write_all(b"id: first\ndata: hello\n\n");
+                    let _ = s.flush();
+                    std::thread::sleep(Duration::from_millis(2200));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(dir.path().join("envs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("collections/stream")).unwrap();
+        std::fs::write(dir.path().join("codebaby.json"), r#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.path().join("envs/dev.json"),
+            serde_json::json!({
+                "vars": {
+                    "base": format!("http://{addr}"),
+                    "apiSecret": {"value": SECRET, "secret": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 01: 跨 500/8000 截断边界脱敏 + -o 落盘
+        std::fs::write(
+            dir.path().join("collections/stream/01-secret.json"),
+            serde_json::json!({
+                "name": "secret-stream",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse-secret",
+                    "headers": { "X-Key": "{{apiSecret}}" }
+                },
+                "expect": { "status": 200, "stream": { "events": 2 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 02 + 03: expect.stream + capture 跨用例串联
+        std::fs::write(
+            dir.path().join("collections/stream/02-chain.json"),
+            serde_json::json!({
+                "name": "chain-1",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse-chain",
+                    "stream": { "concat": "text" }
+                },
+                "expect": {
+                    "status": 200,
+                    "stream": {
+                        "events": 2,
+                        "stopReason": "eof",
+                        "concat": "你好世界",
+                        "items": { "[-1].id": "msg-2" }
+                    }
+                },
+                "capture": {
+                    "lastId": "stream:[-1].id",
+                    "answer": "stream:concat"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("collections/stream/03-use.json"),
+            serde_json::json!({
+                "name": "chain-2",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/echo",
+                    "query": { "id": "{{lastId}}", "ans": "{{answer}}" }
+                },
+                "expect": {
+                    "status": 200,
+                    "body": { "path": { "contains": "id=msg-2" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 04: idleTimeoutMs 未写 expect.stream.stopReason → 报错但保留首帧
+        std::fs::write(
+            dir.path().join("collections/stream/04-idle-err.json"),
+            serde_json::json!({
+                "name": "idle-err",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse-idle",
+                    "stream": { "idleTimeoutMs": 250 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 05: idleTimeoutMs 写了 expect.stream.stopReason → 交由 expect.stream 求值并通过
+        std::fs::write(
+            dir.path().join("collections/stream/05-idle-ok.json"),
+            serde_json::json!({
+                "name": "idle-ok",
+                "request": {
+                    "method": "GET",
+                    "url": "{{base}}/sse-idle",
+                    "stream": { "idleTimeoutMs": 250 }
+                },
+                "expect": {
+                    "stream": {
+                        "stopReason": "idle_timeout",
+                        "events": 1
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = load_project_ctx(dir.path(), "dev").unwrap();
+        let mut runner = Runner::new(ctx);
+        let events: Arc<Mutex<Vec<RunEvent>>> = Arc::new(Mutex::new(vec![]));
+        let ev_clone = events.clone();
+        runner.set_hook(Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev.clone());
+        }));
+        let cases = discover::discover(&[dir.path().join("collections/stream")]).unwrap();
+        let opts = RunOptions {
+            output_dir: Some(out_dir.clone()),
+            send_mode: true,
+            ..Default::default()
+        };
+        let results = runner.run(&cases, &opts, |_| {}).unwrap();
+        assert_eq!(results.len(), 5);
+
+        // 验证 01: 实时事件脱敏 + 先脱敏再截断 + -o 落盘
+        let r1 = &results[0];
+        assert!(r1.passed(), "01 应通过: {:?} {:?}", r1.error, r1.tests);
+        let snap1 = r1.response_snapshot.as_ref().unwrap();
+        // R-acec + R-214a: frame 500 字符截断边界
+        assert!(snap1.frames[0].data.contains("****"), "{}", snap1.frames[0].data);
+        assert!(!snap1.frames[0].data.contains(SECRET));
+        assert!(!snap1.frames[0].data.contains(SECRET_HALF));
+        assert_eq!(snap1.frames[0].id.as_deref(), Some("id-****"));
+        assert_eq!(snap1.frames[0].event.as_deref(), Some("ev-****"));
+        // concat_text 8000 字符截断边界
+        let st1 = snap1.stream.as_ref().unwrap();
+        assert!(st1.concat_text.contains("****"));
+        assert!(!st1.concat_text.contains(SECRET));
+        assert!(!st1.concat_text.contains(SECRET_HALF));
+        assert!(st1.concat_truncated);
+        // body 8000 字符截断边界
+        assert!(snap1.body.contains("****"));
+        assert!(!snap1.body.contains(SECRET));
+        assert!(!snap1.body.contains(SECRET_HALF));
+
+        // 实时事件脱敏
+        let evs = events.lock().unwrap();
+        let started_01 = evs.iter().find_map(|e| match e {
+            RunEvent::StreamStarted { file, headers, .. } if file.ends_with("01-secret.json") => {
+                Some(headers.clone())
+            }
+            _ => None,
+        });
+        let started_headers = started_01.expect("应发出 StreamStarted");
+        assert!(started_headers.iter().any(|(_, v)| v.contains("****")));
+        assert!(!started_headers.iter().any(|(_, v)| v.contains(SECRET)));
+        let frames_01: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::StreamFrame { file, frame } if file.ends_with("01-secret.json") => {
+                    Some(frame.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames_01.len(), 2);
+        assert!(frames_01[0].data.contains("****"));
+        assert!(!frames_01[0].data.contains(SECRET));
+        assert_eq!(frames_01[0].id.as_deref(), Some("id-****"));
+
+        // -o 落盘
+        let resp_file = out_dir.join(format!("{}.resp.json", r1.rel.trim_end_matches(".json")));
+        let resp_text = std::fs::read_to_string(&resp_file).unwrap();
+        let resp_json: serde_json::Value = serde_json::from_str(&resp_text).unwrap();
+        assert!(resp_json.get("stream").is_some(), "落盘应含 stream 字段");
+        assert!(resp_text.contains("****"));
+        assert!(!resp_text.contains(SECRET));
+
+        // 验证 02 + 03: expect.stream 与 capture 跨用例串联
+        assert!(
+            results[1].passed(),
+            "02 应通过: {:?} {:?}",
+            results[1].error,
+            results[1].tests
+        );
+        assert!(
+            results[2].passed(),
+            "03 应通过: {:?} {:?}",
+            results[2].error,
+            results[2].tests
+        );
+
+        // 验证 04: idleTimeoutMs 未写 expect.stream.stopReason → 报错但保留首帧
+        let r4 = &results[3];
+        assert!(r4.error.is_some(), "04 未写 stopReason 应报错");
+        let snap4 = r4
+            .response_snapshot
+            .as_ref()
+            .expect("04 报错也应保留 response_snapshot");
+        assert_eq!(snap4.frames.len(), 1);
+        assert_eq!(
+            snap4.stream.as_ref().map(|s| s.stop_reason),
+            Some(crate::engine::StopReason::IdleTimeout)
+        );
+
+        // 验证 05: idleTimeoutMs 写了 expect.stream.stopReason → 通过
+        let r5 = &results[4];
+        assert!(r5.error.is_none(), "05 写了 stopReason 不应报错: {:?}", r5.error);
+        assert!(r5.passed(), "05 应通过: {:?}", r5.tests);
+
+        let _ = server.join();
     }
 }

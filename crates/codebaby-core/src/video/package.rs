@@ -1485,6 +1485,7 @@ mod tests {
             protocol: Protocol::Http,
             frames: vec![],
             evidence,
+            stream: None,
         }
     }
 

@@ -24,6 +24,32 @@ use crate::vars::{VarVal, Vars};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// HTTP 流式响应断言
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StreamExpect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concat: Option<Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub items: Map<String, Value>,
+}
+
+impl StreamExpect {
+    pub fn is_empty(&self) -> bool {
+        self.ttfb_ms.is_none()
+            && self.events.is_none()
+            && self.stop_reason.is_none()
+            && self.concat.is_none()
+            && self.items.is_empty()
+    }
+}
+
 /// 声明式断言
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +72,9 @@ pub struct Expect {
     /// 响应体路径 → 期望
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub body: Map<String, Value>,
+    /// HTTP 流式响应断言
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamExpect>,
 }
 
 impl Expect {
@@ -56,6 +85,7 @@ impl Expect {
             && self.status.is_none()
             && self.headers.is_empty()
             && self.body.is_empty()
+            && self.stream.as_ref().is_none_or(StreamExpect::is_empty)
     }
 }
 
@@ -97,6 +127,34 @@ pub struct Actual<'a> {
     pub stderr: &'a str,
     /// 决定 status 怎么读：gRPC 状态码按名字展示、可写 "NOT_FOUND"
     pub protocol: Protocol,
+    /// 流式 / 对话帧（非流式为空）
+    pub frames: &'a [crate::engine::Frame],
+    /// HTTP 流式响应汇总（非流式为 None）
+    pub stream: Option<&'a crate::engine::StreamSummary>,
+}
+
+/// 将非心跳流式帧转为标准事件数组（`expect.stream.items` 与 `capture: stream:*` 共用）
+pub fn event_array(frames: &[crate::engine::Frame]) -> Value {
+    let items: Vec<Value> = frames
+        .iter()
+        .filter(|f| f.kind != "comment")
+        .map(|f| {
+            let mut m = Map::new();
+            m.insert("kind".into(), Value::String(f.kind.clone()));
+            if let Some(ev) = &f.event {
+                m.insert("event".into(), Value::String(ev.clone()));
+            }
+            if let Some(id) = &f.id {
+                m.insert("id".into(), Value::String(id.clone()));
+            }
+            m.insert("atMs".into(), Value::from(f.at_ms));
+            let data = serde_json::from_str::<Value>(&f.data)
+                .unwrap_or_else(|_| Value::String(f.data.clone()));
+            m.insert("data".into(), data);
+            Value::Object(m)
+        })
+        .collect();
+    Value::Array(items)
 }
 
 /// 求值全部声明式断言（exitCode → stdout → stderr → 状态码 → 响应头 → 响应体，按书写顺序）
@@ -148,27 +206,85 @@ pub fn evaluate(expect: &Expect, actual: &Actual<'_>, vars: &Vars) -> Vec<TestOu
             Some(shown),
         ));
     }
-    if expect.body.is_empty() {
-        return out;
+    if !expect.body.is_empty() {
+        let parsed: Option<Value> = serde_json::from_str(actual.body).ok();
+        for (path, raw) in &expect.body {
+            let want = render(raw, vars);
+            let loose = from_text_var(raw, vars);
+            let expr = format!("body{} {}", display_path(path), describe(&want));
+            let root = match &parsed {
+                Some(v) => v.clone(),
+                None if is_root(path) => Value::String(actual.body.to_string()),
+                None => {
+                    out.push(outcome(
+                        expr,
+                        Some(format!("响应体不是 JSON：{}", clip(actual.body, 80))),
+                    ));
+                    continue;
+                }
+            };
+            let detail = check_path(&root, path, &want, loose).err();
+            out.push(with_actual(outcome(expr, detail), actual_at(&root, path)));
+        }
     }
-    let parsed: Option<Value> = serde_json::from_str(actual.body).ok();
-    for (path, raw) in &expect.body {
-        let want = render(raw, vars);
-        let loose = from_text_var(raw, vars);
-        let expr = format!("body{} {}", display_path(path), describe(&want));
-        let root = match &parsed {
-            Some(v) => v.clone(),
-            None if is_root(path) => Value::String(actual.body.to_string()),
-            None => {
-                out.push(outcome(
-                    expr,
-                    Some(format!("响应体不是 JSON：{}", clip(actual.body, 80))),
-                ));
-                continue;
+    if let Some(se) = expect.stream.as_ref().filter(|s| !s.is_empty()) {
+        if actual.protocol != Protocol::Http {
+            out.push(outcome(
+                "stream".into(),
+                Some("expect.stream 只能用在 HTTP 用例".into()),
+            ));
+        } else if let Some(summary) = actual.stream {
+            if let Some(raw) = &se.ttfb_ms {
+                let want = render(raw, vars);
+                let loose = from_text_var(raw, vars);
+                let got = Value::from(summary.ttfb_ms);
+                let expr = format!("stream.ttfbMs {}", describe(&want));
+                let detail = check(Some(&got), &want, loose).err();
+                out.push(with_actual(outcome(expr, detail), Some(show(&got))));
             }
-        };
-        let detail = check_path(&root, path, &want, loose).err();
-        out.push(with_actual(outcome(expr, detail), actual_at(&root, path)));
+            if let Some(raw) = &se.events {
+                let want = render(raw, vars);
+                let loose = from_text_var(raw, vars);
+                let got = Value::from(summary.event_count);
+                let expr = format!("stream.events {}", describe(&want));
+                let detail = check(Some(&got), &want, loose).err();
+                out.push(with_actual(outcome(expr, detail), Some(show(&got))));
+            }
+            if let Some(raw) = &se.stop_reason {
+                let want = render(raw, vars);
+                let loose = from_text_var(raw, vars);
+                let got = Value::String(summary.stop_reason.as_str().to_string());
+                let expr = format!("stream.stopReason {}", describe(&want));
+                let detail = check(Some(&got), &want, loose).err();
+                out.push(with_actual(outcome(expr, detail), Some(show(&got))));
+            }
+            if let Some(raw) = &se.concat {
+                let want = render(raw, vars);
+                let loose = from_text_var(raw, vars);
+                let got = Value::String(summary.concat_text.clone());
+                let expr = format!("stream.concat {}", describe(&want));
+                let detail = check(Some(&got), &want, loose).err();
+                out.push(with_actual(
+                    outcome(expr, detail),
+                    Some(clip(&summary.concat_text, 120)),
+                ));
+            }
+            if !se.items.is_empty() {
+                let root = event_array(actual.frames);
+                for (path, raw) in &se.items {
+                    let want = render(raw, vars);
+                    let loose = from_text_var(raw, vars);
+                    let expr = format!("stream.items{} {}", display_path(path), describe(&want));
+                    let detail = check_path(&root, path, &want, loose).err();
+                    out.push(with_actual(outcome(expr, detail), actual_at(&root, path)));
+                }
+            }
+        } else {
+            out.push(outcome(
+                "stream".into(),
+                Some("响应不是流式响应，无法校验 expect.stream".into()),
+            ));
+        }
     }
     out
 }
@@ -272,6 +388,7 @@ pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
         failures: vec![],
     };
     let parsed: Option<Value> = serde_json::from_str(actual.body).ok();
+    let mut stream_events: Option<Value> = None;
     for (name, from) in spec {
         let Some(from) = from.as_str() else {
             res.failures.push(outcome(
@@ -281,6 +398,51 @@ pub fn capture(spec: &Map<String, Value>, actual: &Actual<'_>) -> Captured {
             continue;
         };
         let expr = format!("capture {name} ← {from}");
+        if let Some(sub) = from.strip_prefix("stream:") {
+            if actual.protocol != Protocol::Http {
+                res.failures.push(outcome(
+                    expr,
+                    Some("stream: 来源只能用在 HTTP 用例".into()),
+                ));
+                continue;
+            }
+            let Some(summary) = actual.stream else {
+                res.failures.push(outcome(
+                    expr,
+                    Some("响应不是流式响应，无法从 stream: 捕获".into()),
+                ));
+                continue;
+            };
+            let path = sub.trim();
+            if path == "concat" {
+                res.vars
+                    .push((name.clone(), VarVal::Str(summary.concat_text.clone())));
+                continue;
+            }
+            if path.is_empty() {
+                res.failures.push(outcome(
+                    expr,
+                    Some("stream: 后面写 concat 或事件数组路径（如 stream:[-1].id）".into()),
+                ));
+                continue;
+            }
+            let root = stream_events.get_or_insert_with(|| event_array(actual.frames));
+            match select(root, path) {
+                Ok(sel) if sel.wildcard => res.failures.push(outcome(
+                    expr,
+                    Some("捕获路径不能包含 [*]：请写出具体下标".into()),
+                )),
+                Ok(sel) => match sel.items.first().and_then(|(_, v)| *v) {
+                    Some(v) => res.vars.push((name.clone(), to_var(v))),
+                    None => res.failures.push(outcome(
+                        expr,
+                        Some(format!("流式事件中没有 {}", trim_root(path))),
+                    )),
+                },
+                Err(e) => res.failures.push(outcome(expr, Some(e))),
+            }
+            continue;
+        }
         if let Some(what) = from.strip_prefix("exec:") {
             if actual.protocol != Protocol::Exec {
                 res.failures.push(outcome(
@@ -1117,6 +1279,15 @@ pub fn referenced_texts(expect: &Expect) -> Vec<String> {
         .chain(expect.headers.values())
         .chain(expect.body.values())
         .for_each(|v| walk(v, &mut out));
+    if let Some(se) = &expect.stream {
+        se.ttfb_ms
+            .iter()
+            .chain(se.events.iter())
+            .chain(se.stop_reason.iter())
+            .chain(se.concat.iter())
+            .chain(se.items.values())
+            .for_each(|v| walk(v, &mut out));
+    }
     out
 }
 
@@ -1270,6 +1441,8 @@ mod tests {
                 body: &body,
                 stderr: "",
                 protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
             },
             vars,
         )
@@ -1347,6 +1520,8 @@ mod tests {
                 body: "",
                 stderr: "",
                 protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
             },
             &Vars::new(),
         );
@@ -1374,6 +1549,8 @@ mod tests {
                 body: r#"{"id":1}"#,
                 stderr: "",
                 protocol: Protocol::Grpc,
+                frames: &[],
+                stream: None,
             },
             &Vars::new(),
         );
@@ -1388,6 +1565,8 @@ mod tests {
                 body: "pong",
                 stderr: "",
                 protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
             },
             &Vars::new(),
         );
@@ -1584,6 +1763,8 @@ mod tests {
                     body: "{}",
                     stderr: "",
                     protocol: Protocol::Grpc,
+                    frames: &[],
+                    stream: None,
                 },
                 &Vars::new(),
             )
@@ -1614,6 +1795,8 @@ mod tests {
                 body: "",
                 stderr: "",
                 protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
             },
             &Vars::new(),
         );
@@ -1696,6 +1879,8 @@ mod tests {
                 body: &body,
                 stderr: "",
                 protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
             },
         );
         let vars: std::collections::BTreeMap<_, _> = c.vars.into_iter().collect();
@@ -1841,6 +2026,8 @@ mod tests {
                 body: out,
                 stderr: err,
                 protocol: Protocol::Exec,
+                frames: &[],
+                stream: None,
             },
             vars,
         )
@@ -2036,6 +2223,8 @@ mod tests {
                     body: "x",
                     stderr: "x",
                     protocol: Protocol::Http,
+                    frames: &[],
+                    stream: None,
                 },
                 &Vars::new(),
             );
@@ -2075,6 +2264,8 @@ mod tests {
                 body: out,
                 stderr: err,
                 protocol: p,
+                frames: &[],
+                stream: None,
             },
         )
     }
@@ -2142,5 +2333,242 @@ mod tests {
         assert_eq!(select_value(&root, "$").unwrap(), Some(&root));
         assert!(select_value(&root, "items[*].id").is_err());
         assert!(lint_path("items[-0]").is_some());
+    }
+
+    fn sample_stream_frames() -> Vec<crate::engine::Frame> {
+        vec![
+            crate::engine::Frame {
+                sent: false,
+                kind: "comment".into(),
+                data: "keepalive".into(),
+                event: None,
+                id: None,
+                at_ms: 5,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: r#"{"content":"Hel","n":1}"#.into(),
+                event: Some("delta".into()),
+                id: Some("e-1".into()),
+                at_ms: 10,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: r#"{"content":"lo","n":2}"#.into(),
+                event: None,
+                id: Some("e-2".into()),
+                at_ms: 25,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: "[DONE]".into(),
+                event: Some("done".into()),
+                id: None,
+                at_ms: 40,
+            },
+        ]
+    }
+
+    fn sample_stream_summary() -> crate::engine::StreamSummary {
+        crate::engine::StreamSummary {
+            format: crate::engine::StreamFormat::Sse,
+            ttfb_ms: 12,
+            event_count: 3,
+            stop_reason: crate::engine::StopReason::Until,
+            concat_text: "Hello".into(),
+            concat_truncated: false,
+        }
+    }
+
+    #[test]
+    fn stream_expect_evaluates_all_fields_and_coexists_with_body() {
+        let frames = sample_stream_frames();
+        let summary = sample_stream_summary();
+        let raw_body = "event: delta\ndata: {\"content\":\"Hel\",\"n\":1}\n\ndata: [DONE]\n\n";
+        let e: Expect = serde_json::from_value(json!({
+            "body": { "$": { "contains": "[DONE]" } },
+            "stream": {
+                "ttfbMs": { "lte": 50 },
+                "events": 3,
+                "stopReason": "until",
+                "concat": { "contains": "Hello" },
+                "items": {
+                    "[0].event": "delta",
+                    "[0].data.n": 1,
+                    "[1].event": { "exists": false },
+                    "[-1].event": "done",
+                    "[-1].id": { "exists": false },
+                    "[-1].data": "[DONE]",
+                    "[-2].id": "e-2",
+                    "[-2].data.content": "lo",
+                    "[*].kind": "sse"
+                }
+            }
+        }))
+        .unwrap();
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: raw_body,
+                stderr: "",
+                protocol: Protocol::Http,
+                frames: &frames,
+                stream: Some(&summary),
+            },
+            &Vars::new(),
+        );
+        assert_eq!(out.len(), 14, "{out:?}");
+        for r in &out {
+            assert!(r.pass, "断言应通过: {} -> {:?}", r.expr, r.detail);
+        }
+        assert!(out.iter().any(|r| r.expr.starts_with("body ")));
+        assert!(out.iter().any(|r| r.expr.starts_with("stream.ttfbMs ")));
+        assert!(out.iter().any(|r| r.expr.starts_with("stream.events ")));
+        assert!(out.iter().any(|r| r.expr.starts_with("stream.stopReason ")));
+        assert!(out.iter().any(|r| r.expr.starts_with("stream.concat ")));
+        assert!(out
+            .iter()
+            .any(|r| r.expr.starts_with("stream.items[-1].data ")));
+
+        // referenced_texts 覆盖 stream 内所有字段
+        let e_vars: Expect = serde_json::from_value(json!({
+            "stream": {
+                "ttfbMs": { "lte": "{{maxTtfb}}" },
+                "concat": { "contains": "{{kw}}" },
+                "items": { "[-1].id": "{{lastId}}" }
+            }
+        }))
+        .unwrap();
+        let refs = referenced_texts(&e_vars);
+        for want in ["{{maxTtfb}}", "{{kw}}", "{{lastId}}"] {
+            assert!(refs.iter().any(|x| x == want), "{want} 不在 {refs:?}");
+        }
+    }
+
+    #[test]
+    fn stream_expect_non_stream_and_non_http_fail_clearly() {
+        let e: Expect = serde_json::from_value(json!({
+            "stream": { "events": { "gte": 1 } }
+        }))
+        .unwrap();
+        let out = evaluate(
+            &e,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: r#"{"ok":true}"#,
+                stderr: "",
+                protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
+            },
+            &Vars::new(),
+        );
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].pass);
+        assert!(
+            out[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("不是流式响应"),
+            "{:?}",
+            out[0]
+        );
+
+        let out_ws = evaluate(
+            &e,
+            &Actual {
+                status: 101,
+                headers: &[],
+                body: "",
+                stderr: "",
+                protocol: Protocol::Ws,
+                frames: &[],
+                stream: None,
+            },
+            &Vars::new(),
+        );
+        assert_eq!(out_ws.len(), 1);
+        assert!(!out_ws[0].pass);
+        assert!(out_ws[0].detail.as_deref().unwrap_or("").contains("HTTP"));
+    }
+
+    #[test]
+    fn stream_capture_concat_paths_types_and_errors() {
+        let frames = sample_stream_frames();
+        let summary = sample_stream_summary();
+        let spec: Map<String, Value> = serde_json::from_value(json!({
+            "answer": "stream:concat",
+            "secondId": "stream:[-2].id",
+            "firstN": "stream:[0].data.n",
+            "firstEvent": "stream:[0].event"
+        }))
+        .unwrap();
+        let c = capture(
+            &spec,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: "",
+                stderr: "",
+                protocol: Protocol::Http,
+                frames: &frames,
+                stream: Some(&summary),
+            },
+        );
+        assert!(c.failures.is_empty(), "{:?}", c.failures);
+        let vars: std::collections::BTreeMap<_, _> = c.vars.into_iter().collect();
+        assert_eq!(vars["answer"], VarVal::Str("Hello".into()));
+        assert_eq!(vars["secondId"], VarVal::Str("e-2".into()));
+        assert_eq!(vars["firstN"], VarVal::Num(1.0));
+        assert_eq!(vars["firstEvent"], VarVal::Str("delta".into()));
+
+        // 拒绝 [*] 通配符
+        let bad_wc: Map<String, Value> =
+            serde_json::from_value(json!({ "ids": "stream:[*].id" })).unwrap();
+        let c_wc = capture(
+            &bad_wc,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: "",
+                stderr: "",
+                protocol: Protocol::Http,
+                frames: &frames,
+                stream: Some(&summary),
+            },
+        );
+        assert_eq!(c_wc.failures.len(), 1);
+        assert!(c_wc.failures[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("[*]"));
+
+        // 非流式响应报错
+        let c_non = capture(
+            &spec,
+            &Actual {
+                status: 200,
+                headers: &[],
+                body: "{}",
+                stderr: "",
+                protocol: Protocol::Http,
+                frames: &[],
+                stream: None,
+            },
+        );
+        assert_eq!(c_non.failures.len(), 4);
+        assert!(c_non.failures[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("不是流式响应"));
     }
 }

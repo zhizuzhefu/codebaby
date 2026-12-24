@@ -169,6 +169,58 @@ pub fn exec_expect_snippets(exit: u16, stdout: &str) -> Vec<String> {
     out
 }
 
+/// HTTP 流式响应的 `expect.stream` 建议断言行
+pub fn stream_expect_snippets(
+    summary: &crate::engine::StreamSummary,
+    _frames: &[crate::engine::Frame],
+) -> Vec<String> {
+    let budget = summary.ttfb_ms.saturating_mul(2).max(1000);
+    let mut out = vec![
+        format!(
+            "\"stopReason\": {}",
+            Value::String(summary.stop_reason.as_str().to_string())
+        ),
+        format!("\"events\": {}", summary.event_count),
+        format!("\"ttfbMs\": {{\"lte\": {budget}}}"),
+    ];
+    let trimmed = summary.concat_text.trim();
+    if !trimmed.is_empty() {
+        let sample: String = trimmed
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(trimmed)
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
+        if !sample.is_empty() {
+            out.push(format!(
+                "\"concat\": {{\"contains\": {}}}",
+                Value::String(sample)
+            ));
+        }
+    }
+    out
+}
+
+/// HTTP 流式响应的 `capture` 建议行
+pub fn stream_capture_snippets(
+    _summary: &crate::engine::StreamSummary,
+    frames: &[crate::engine::Frame],
+) -> Vec<String> {
+    let mut out = vec![r#""streamText": "stream:concat""#.to_string()];
+    let last_id = frames
+        .iter()
+        .rev()
+        .find(|f| f.kind != "comment")
+        .and_then(|f| f.id.as_deref())
+        .filter(|id| !id.is_empty());
+    if last_id.is_some() {
+        out.push(r#""lastEventId": "stream:[-1].id""#.to_string());
+    }
+    out
+}
+
 /// 字段名能否写进点号路径（含 . [ ] 的键、* 与空键无法表达，跳过这个字段及其子字段）
 fn plain_key(k: &str) -> bool {
     !k.is_empty()
@@ -320,6 +372,8 @@ mod tests {
             body,
             stderr: "",
             protocol: crate::config::Protocol::Http,
+            frames: &[],
+            stream: None,
         };
         for d in [&doc, &types] {
             let e: crate::expect::Expect = serde_json::from_value(d["expect"].clone()).unwrap();
@@ -378,5 +432,71 @@ mod tests {
         );
         assert_eq!(v["capture"], json!({"id": "data.id"}));
         assert_eq!(v["post"], "vars.a = 1", "已有脚本原样保留");
+    }
+
+    #[test]
+    fn stream_suggestions_roundtrip_and_pass() {
+        let frames = vec![
+            crate::engine::Frame {
+                sent: false,
+                kind: "comment".into(),
+                data: "ping".into(),
+                event: None,
+                id: None,
+                at_ms: 5,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: r#"{"delta":"Hello "}"#.into(),
+                event: Some("delta".into()),
+                id: Some("evt-1".into()),
+                at_ms: 10,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: r#"{"delta":"World"}"#.into(),
+                event: Some("delta".into()),
+                id: Some("evt-2".into()),
+                at_ms: 20,
+            },
+        ];
+        let summary = crate::engine::StreamSummary {
+            format: crate::engine::StreamFormat::Sse,
+            ttfb_ms: 15,
+            event_count: 2,
+            stop_reason: crate::engine::StopReason::Eof,
+            concat_text: "Hello World".into(),
+            concat_truncated: false,
+        };
+        let exp_lines = stream_expect_snippets(&summary, &frames);
+        let cap_lines = stream_capture_snippets(&summary, &frames);
+        assert!(exp_lines.len() >= 4, "{exp_lines:?}");
+        assert!(cap_lines.iter().any(|l| l.contains("stream:concat")), "{cap_lines:?}");
+        assert!(cap_lines.iter().any(|l| l.contains("stream:[-1].id")), "{cap_lines:?}");
+
+        let exp_json = format!(r#"{{"stream": {{{}}}}}"#, exp_lines.join(", "));
+        let cap_json = format!(r#"{{{}}}"#, cap_lines.join(", "));
+        let expect: crate::expect::Expect = serde_json::from_str(&exp_json).unwrap();
+        let cap_map: Map<String, Value> = serde_json::from_str(&cap_json).unwrap();
+        let actual = crate::expect::Actual {
+            status: 200,
+            headers: &[],
+            body: "",
+            stderr: "",
+            protocol: crate::config::Protocol::Http,
+            frames: &frames,
+            stream: Some(&summary),
+        };
+        let outcomes = crate::expect::evaluate(&expect, &actual, &Default::default());
+        assert!(!outcomes.is_empty());
+        for o in outcomes {
+            assert!(o.pass, "{} -> {:?}", o.expr, o.detail);
+        }
+        let captured = crate::expect::capture(&cap_map, &actual);
+        assert!(captured.failures.is_empty(), "{:?}", captured.failures);
+        assert!(captured.vars.iter().any(|(_, v)| v.to_render() == "Hello World"));
+        assert!(captured.vars.iter().any(|(_, v)| v.to_render() == "evt-2"));
     }
 }
