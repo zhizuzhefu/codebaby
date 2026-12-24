@@ -799,6 +799,12 @@ fn mask_stream_check(t: &mut TestReport) {
     }
 }
 
+/// 流式文本字段名打码：SSE 原始正文（以 event:/data: 开头）、chunk 切片与带前缀 concat_text
+/// 不一定以 `{`/`[` 开头，先按常规文本打码再扫描内嵌 JSON 敏感键值（R-8a08）
+fn mask_stream_text(text: &str) -> String {
+    mask_json_fields(&mask_fields_in_text(text, false))
+}
+
 /// `stream.*` 断言：敏感叶路径打码，同时对 actual 与 detail（含截断 JSON 转义串）按字段名打码
 fn mask_stream_assert_check(t: &mut TestReport) {
     if !t.expr.starts_with("stream.") {
@@ -824,7 +830,7 @@ fn mask_stream_assert_check(t: &mut TestReport) {
         }
     }
     if let Some(a) = &mut t.actual {
-        *a = mask_json_fields(&mask_fields_in_text(a, false));
+        *a = mask_stream_text(a);
     }
     if let Some(d) = &mut t.detail {
         *d = mask_fields_in_detail(d);
@@ -861,13 +867,22 @@ pub fn mask_case_fields(c: &mut CaseReport) {
         };
     }
     if let Some(resp) = &mut c.response {
-        resp.body = mask_fields_in_text(&resp.body, false);
+        let is_stream = resp.stream.is_some();
+        resp.body = if is_stream {
+            mask_stream_text(&resp.body)
+        } else {
+            mask_fields_in_text(&resp.body, false)
+        };
         resp.stderr = mask_fields_in_text(&resp.stderr, false);
         for f in &mut resp.frames {
-            f.data = mask_fields_in_text(&f.data, false);
+            f.data = if is_stream {
+                mask_stream_text(&f.data)
+            } else {
+                mask_fields_in_text(&f.data, false)
+            };
         }
         if let Some(st) = &mut resp.stream {
-            st.concat_text = mask_fields_in_text(&st.concat_text, false);
+            st.concat_text = mask_stream_text(&st.concat_text);
         }
     }
     for t in &mut c.tests {
@@ -921,7 +936,7 @@ pub fn mask_event_fields(ev: &RunEvent) -> Option<RunEvent> {
         }
         RunEvent::StreamFrame { file, frame } => {
             let mut frame = frame.clone();
-            frame.data = mask_fields_in_text(&frame.data, false);
+            frame.data = mask_stream_text(&frame.data);
             Some(RunEvent::StreamFrame {
                 file: file.clone(),
                 frame,
@@ -2107,24 +2122,59 @@ mod tests {
         assert!(frame.data.contains(r#""token":"****""#), "{}", frame.data);
         assert!(!frame.data.contains(SECRET_TOK), "{}", frame.data);
 
-        // 2. CaseReport / mask_for_export: concat_text、frames event/id、stream.* 断言（含截断 JSON 转义串）
+        // 非 `{`/`[` 起始的 chunk 切片 StreamFrame 也必须打码（R-8a08 / R-214a）
+        let ev_chunk_frame = RunEvent::StreamFrame {
+            file: "a.json".into(),
+            frame: crate::engine::Frame {
+                sent: false,
+                kind: "chunk".into(),
+                data: format!(r#"prefix,"token":"{SECRET_TOK}","password":"{SECRET_PW}""#),
+                event: None,
+                id: None,
+                at_ms: 18,
+            },
+        };
+        let masked_chunk =
+            mask_event_fields(&ev_chunk_frame).expect("chunk StreamFrame 应返回打码副本");
+        let RunEvent::StreamFrame { frame: cf, .. } = masked_chunk else {
+            panic!("应为 StreamFrame");
+        };
+        assert!(cf.data.contains(r#""token":"****""#), "{}", cf.data);
+        assert!(cf.data.contains(r#""password":"****""#), "{}", cf.data);
+        assert!(!cf.data.contains(SECRET_TOK), "{}", cf.data);
+        assert!(!cf.data.contains(SECRET_PW), "{}", cf.data);
+
+        // 2. CaseReport / mask_for_export: 真实非空 SSE resp.body、非 JSON 起始帧、带前缀 concat_text、frames event/id、stream.* 断言
         let mut c = case("stream");
         c.request = Some(request(&[("Authorization", &format!("Bearer {TOKEN}"))], ""));
-        let mut resp = response(&[("Content-Type", "text/event-stream")], "");
-        resp.frames = vec![crate::engine::Frame {
-            sent: false,
-            kind: "sse".into(),
-            data: format!(r#"{{"token":"{SECRET_TOK}","echo":"{TOKEN}"}}"#),
-            event: Some(format!("ev-{TOKEN}")),
-            id: Some(format!("id-{TOKEN}")),
-            at_ms: 10,
-        }];
+        let raw_sse_body = format!(
+            "event: delta\ndata: {{\"token\":\"{SECRET_TOK}\",\"password\":\"{SECRET_PW}\"}}\n\ndata: [DONE]\n\n"
+        );
+        let mut resp = response(&[("Content-Type", "text/event-stream")], &raw_sse_body);
+        resp.frames = vec![
+            crate::engine::Frame {
+                sent: false,
+                kind: "sse".into(),
+                data: format!(r#"{{"token":"{SECRET_TOK}","echo":"{TOKEN}"}}"#),
+                event: Some(format!("ev-{TOKEN}")),
+                id: Some(format!("id-{TOKEN}")),
+                at_ms: 10,
+            },
+            crate::engine::Frame {
+                sent: false,
+                kind: "chunk".into(),
+                data: format!(r#"slice,"password":"{SECRET_PW}","ok":true"#),
+                event: None,
+                id: None,
+                at_ms: 12,
+            },
+        ];
         resp.stream = Some(crate::engine::StreamSummary {
             format: crate::engine::StreamFormat::Sse,
             ttfb_ms: 8,
-            event_count: 1,
+            event_count: 2,
             stop_reason: crate::engine::StopReason::Eof,
-            concat_text: format!(r#"{{"password":"{SECRET_PW}","echo":"{TOKEN}"}}"#),
+            concat_text: format!(r#"prefix {{"password":"{SECRET_PW}","echo":"{TOKEN}"}}"#),
             concat_truncated: false,
         });
         c.response = Some(resp);
@@ -2148,16 +2198,40 @@ mod tests {
         let out = mask_for_export(&report(vec![c]));
         let r = &out.results[0];
         let resp = r.response.as_ref().unwrap();
-        // R-214a: 肯定 + 否定断言
+        // R-214a: 真实 SSE 原始 resp.body（以 event:/data: 开头）肯定 + 否定双断言
+        assert!(resp.body.contains(r#""token":"****""#), "{}", resp.body);
+        assert!(resp.body.contains(r#""password":"****""#), "{}", resp.body);
+        assert!(!resp.body.contains(SECRET_TOK), "{}", resp.body);
+        assert!(!resp.body.contains(SECRET_PW), "{}", resp.body);
+
+        // frames[0] (JSON) 与 frames[1] (非 JSON 起始切片)
         assert!(resp.frames[0].data.contains("****"));
         assert!(!resp.frames[0].data.contains(SECRET_TOK));
         assert!(!resp.frames[0].data.contains(TOKEN));
         assert_eq!(resp.frames[0].event.as_deref(), Some("ev-****"));
         assert_eq!(resp.frames[0].id.as_deref(), Some("id-****"));
+        assert!(
+            resp.frames[1].data.contains(r#""password":"****""#),
+            "{}",
+            resp.frames[1].data
+        );
+        assert!(
+            !resp.frames[1].data.contains(SECRET_PW),
+            "{}",
+            resp.frames[1].data
+        );
 
         let st = resp.stream.as_ref().unwrap();
-        assert!(st.concat_text.contains(r#""password":"****""#), "{}", st.concat_text);
-        assert!(st.concat_text.contains(r#""echo":"****""#), "{}", st.concat_text);
+        assert!(
+            st.concat_text.contains(r#""password":"****""#),
+            "{}",
+            st.concat_text
+        );
+        assert!(
+            st.concat_text.contains(r#""echo":"****""#),
+            "{}",
+            st.concat_text
+        );
         assert!(!st.concat_text.contains(SECRET_PW));
         assert!(!st.concat_text.contains(TOKEN));
 
