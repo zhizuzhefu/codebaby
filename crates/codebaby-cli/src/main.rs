@@ -186,7 +186,17 @@ fn main() -> ExitCode {
             suggest,
             save_body,
             headed,
-        } => cmd_send(&case, env.as_deref(), suggest, save_body.as_deref(), headed),
+            raw,
+            stream_view,
+        } => cmd_send(
+            &case,
+            env.as_deref(),
+            suggest,
+            save_body.as_deref(),
+            headed,
+            raw,
+            stream_view,
+        ),
         Cmd::Workflow {
             action: Some(a), ..
         } => cmd_workflow_manage(a),
@@ -968,6 +978,50 @@ fn print_suggestions(status: &str, body: &str, is_bad: bool, exit_code: Option<u
     }
 }
 
+/// `send --suggest` 流式响应建议：输出可直接粘贴进 `expect.stream` 与 `capture` 的片段
+fn print_stream_suggestions(
+    status: &str,
+    summary: &codebaby_core::engine::StreamSummary,
+    frames: &[codebaby_core::engine::Frame],
+    is_bad: bool,
+) {
+    let (dim, reset) = ("\x1b[2m", "\x1b[0m");
+    if is_bad {
+        println!("\x1b[33m⚠ 当前响应为异常状态码（{status}），以下仅供查看字段路径，切勿将错误值写入 expect\x1b[0m");
+    }
+    let exp_lines = codebaby_core::suggest::stream_expect_snippets(summary, frames);
+    println!(
+        "{dim}── 建议断言：粘贴进用例的 \"expect\": {{\"status\": {status}, \"stream\": {{ … }}}}{reset}"
+    );
+    for l in &exp_lines {
+        println!("  {l},");
+    }
+    let cap_lines = codebaby_core::suggest::stream_capture_snippets(summary, frames);
+    if !cap_lines.is_empty() {
+        println!("{dim}── 建议捕获：粘贴进 \"capture\": {{ … }}，后续用例用 {{{{名称}}}} 引用{reset}");
+        for l in &cap_lines {
+            println!("  {l},");
+        }
+    }
+}
+
+/// 从用例 JSON 宽松读取 `request.stream.concat`（非空则返回）
+fn case_stream_concat(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let concat = v
+        .get("request")?
+        .get("stream")?
+        .get("concat")?
+        .as_str()?
+        .trim();
+    if concat.is_empty() {
+        None
+    } else {
+        Some(concat.to_string())
+    }
+}
+
 /// 执行用例的命令（run / workflow / verify / send）接住 Ctrl-C、SIGTERM、SIGHUP：
 /// 先取消运行（exec 命令在自己的进程组里收不到终端的 Ctrl-C，由引擎结束整个进程组），
 /// 2 秒内没收尾就直接以 128 + 信号号退出；再按一次 Ctrl-C 立即退出；启动时已被忽略的信号不接管。
@@ -987,11 +1041,24 @@ fn cmd_send(
     suggest: bool,
     save_body: Option<&str>,
     headed: bool,
+    raw: bool,
+    stream_view: Option<StreamViewArg>,
 ) -> u8 {
     let path = PathBuf::from(case);
     if !path.exists() {
         return err(format!("用例不存在 {case}"));
     }
+    let concat_path = case_stream_concat(&path);
+    let view = if raw {
+        StreamViewArg::Raw
+    } else if let Some(v) = stream_view {
+        v
+    } else if concat_path.is_some() {
+        StreamViewArg::Concat
+    } else {
+        StreamViewArg::Events
+    };
+
     let mut spec = session::send_spec(
         path,
         case,
@@ -1000,7 +1067,104 @@ fn cmd_send(
         interrupt_cancel(),
     );
     spec.opts.headed = headed;
-    let out = match session::run(&spec, None, |_, _, _| {}) {
+
+    #[derive(Default)]
+    struct LiveSendState {
+        streamed: bool,
+        event_count: usize,
+        concat_started: bool,
+        concat_ended_with_newline: bool,
+    }
+    let live_state = Arc::new(std::sync::Mutex::new(LiveSendState::default()));
+    let hook: runner::EventHook = {
+        let state = live_state.clone();
+        let concat_path = concat_path.clone();
+        Arc::new(move |ev: &runner::RunEvent| {
+            use std::io::Write;
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            match ev {
+                runner::RunEvent::StreamStarted {
+                    status,
+                    format,
+                    ttfb_ms,
+                    headers,
+                    ..
+                } => {
+                    st.streamed = true;
+                    st.event_count = 0;
+                    st.concat_started = false;
+                    st.concat_ended_with_newline = false;
+                    let mut out = std::io::stdout().lock();
+                    let code_color = if *status >= 400 { "\x1b[31m" } else { "\x1b[32m" };
+                    let _ = writeln!(
+                        out,
+                        "\x1b[2m──\x1b[0m 状态 {code_color}\x1b[1m{status}\x1b[0m \x1b[2m· TTFB {ttfb_ms}ms · stream:{format}\x1b[0m"
+                    );
+                    if !headers.is_empty() {
+                        let _ = writeln!(out, "\x1b[2m──\x1b[0m 响应头");
+                        for (k, v) in headers {
+                            let _ = writeln!(out, "  \x1b[36m{k}\x1b[0m\x1b[2m:\x1b[0m {v}");
+                        }
+                    }
+                    let _ = writeln!(out, "\x1b[2m──\x1b[0m 响应流");
+                    let _ = out.flush();
+                }
+                runner::RunEvent::StreamFrame { frame, .. } => {
+                    if frame.kind != "comment" {
+                        st.event_count += 1;
+                    }
+                    let mut out = std::io::stdout().lock();
+                    match view {
+                        StreamViewArg::Events => {
+                            let tag = match &frame.event {
+                                Some(ev) if !ev.is_empty() => format!("[{ev}]"),
+                                _ => format!("[{}]", frame.kind),
+                            };
+                            let id_part = frame
+                                .id
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|id| format!(" \x1b[2mid={id}\x1b[0m"))
+                                .unwrap_or_default();
+                            let _ = writeln!(
+                                out,
+                                "  \x1b[2m{:>6}ms\x1b[0m \x1b[36m{tag}\x1b[0m{id_part} {}",
+                                frame.at_ms, frame.data
+                            );
+                            let _ = out.flush();
+                        }
+                        StreamViewArg::Concat => {
+                            if frame.kind == "comment" {
+                                return;
+                            }
+                            if let Some(piece) = codebaby_core::engine::stream::extract_concat_piece(
+                                &frame.data,
+                                concat_path.as_deref(),
+                            ) {
+                                if !piece.is_empty() {
+                                    st.concat_started = true;
+                                    st.concat_ended_with_newline = piece.ends_with('\n');
+                                    let _ = write!(out, "{piece}");
+                                    let _ = out.flush();
+                                }
+                            }
+                        }
+                        StreamViewArg::Raw => {
+                            if frame.data.ends_with('\n') {
+                                let _ = write!(out, "{}", frame.data);
+                            } else {
+                                let _ = writeln!(out, "{}", frame.data);
+                            }
+                            let _ = out.flush();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
+    };
+
+    let out = match session::run(&spec, Some(hook), |_, _, _| {}) {
         Ok(o) => o,
         Err(e) => return err(format!("{e:#}")),
     };
@@ -1018,138 +1182,225 @@ fn cmd_send(
     let dim = "\x1b[2m";
     let bold = "\x1b[1m";
     let reset = "\x1b[0m";
-    for n in out
-        .notices
-        .iter()
-        .filter(|n| n.starts_with("先运行前置用例"))
-    {
-        println!("{dim}↪ {n}{reset}");
-    }
-    for p in out
-        .results
-        .iter()
-        .filter(|r| out.prerequisites.contains(&r.rel))
-    {
-        let mark = if p.passed() {
-            format!("{green}✔{reset}")
-        } else {
-            "\x1b[31m✘\x1b[0m".to_string()
-        };
-        println!(
-            "  {mark} {dim}{} {}{reset}{}",
-            p.status_text(),
-            p.rel,
-            p.error
-                .as_ref()
-                .map(|e| format!("  {e}"))
-                .unwrap_or_default()
-        );
-    }
-    println!("{bold}{cyan}{} {reset}{bold}{}{reset}", res.method, res.url);
-    if let Some(e) = &res.error {
-        println!("\x1b[31m✘ {e}{reset}");
-    }
-    if let Some(resp) = &res.full_response {
-        use codebaby_core::config::Protocol;
-        let code = if res.status_is_bad() {
-            "\x1b[31m"
-        } else {
-            green
-        };
-        println!(
-            "{dim}──{reset} 状态 {code}{bold}{}{reset} {dim}· {}ms · {} bytes{reset}",
-            res.status_text(),
-            resp.time_ms,
-            resp.size
-        );
-        let (head_title, body_title) = match resp.protocol {
-            Protocol::Http => ("响应头", "响应体"),
-            Protocol::Grpc => ("响应元数据", "响应消息"),
-            Protocol::Ws if resp.status != 101 => ("握手响应头", "握手响应体"),
-            Protocol::Ws => ("握手响应头", "收到的消息"),
-            Protocol::Web => ("页面响应头", "结束时的页面"),
-            Protocol::Android => ("", "结束时的界面"),
-            Protocol::Desktop => ("", "结束时的窗口"),
-            Protocol::Vnc => ("", "结束时的远端"),
-            Protocol::Exec => ("", "标准输出"),
-        };
-        // 界面用例：步骤时间线（每一步的截图）+ 运行环境 + 失败现场
-        if let Some(ev) = &resp.evidence {
-            println!("{dim}──{reset} 步骤 {dim}（截图在 {}）{reset}", ev.dir);
-            term::print_ui_steps(ev, "  ");
-            if !ev.environment.is_empty() {
+
+    let (streamed, concat_needs_newline) = {
+        let st = live_state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.streamed,
+            view == StreamViewArg::Concat && st.concat_started && !st.concat_ended_with_newline,
+        )
+    };
+    let is_streamed = streamed
+        && res
+            .full_response
+            .as_ref()
+            .and_then(|r| r.stream.as_ref())
+            .is_some();
+
+    if is_streamed {
+        if concat_needs_newline {
+            println!();
+        }
+        for n in out
+            .notices
+            .iter()
+            .filter(|n| n.starts_with("先运行前置用例"))
+        {
+            println!("{dim}↪ {n}{reset}");
+        }
+        for p in out
+            .results
+            .iter()
+            .filter(|r| out.prerequisites.contains(&r.rel))
+        {
+            let mark = if p.passed() {
+                format!("{green}✔{reset}")
+            } else {
+                "\x1b[31m✘\x1b[0m".to_string()
+            };
+            println!(
+                "  {mark} {dim}{} {}{reset}{}",
+                p.status_text(),
+                p.rel,
+                p.error
+                    .as_ref()
+                    .map(|e| format!("  {e}"))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(e) = &res.error {
+            println!("\x1b[31m✘ {e}{reset}");
+        }
+        if let Some(resp) = &res.full_response {
+            if let Some(summary) = &resp.stream {
                 println!(
-                    "{dim}── 环境 {}{reset}",
-                    ev.environment
-                        .iter()
-                        .filter(|(k, _)| k != "User-Agent")
-                        .map(|(k, v)| format!("{k} {v}"))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
+                    "{dim}── 流结束：{} · {} 事件 · TTFB {}ms · 总耗时 {}ms · {} bytes{reset}",
+                    summary.stop_reason.as_str(),
+                    summary.event_count,
+                    summary.ttfb_ms,
+                    resp.time_ms,
+                    resp.size
                 );
             }
-            for a in &ev.artifacts {
-                println!("{dim}── 失败现场 {}：{}/{}{reset}", a.label, ev.dir, a.file);
+            if let Some(file) = save_body {
+                let bytes: &[u8] = res
+                    .raw_body
+                    .as_deref()
+                    .map(|b| b.as_slice())
+                    .unwrap_or(resp.body.as_bytes());
+                match codebaby_core::fsx::write(file, bytes) {
+                    Ok(()) => println!(
+                        "{green}✔{reset} 响应体已保存 {file}（{} 字节）",
+                        bytes.len()
+                    ),
+                    Err(e) => eprintln!("\x1b[31m保存失败 {file}: {e}{reset}"),
+                }
+            }
+            if suggest {
+                if let Some(summary) = &resp.stream {
+                    print_stream_suggestions(
+                        &resp.status.to_string(),
+                        summary,
+                        &resp.frames,
+                        res.status_is_bad(),
+                    );
+                }
             }
         }
-        if !resp.headers.is_empty() && !resp.protocol.is_ui() {
-            println!("{dim}──{reset} {head_title}");
-            for (k, v) in &resp.headers {
-                println!("  {cyan}{k}{reset}{dim}:{reset} {v}");
-            }
+    } else {
+        for n in out
+            .notices
+            .iter()
+            .filter(|n| n.starts_with("先运行前置用例"))
+        {
+            println!("{dim}↪ {n}{reset}");
         }
-        // WebSocket / gRPC 流：按时间顺序的消息（→ 发出 ← 收到）
-        if resp.protocol == Protocol::Ws && !resp.frames.is_empty() {
-            println!("{dim}──{reset} 对话");
-            for f in &resp.frames {
-                let arrow = if f.sent {
-                    format!("{cyan}→{reset}")
-                } else {
-                    format!("{green}←{reset}")
-                };
-                let kind = if f.kind == "text" {
-                    String::new()
-                } else {
-                    format!("{dim}[{}]{reset} ", f.kind)
-                };
-                println!("  {arrow} {dim}{:>6}ms{reset} {kind}{}", f.at_ms, f.data);
-            }
-        }
-        println!("{dim}──{reset} {body_title}");
-        match &res.raw_body {
-            Some(raw) => println!(
-                "{dim}<二进制响应 {} 字节；用 --save-body <文件> 保存>{reset}",
-                raw.len()
-            ),
-            None => println!("{}", pretty_json_colored(&resp.body)),
-        }
-        if resp.protocol == Protocol::Exec && !resp.stderr.is_empty() {
-            println!("{dim}──{reset} 标准错误");
-            println!("{}", resp.stderr.trim_end());
-        }
-        if let Some(file) = save_body {
-            let bytes: &[u8] = res
-                .raw_body
-                .as_deref()
-                .map(|b| b.as_slice())
-                .unwrap_or(resp.body.as_bytes());
-            match codebaby_core::fsx::write(file, bytes) {
-                Ok(()) => println!(
-                    "{green}✔{reset} 响应体已保存 {file}（{} 字节）",
-                    bytes.len()
-                ),
-                Err(e) => eprintln!("\x1b[31m保存失败 {file}: {e}{reset}"),
-            }
-        }
-        if suggest {
-            let status = if resp.protocol == codebaby_core::config::Protocol::Grpc {
-                format!("\"{}\"", res.status_text())
+        for p in out
+            .results
+            .iter()
+            .filter(|r| out.prerequisites.contains(&r.rel))
+        {
+            let mark = if p.passed() {
+                format!("{green}✔{reset}")
             } else {
-                resp.status.to_string()
+                "\x1b[31m✘\x1b[0m".to_string()
             };
-            let exit_code =
-                (resp.protocol == codebaby_core::config::Protocol::Exec).then_some(resp.status);
-            print_suggestions(&status, &resp.body, res.status_is_bad(), exit_code);
+            println!(
+                "  {mark} {dim}{} {}{reset}{}",
+                p.status_text(),
+                p.rel,
+                p.error
+                    .as_ref()
+                    .map(|e| format!("  {e}"))
+                    .unwrap_or_default()
+            );
+        }
+        println!("{bold}{cyan}{} {reset}{bold}{}{reset}", res.method, res.url);
+        if let Some(e) = &res.error {
+            println!("\x1b[31m✘ {e}{reset}");
+        }
+        if let Some(resp) = &res.full_response {
+            use codebaby_core::config::Protocol;
+            let code = if res.status_is_bad() {
+                "\x1b[31m"
+            } else {
+                green
+            };
+            println!(
+                "{dim}──{reset} 状态 {code}{bold}{}{reset} {dim}· {}ms · {} bytes{reset}",
+                res.status_text(),
+                resp.time_ms,
+                resp.size
+            );
+            let (head_title, body_title) = match resp.protocol {
+                Protocol::Http => ("响应头", "响应体"),
+                Protocol::Grpc => ("响应元数据", "响应消息"),
+                Protocol::Ws if resp.status != 101 => ("握手响应头", "握手响应体"),
+                Protocol::Ws => ("握手响应头", "收到的消息"),
+                Protocol::Web => ("页面响应头", "结束时的页面"),
+                Protocol::Android => ("", "结束时的界面"),
+                Protocol::Desktop => ("", "结束时的窗口"),
+                Protocol::Vnc => ("", "结束时的远端"),
+                Protocol::Exec => ("", "标准输出"),
+            };
+            // 界面用例：步骤时间线（每一步的截图）+ 运行环境 + 失败现场
+            if let Some(ev) = &resp.evidence {
+                println!("{dim}──{reset} 步骤 {dim}（截图在 {}）{reset}", ev.dir);
+                term::print_ui_steps(ev, "  ");
+                if !ev.environment.is_empty() {
+                    println!(
+                        "{dim}── 环境 {}{reset}",
+                        ev.environment
+                            .iter()
+                            .filter(|(k, _)| k != "User-Agent")
+                            .map(|(k, v)| format!("{k} {v}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    );
+                }
+                for a in &ev.artifacts {
+                    println!("{dim}── 失败现场 {}：{}/{}{reset}", a.label, ev.dir, a.file);
+                }
+            }
+            if !resp.headers.is_empty() && !resp.protocol.is_ui() {
+                println!("{dim}──{reset} {head_title}");
+                for (k, v) in &resp.headers {
+                    println!("  {cyan}{k}{reset}{dim}:{reset} {v}");
+                }
+            }
+            // WebSocket / gRPC 流：按时间顺序的消息（→ 发出 ← 收到）
+            if resp.protocol == Protocol::Ws && !resp.frames.is_empty() {
+                println!("{dim}──{reset} 对话");
+                for f in &resp.frames {
+                    let arrow = if f.sent {
+                        format!("{cyan}→{reset}")
+                    } else {
+                        format!("{green}←{reset}")
+                    };
+                    let kind = if f.kind == "text" {
+                        String::new()
+                    } else {
+                        format!("{dim}[{}]{reset} ", f.kind)
+                    };
+                    println!("  {arrow} {dim}{:>6}ms{reset} {kind}{}", f.at_ms, f.data);
+                }
+            }
+            println!("{dim}──{reset} {body_title}");
+            match &res.raw_body {
+                Some(raw) => println!(
+                    "{dim}<二进制响应 {} 字节；用 --save-body <文件> 保存>{reset}",
+                    raw.len()
+                ),
+                None => println!("{}", pretty_json_colored(&resp.body)),
+            }
+            if resp.protocol == Protocol::Exec && !resp.stderr.is_empty() {
+                println!("{dim}──{reset} 标准错误");
+                println!("{}", resp.stderr.trim_end());
+            }
+            if let Some(file) = save_body {
+                let bytes: &[u8] = res
+                    .raw_body
+                    .as_deref()
+                    .map(|b| b.as_slice())
+                    .unwrap_or(resp.body.as_bytes());
+                match codebaby_core::fsx::write(file, bytes) {
+                    Ok(()) => println!(
+                        "{green}✔{reset} 响应体已保存 {file}（{} 字节）",
+                        bytes.len()
+                    ),
+                    Err(e) => eprintln!("\x1b[31m保存失败 {file}: {e}{reset}"),
+                }
+            }
+            if suggest {
+                let status = if resp.protocol == codebaby_core::config::Protocol::Grpc {
+                    format!("\"{}\"", res.status_text())
+                } else {
+                    resp.status.to_string()
+                };
+                let exit_code =
+                    (resp.protocol == codebaby_core::config::Protocol::Exec).then_some(resp.status);
+                print_suggestions(&status, &resp.body, res.status_is_bad(), exit_code);
+            }
         }
     }
     if !res.tests.is_empty() {

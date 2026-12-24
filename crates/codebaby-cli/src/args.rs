@@ -223,6 +223,12 @@ pub(crate) enum Cmd {
         /// Web 用例显示浏览器窗口（缺省无界面运行）
         #[arg(long)]
         headed: bool,
+        /// 流式响应按原始帧内容输出（等价 --stream-view raw）
+        #[arg(long, conflicts_with = "stream_view")]
+        raw: bool,
+        /// 流式响应实时展示模式：events（逐事件）/ concat（实时拼接文本）/ raw（原始数据）；未传时有 request.stream.concat 默认 concat，否则 events
+        #[arg(long, value_enum, value_name = "MODE")]
+        stream_view: Option<StreamViewArg>,
     },
     /// 流程：`workflow <key>` 运行；list / show / new / rename / cp / rm / step 管理（与 Desktop 流程编辑器同一实现）
     /// 定义在 codebaby.json 的 workflows 字段；多阶段编排，变量跨步骤自动传递
@@ -417,6 +423,14 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `codebaby send --stream-view` 展示模式
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamViewArg {
+    Events,
+    Concat,
+    Raw,
 }
 
 #[derive(Subcommand)]
