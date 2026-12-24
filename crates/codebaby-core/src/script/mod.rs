@@ -37,6 +37,9 @@ pub struct RespData {
     /// 界面用例（Web / Android）的证据：每一步的记录与截图
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::engine::ui::UiEvidence>,
+    /// HTTP 流式响应汇总（非流式省略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<crate::engine::StreamSummary>,
 }
 
 impl RespData {
@@ -58,6 +61,7 @@ impl RespData {
             protocol: crate::config::Protocol::Http,
             frames: vec![],
             evidence: None,
+            stream: None,
         }
     }
 }

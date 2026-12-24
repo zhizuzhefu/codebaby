@@ -1172,6 +1172,8 @@ impl Runner {
             insecure: spec.insecure.unwrap_or(false),
             follow_redirects: spec.follow_redirects.unwrap_or(false),
             proxy: self.ctx.proxy.clone(),
+            stream: None,
+            stream_disabled: false,
         };
 
         // ---- pre 脚本 ----
@@ -1463,6 +1465,7 @@ impl Runner {
             protocol: Protocol::Exec,
             frames: vec![],
             evidence: None,
+            stream: None,
         };
         Some(Exchanged { resp, outcomes })
     }
@@ -1667,6 +1670,8 @@ impl Runner {
                 sent: true,
                 kind: "message".into(),
                 data: m.to_string(),
+                event: None,
+                id: None,
                 at_ms: 0,
             })
             .collect();
@@ -1674,6 +1679,8 @@ impl Runner {
             sent: false,
             kind: "message".into(),
             data: m.to_string(),
+            event: None,
+            id: None,
             at_ms: reply.time_ms,
         }));
         let resp = RespData {
@@ -1686,6 +1693,7 @@ impl Runner {
             protocol: Protocol::Grpc,
             frames,
             evidence: None,
+            stream: None,
         };
         Some(Exchanged {
             resp,
@@ -1837,6 +1845,7 @@ impl Runner {
                 protocol: Protocol::Ws,
                 frames: vec![],
                 evidence: None,
+                stream: None,
             };
             return Some(Exchanged { resp, outcomes });
         }
@@ -2058,6 +2067,7 @@ impl Runner {
             protocol: Protocol::Ws,
             frames: session.frames.clone(),
             evidence: None,
+            stream: None,
         };
         Some(Exchanged { resp, outcomes })
     }

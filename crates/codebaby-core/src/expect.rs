@@ -454,12 +454,22 @@ pub fn lint_path(path: &str) -> Option<String> {
     parse_path(path).err()
 }
 
+/// 按路径从 JSON 取单个值（不支持 `[*]` 通配符）
+pub fn select_value<'a>(root: &'a Value, path: &str) -> Result<Option<&'a Value>, String> {
+    let sel = select(root, path)?;
+    if sel.wildcard {
+        return Err("路径不能包含 [*]".into());
+    }
+    Ok(sel.items.first().and_then(|(_, v)| *v))
+}
+
 // ---------------------------------------------------------------- 路径
 
 #[derive(Debug, Clone, PartialEq)]
 enum Seg {
     Key(String),
     Index(usize),
+    NegIndex(usize),
     All,
 }
 
@@ -517,10 +527,15 @@ fn parse_path(path: &str) -> Result<Vec<Seg>, String> {
             let inner = rest[1..close].trim();
             segs.push(match inner {
                 "*" => Seg::All,
-                n => Seg::Index(
-                    n.parse()
-                        .map_err(|_| format!("路径 {path} 的 [{n}] 不是下标（用 [0] / [*]）"))?,
-                ),
+                s if s.starts_with('-') => {
+                    let n: usize = s[1..].parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("路径 {path} 的 [{inner}] 不是下标（用 [0] / [-1] / [*]）")
+                    })?;
+                    Seg::NegIndex(n)
+                }
+                n => Seg::Index(n.parse().map_err(|_| {
+                    format!("路径 {path} 的 [{n}] 不是下标（用 [0] / [-1] / [*]）")
+                })?),
             });
             rest = &rest[close + 1..];
             if !rest.is_empty() && !rest.starts_with('[') {
@@ -548,6 +563,13 @@ fn select<'a>(root: &'a Value, path: &str) -> Result<Selection<'a>, String> {
                     v.and_then(|v| match v {
                         Value::Array(a) => a.get(*i),
                         Value::Object(m) => m.get(&i.to_string()),
+                        _ => None,
+                    }),
+                )),
+                (Seg::NegIndex(n), v) => next.push((
+                    format!("{at}[-{n}]"),
+                    v.and_then(|v| match v {
+                        Value::Array(a) => a.len().checked_sub(*n).and_then(|idx| a.get(idx)),
                         _ => None,
                     }),
                 )),
@@ -2098,5 +2120,27 @@ mod tests {
             c.failures[0].detail.as_deref(),
             Some("exec:stdout 这类来源只能用在 exec 用例")
         );
+    }
+
+    #[test]
+    fn negative_array_index_and_select_value() {
+        let root = json!({
+            "items": [
+                {"id": "a", "n": 1},
+                {"id": "b", "n": 2},
+                {"id": "c", "n": 3}
+            ],
+            "empty": []
+        });
+        assert_eq!(
+            select_value(&root, "items[-1].id").unwrap(),
+            Some(&json!("c"))
+        );
+        assert_eq!(select_value(&root, "items[-2].n").unwrap(), Some(&json!(2)));
+        assert_eq!(select_value(&root, "items[-4].id").unwrap(), None);
+        assert_eq!(select_value(&root, "empty[-1]").unwrap(), None);
+        assert_eq!(select_value(&root, "$").unwrap(), Some(&root));
+        assert!(select_value(&root, "items[*].id").is_err());
+        assert!(lint_path("items[-0]").is_some());
     }
 }

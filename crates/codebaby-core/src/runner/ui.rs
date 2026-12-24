@@ -876,6 +876,7 @@ impl Runner {
             protocol: Protocol::Web,
             frames: vec![],
             evidence: Some(evidence),
+            stream: None,
         };
         drop(page);
         // 用例窗口关掉后，留下的空白窗口仍停在录制区域（D8）
@@ -1001,6 +1002,7 @@ impl Runner {
             protocol: Protocol::Android,
             frames: vec![],
             evidence: Some(evidence),
+            stream: None,
         };
         Some(Exchanged { resp, outcomes })
     }
@@ -1076,6 +1078,7 @@ impl Runner {
             protocol: Protocol::Desktop,
             frames: vec![],
             evidence: Some(evidence),
+            stream: None,
         };
         Some(Exchanged { resp, outcomes })
     }
@@ -1153,6 +1156,7 @@ impl Runner {
             protocol: Protocol::Vnc,
             frames: vec![],
             evidence: Some(evidence),
+            stream: None,
         };
         Some(Exchanged { resp, outcomes })
     }

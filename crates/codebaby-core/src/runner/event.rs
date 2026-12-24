@@ -5,6 +5,7 @@
 //! （`loopProgress`：界面用例里最外层 `repeat` 每开始一轮一条，循环里的步骤本身不逐条推送）
 //! （`stepStarted` / `stepFinished` 仅流程 / verify 运行出现）
 use crate::engine::ui::StepRecord;
+use crate::engine::{Frame, StreamFormat};
 use crate::report::{CaseReport, RunReport};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,18 @@ pub enum RunEvent {
     CaseStarted { file: String, name: String },
     #[serde(rename_all = "camelCase")]
     Log { file: String, line: String },
+    /// HTTP 流式响应头到达（TTFB 时刻发出，不等流结束）
+    #[serde(rename_all = "camelCase")]
+    StreamStarted {
+        file: String,
+        status: u16,
+        format: StreamFormat,
+        ttfb_ms: u64,
+        headers: Vec<(String, String)>,
+    },
+    /// HTTP 流式响应解析到单帧（实时推送）
+    #[serde(rename_all = "camelCase")]
+    StreamFrame { file: String, frame: Frame },
     /// 界面用例刚完成的一步（`dir` 是证据目录，`step.screenshot` 在其中；用例结束后同样的记录在 `caseFinished` 的 `response.evidence` 里）
     #[serde(rename_all = "camelCase")]
     UiStep {

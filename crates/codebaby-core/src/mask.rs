@@ -1541,6 +1541,8 @@ mod tests {
             sent: true,
             kind: "text".into(),
             data: r#"{"type":"auth","token":"tk-0123456789"}"#.into(),
+            event: None,
+            id: None,
             at_ms: 0,
         }];
         c.response = Some(resp);

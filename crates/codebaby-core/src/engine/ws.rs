@@ -216,6 +216,8 @@ impl WsSession {
             sent,
             kind: kind.into(),
             data,
+            event: None,
+            id: None,
             at_ms,
         });
         self.frames.len() - 1
@@ -438,6 +440,8 @@ mod tests {
             sent: false,
             kind: kind.into(),
             data: data.into(),
+            event: None,
+            id: None,
             at_ms: 0,
         };
         assert_eq!(

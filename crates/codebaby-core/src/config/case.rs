@@ -188,6 +188,9 @@ impl TestCase {
             if let Some(b) = &r.body {
                 texts.extend(b.texts());
             }
+            if let Some(s) = &r.stream {
+                texts.extend(s.texts());
+            }
         }
         if let Some(g) = &self.grpc {
             texts.extend(g.texts());
@@ -456,6 +459,65 @@ pub struct RequestSpec {
     /// 跟随 3xx 重定向
     #[serde(default)]
     pub follow_redirects: Option<bool>,
+    /// 流式响应配置（SSE / NDJSON / chunk）；省略时 2xx 流式 Content-Type 自动开启，false 显式禁用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamSpec>,
+}
+
+/// 流式响应配置：`true`/`false` 简写，或对象 `{format, idleTimeoutMs, maxEvents, until, concat}`
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum StreamSpec {
+    Enabled(bool),
+    Config(StreamConfig),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StreamConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<crate::engine::StreamFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concat: Option<String>,
+}
+
+impl StreamSpec {
+    /// 是否显式禁用自动流式检测（`request.stream: false`）
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, StreamSpec::Enabled(false))
+    }
+
+    /// 转为执行选项；`false` 返回 `None`，`true` 返回默认 `auto`
+    pub fn to_options(
+        &self,
+        render: impl Fn(&str) -> String,
+    ) -> Option<crate::engine::StreamOptions> {
+        match self {
+            StreamSpec::Enabled(false) => None,
+            StreamSpec::Enabled(true) => Some(crate::engine::StreamOptions::default()),
+            StreamSpec::Config(c) => Some(crate::engine::StreamOptions {
+                format: c.format.unwrap_or_default(),
+                idle_timeout_ms: c.idle_timeout_ms,
+                max_events: c.max_events,
+                until: c.until.as_deref().map(&render),
+                concat: c.concat.as_deref().map(&render),
+            }),
+        }
+    }
+
+    /// 可能含 `{{var}}` 的文本（`until` 与 `concat`）
+    pub fn texts(&self) -> Vec<String> {
+        match self {
+            StreamSpec::Config(c) => c.until.iter().chain(c.concat.iter()).cloned().collect(),
+            StreamSpec::Enabled(_) => vec![],
+        }
+    }
 }
 
 /// 键值表（headers / query）的值：字符串简写，或带启用开关的完整形态
@@ -811,5 +873,73 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(bad).unwrap();
             assert!(!compiled.is_valid(&v), "{bad}");
         }
+    }
+
+    #[test]
+    fn stream_spec_roundtrip_and_unknown_field_rejected() {
+        // true / false 简写
+        let r_true: RequestSpec =
+            serde_json::from_str(r#"{"method":"POST","url":"http://x","stream":true}"#).unwrap();
+        assert_eq!(r_true.stream, Some(StreamSpec::Enabled(true)));
+        assert!(!r_true.stream.as_ref().unwrap().is_disabled());
+        assert_eq!(
+            r_true.stream.as_ref().unwrap().to_options(str::to_string),
+            Some(crate::engine::StreamOptions::default())
+        );
+        assert_eq!(serde_json::to_value(&r_true).unwrap()["stream"], true);
+
+        let r_false: RequestSpec =
+            serde_json::from_str(r#"{"method":"GET","url":"http://x","stream":false}"#).unwrap();
+        assert_eq!(r_false.stream, Some(StreamSpec::Enabled(false)));
+        assert!(r_false.stream.as_ref().unwrap().is_disabled());
+        assert_eq!(
+            r_false.stream.as_ref().unwrap().to_options(str::to_string),
+            None
+        );
+        assert_eq!(serde_json::to_value(&r_false).unwrap()["stream"], false);
+
+        // 对象形态往返与变量渲染、request_texts 收集
+        let raw = r#"{"request":{"method":"POST","url":"http://x","stream":{"format":"sse","idleTimeoutMs":5000,"maxEvents":10,"until":"{{done}}","concat":"{{path}}"}}}"#;
+        let c: TestCase = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["request"]["stream"],
+            serde_json::from_str::<serde_json::Value>(raw).unwrap()["request"]["stream"]
+        );
+        let texts = c.request_texts();
+        assert!(texts.contains(&"{{done}}".to_string()), "{texts:?}");
+        assert!(texts.contains(&"{{path}}".to_string()), "{texts:?}");
+        let opts = c
+            .request
+            .as_ref()
+            .unwrap()
+            .stream
+            .as_ref()
+            .unwrap()
+            .to_options(|s| s.replace("{{done}}", "[DONE]").replace("{{path}}", "delta"));
+        assert_eq!(
+            opts,
+            Some(crate::engine::StreamOptions {
+                format: crate::engine::StreamFormat::Sse,
+                idle_timeout_ms: Some(5000),
+                max_events: Some(10),
+                until: Some("[DONE]".into()),
+                concat: Some("delta".into()),
+            })
+        );
+
+        // 未知字段拒绝
+        assert!(serde_json::from_str::<RequestSpec>(
+            r#"{"method":"GET","url":"http://x","stream":{"format":"sse","unknown":1}}"#
+        )
+        .is_err());
+
+        // Frame 老 JSON 兼容反序列化 & 非流式序列化不含 event/id
+        let old_frame: crate::engine::Frame =
+            serde_json::from_str(r#"{"sent":false,"kind":"text","data":"hi","atMs":12}"#).unwrap();
+        assert_eq!(old_frame.event, None);
+        assert_eq!(old_frame.id, None);
+        let v = serde_json::to_value(&old_frame).unwrap();
+        assert!(v.get("event").is_none());
+        assert!(v.get("id").is_none());
     }
 }

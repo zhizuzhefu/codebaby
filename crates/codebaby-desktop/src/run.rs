@@ -545,6 +545,7 @@ impl RunState {
                     text: line,
                     notice: false,
                 }),
+                RunEvent::StreamStarted { .. } | RunEvent::StreamFrame { .. } => {}
                 RunEvent::Notice { message } => {
                     if send && message.starts_with("先运行前置用例") {
                         cx.emit(RunStateEvent::Prerequisite(message.clone()));
