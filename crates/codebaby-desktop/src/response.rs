@@ -2117,6 +2117,7 @@ impl ResponsePanel {
                                         .ghost()
                                         .label(if expanded { "收起 JSON" } else { "格式化" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             if !this.expanded_frames.remove(&ix) {
                                                 this.expanded_frames.insert(ix);
                                             }
