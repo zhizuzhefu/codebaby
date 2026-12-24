@@ -709,7 +709,25 @@ fn check_protocol(
         }
     }
     match case.protocol() {
-        Protocol::Http => {}
+        Protocol::Http => {
+            if let Some(crate::config::case::StreamSpec::Config(sc)) =
+                case.request.as_ref().and_then(|r| r.stream.as_ref())
+            {
+                if let Some(concat) = sc.concat.as_deref() {
+                    let trimmed = concat.trim();
+                    if !trimmed.is_empty() && trimmed != "$" && !has_var(trimmed) {
+                        if let Some(err) = crate::expect::lint_path(trimmed) {
+                            push("request-stream", format!("request.stream.concat：{err}"));
+                        } else if trimmed.contains('*') {
+                            push(
+                                "request-stream",
+                                "request.stream.concat：拼接路径不能包含 [*]，请写具体下标".into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Protocol::Exec => check_exec(case, &mut push),
         Protocol::Grpc => {
             let g = case.grpc.as_ref().unwrap();
@@ -1597,6 +1615,7 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
     let single = case.spec_error().is_none();
     let is_exec = single && case.exec.is_some();
     let not_exec = single && case.exec.is_none();
+    let not_http = single && case.request.is_none();
     if is_exec
         && (case.expect_status.is_some()
             || case
@@ -1658,6 +1677,38 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
                 );
             }
         }
+        if let Some(se) = &e.stream {
+            if not_http {
+                push(
+                    "expect-stream",
+                    "expect.stream 只能用在 HTTP 用例（request）中（codebaby guide expect）".into(),
+                );
+            }
+            for (name, want) in [
+                ("ttfbMs", &se.ttfb_ms),
+                ("events", &se.events),
+                ("stopReason", &se.stop_reason),
+                ("concat", &se.concat),
+            ] {
+                for err in want.iter().flat_map(crate::expect::lint_matcher) {
+                    push(
+                        "expect-matcher",
+                        format!("expect.stream.{name}：{err}（codebaby guide expect）"),
+                    );
+                }
+            }
+            for (path, want) in &se.items {
+                if let Some(err) = crate::expect::lint_path(path) {
+                    push("expect-path", format!("expect.stream.items：{err}"));
+                }
+                for err in crate::expect::lint_matcher(want) {
+                    push(
+                        "expect-matcher",
+                        format!("expect.stream.items.{path}：{err}（codebaby guide expect）"),
+                    );
+                }
+            }
+        }
     }
     for (name, from) in &case.capture {
         match from.as_str() {
@@ -1665,6 +1716,29 @@ fn check_expect(case: &TestCase, file: &str, issues: &mut Vec<ValidationIssue>) 
                 "capture-source",
                 format!("capture.{name} 必须是字符串：响应体路径（如 data.token）或 header:名称"),
             ),
+            Some(f) if f.starts_with("stream:") => {
+                let sub = f["stream:".len()..].trim();
+                if not_http {
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：stream: 来源只能用在 HTTP 用例"),
+                    );
+                } else if sub.is_empty() {
+                    push(
+                        "capture-source",
+                        format!("capture.{name}：stream: 后面写 concat 或事件数组路径（如 stream:[-1].id）"),
+                    );
+                } else if sub != "concat" {
+                    if let Some(err) = crate::expect::lint_path(sub) {
+                        push("capture-source", format!("capture.{name}：{err}"));
+                    } else if sub.contains('*') {
+                        push(
+                            "capture-source",
+                            format!("capture.{name}：捕获路径不能包含 [*]，请写具体下标"),
+                        );
+                    }
+                }
+            }
             Some(f) if f.starts_with("exec:") => {
                 let what = &f["exec:".len()..];
                 if not_exec {
@@ -2541,5 +2615,99 @@ mod tests {
                 "{bad_schema} 应报 schema error: {issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn stream_schema_and_rules() {
+        // 合法写法均应通过校验
+        for ok in [
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/events","stream":true}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/events","stream":false}}"#,
+            r#"{"request":{"method":"POST","url":"{{baseUrl}}/chat","stream":{"format":"sse","idleTimeoutMs":3000,"maxEvents":50,"until":"[DONE]","concat":"choices[0].delta.content"}},"expect":{"status":200,"stream":{"ttfbMs":{"lte":2000},"events":{"gte":1},"stopReason":"until","concat":{"contains":"hi"},"items":{"[0].event":"message","[-1].id":{"exists":true},"[*].data":{"exists":true}}}},"capture":{"answer":"stream:concat","lastId":"stream:[-1].id","firstN":"stream:[0].data.n"}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/ndjson","stream":{"format":"ndjson","concat":"$"}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/chunk","stream":{"format":"chunk"}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/auto","stream":{"format":"auto"}}}"#,
+        ] {
+            let r = check_case(ok);
+            assert!(r.is_empty(), "{ok} → {r:?}");
+        }
+
+        // Schema 拒绝：idleTimeoutMs: 0、maxEvents: 0、非法 format、未知字段
+        for bad_schema in [
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"idleTimeoutMs":0}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"maxEvents":0}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"format":"xml"}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"extra":1}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"extra":1}}}"#,
+        ] {
+            let r = check_case(bad_schema);
+            assert!(
+                r.iter().any(|m| m.starts_with("schema:")),
+                "{bad_schema} 应报 schema 错误：{r:?}"
+            );
+        }
+
+        // 非 HTTP 用例写 expect.stream 报 expect-stream
+        for bad_proto in [
+            r#"{"exec":{"run":"echo hi"},"expect":{"stream":{"events":{"gte":1}}}}"#,
+            r#"{"ws":{"url":"ws://127.0.0.1:9/ws","steps":[{"receive":{}}]},"expect":{"stream":{"events":1}}}"#,
+        ] {
+            let r = check_case(bad_proto);
+            assert!(
+                r.iter().any(|m| m.starts_with("expect-stream:")),
+                "{bad_proto} 应报 expect-stream：{r:?}"
+            );
+        }
+
+        // capture: stream:* 校验（非 HTTP、含 [*]、空路径、非法路径）
+        for bad_cap in [
+            r#"{"exec":{"run":"echo hi"},"capture":{"a":"stream:concat"}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"capture":{"a":"stream:[*].id"}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"capture":{"a":"stream:"}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"capture":{"a":"stream:a..b"}}"#,
+        ] {
+            let r = check_case(bad_cap);
+            assert!(
+                r.iter().any(|m| m.starts_with("capture-source:")),
+                "{bad_cap} 应报 capture-source：{r:?}"
+            );
+        }
+
+        // request.stream.concat 含 [*] 或非法路径报 request-stream
+        for bad_concat in [
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"concat":"choices[*].delta"}}}"#,
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s","stream":{"concat":"choices..delta"}}}"#,
+        ] {
+            let r = check_case(bad_concat);
+            assert!(
+                r.iter().any(|m| m.starts_with("request-stream:")),
+                "{bad_concat} 应报 request-stream：{r:?}"
+            );
+        }
+
+        // expect.stream 运算符与 items 路径校验
+        let r = check_case(
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"ttfbMs":{"ltee":100}}}}"#,
+        );
+        assert!(
+            r.iter().any(|m| m.starts_with("expect-matcher:")),
+            "{r:?}"
+        );
+        let r = check_case(
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"items":{"[0]..data":"x"}}}}"#,
+        );
+        assert!(r.iter().any(|m| m.starts_with("expect-path:")), "{r:?}");
+        let r = check_case(
+            r#"{"request":{"method":"GET","url":"{{baseUrl}}/s"},"expect":{"stream":{"items":{"[0].data":{"containz":"x"}}}}}"#,
+        );
+        assert!(
+            r.iter().any(|m| m.starts_with("expect-matcher:")),
+            "{r:?}"
+        );
+
+        // guide ref 包含 request.stream 与 expect.stream
+        let ref_doc = crate::guide::topic("ref").expect("ref 主题");
+        assert!(ref_doc.contains("| `request.stream` |"), "{ref_doc}");
+        assert!(ref_doc.contains("| `expect.stream` |"), "{ref_doc}");
     }
 }

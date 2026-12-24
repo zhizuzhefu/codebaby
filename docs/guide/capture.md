@@ -11,10 +11,18 @@
 ```
 
 - 来源：响应体路径（写法同 expect，不能含 `[*]`），或 `header:响应头名`
+- HTTP 流式响应（SSE / NDJSON / chunk）还可写 `stream:concat`（拼接文本）或 `stream:<事件数组路径>`（如 `stream:[-1].id`、`stream:[0].event`、`stream:[-1].data.content`，不能含 `[*]`，保留 JSON 原生类型）
 - exec 用例（`guide exec`）还可写 `exec:stdout` / `exec:stderr`（去掉末尾换行）和 `exec:exitCode`；其他路径按 stdout 的 JSON 取
 - 值保留原类型：数字仍是数字，`{{orderId}}` 渲染为 `1001`
 - 取不到值 → 本用例失败：`capture token ← data.token → 响应中没有 data.token`
 - 捕获在断言之前完成，本用例的 expect 里也能用 `{{token}}`
+
+```json fragment
+"capture": {
+  "answer": "stream:concat",
+  "lastEventId": "stream:[-1].id"
+}
+```
 
 ## 串联：前一个捕获，后一个引用
 

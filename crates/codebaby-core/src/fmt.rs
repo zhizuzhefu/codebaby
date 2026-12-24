@@ -46,8 +46,16 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
             }
         }
     }
-    // expect 内部：exitCode → stdout → stderr（exec 用例）→ status → headers → body（body 内按书写顺序，不重排）
-    const EXPECT_ORDER: [&str; 6] = ["exitCode", "stdout", "stderr", "status", "headers", "body"];
+    // expect 内部：exitCode → stdout → stderr（exec 用例）→ status → headers → body → stream（body 内按书写顺序，不重排）
+    const EXPECT_ORDER: [&str; 7] = [
+        "exitCode",
+        "stdout",
+        "stderr",
+        "status",
+        "headers",
+        "body",
+        "stream",
+    ];
     if let Some(exp) = out.get_mut("expect").and_then(|e| e.as_object_mut()) {
         let mut ordered = serde_json::Map::new();
         for key in EXPECT_ORDER {
@@ -74,6 +82,7 @@ pub fn canonical_case(d: &serde_json::Value) -> serde_json::Value {
             "query",
             "headers",
             "body",
+            "stream",
             "timeoutMs",
             "retry",
             "insecure",
@@ -1086,5 +1095,60 @@ mod tests {
             pos("vnc") < pos("video") && pos("video") < pos("workflows"),
             "{keys:?}"
         );
+    }
+
+    #[test]
+    fn stream_order_and_preserve_false() {
+        let d = json!({
+            "name": "sse",
+            "request": {
+                "timeoutMs": 5000,
+                "stream": {"format": "sse", "until": "[DONE]"},
+                "body": {"json": {"q": "hi"}},
+                "url": "{{baseUrl}}/chat",
+                "method": "POST"
+            },
+            "expect": {
+                "stream": {"events": {"gte": 1}, "stopReason": "until"},
+                "body": {"$": {"contains": "data:"}},
+                "headers": {"Content-Type": {"contains": "event-stream"}},
+                "status": 200
+            }
+        });
+        let c = canonical_case(&d);
+        let req_keys: Vec<&str> = c["request"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(req_keys, ["method", "url", "body", "stream", "timeoutMs"]);
+        let exp_keys: Vec<&str> = c["expect"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(exp_keys, ["status", "headers", "body", "stream"]);
+
+        // request.stream: false 不被清理，且排在 body 之后、timeoutMs 之前
+        let disabled = json!({
+            "name": "no-stream",
+            "request": {
+                "timeoutMs": 3000,
+                "stream": false,
+                "url": "{{baseUrl}}/events",
+                "method": "GET"
+            }
+        });
+        let c_dis = canonical_case(&disabled);
+        assert_eq!(c_dis["request"]["stream"], json!(false));
+        let dis_keys: Vec<&str> = c_dis["request"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(dis_keys, ["method", "url", "stream", "timeoutMs"]);
     }
 }

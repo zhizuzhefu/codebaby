@@ -107,6 +107,45 @@
 - `stdout` / `stderr`：比较前去掉末尾换行；字符串 = 相等，也可写 `contains` / `matches` / `len` 等运算符
 - 求值顺序 exitCode → stdout → stderr → body；这三项只能写在 exec 用例里，HTTP 用例写了 `validate` 会报错
 
+## HTTP 流式响应：request.stream 与 expect.stream
+
+HTTP 2xx 响应的 `Content-Type` 为 `text/event-stream`、`application/x-ndjson` 或 `application/jsonl` 时，不写 `request.stream` 也会自动按流式解析；非 2xx（如 401/500）自动回落为普通响应。需要显式指定格式、超时、停止条件或文本拼接时写 `request.stream`（写 `false` 可禁用自动流式检测）：
+
+```json case
+{
+  "name": "流式对话",
+  "request": {
+    "method": "POST",
+    "url": "{{baseUrl}}/chat/completions",
+    "body": { "json": { "stream": true, "prompt": "你好" } },
+    "stream": {
+      "format": "sse",
+      "idleTimeoutMs": 5000,
+      "maxEvents": 100,
+      "until": "[DONE]",
+      "concat": "choices[0].delta.content"
+    }
+  },
+  "expect": {
+    "status": 200,
+    "stream": {
+      "ttfbMs": { "lte": 2000 },
+      "events": { "gte": 1 },
+      "stopReason": "until",
+      "concat": { "contains": "你好" },
+      "items": {
+        "[0].event": "message",
+        "[-1].data": "[DONE]"
+      }
+    }
+  }
+}
+```
+
+- `request.stream`：`true` / `false`，或对象 `{format, idleTimeoutMs, maxEvents, until, concat}`（`format`: `"auto"` / `"sse"` / `"ndjson"` / `"chunk"`）
+- `expect.stream` 仅用于 HTTP 用例，支持 `ttfbMs`（首字节毫秒）、`events`（非心跳事件数）、`stopReason`（`eof` / `until` / `max_events` / `cancelled` / `idle_timeout` / `timeout`）、`concat`（拼接文本）与 `items`（非心跳事件数组，元素为 `{kind, event?, id?, atMs, data}`，`data` 可解析为 JSON 时取 JSON 值否则字符串；路径支持负下标如 `[-1].id`、`[-1].data.content` 与 `[*]`）
+- `expect.body` 仍保留给原始响应体文本，可与 `expect.stream` 并存；非流式响应执行带 `expect.stream` 的用例时会报错
+
 ## 失败信息
 
 ```text

@@ -46,7 +46,7 @@ codebaby validate -e dev --report json
 ]
 ```
 
-- error 规则：`schema` `json-parse` `serde-parse` `script-syntax` `expect-path` `expect-matcher` `expect-status-dup` `capture-source` `cases-file` `multipart-file` `workflow-path` `workflow-env` `workflow-needs` `env-missing`
+- error 规则：`schema` `json-parse` `serde-parse` `script-syntax` `expect-path` `expect-matcher` `expect-status-dup` `expect-stream` `request-stream` `capture-source` `cases-file` `multipart-file` `workflow-path` `workflow-env` `workflow-needs` `env-missing`
 - warn 规则（写法建议，消息里带 `guide <主题>`）：`prefer-expect` `prefer-capture` `legacy-expect-status` `long-js-test` `hardcoded-base-url` `redundant-number` `env-guard-script` `undefined-var` `workflow-empty` `workflow-needs`（依赖的流程固定了别的环境）
 - `"fixable": true` 的由 `codebaby fmt --fix` 自动改写（语义不变）；`codebaby fmt --fix --check` 只列出不改
 
@@ -59,9 +59,11 @@ codebaby run --failed                  # 只重跑最近失败的，自动带上
 codebaby run --video                   # Web 用例真实录屏并产出过程包（同 --video=always；带值须写等号：--video=failed / --video=off），见 `codebaby guide video`
 codebaby run --tag smoke --name 登录   # 过滤
 codebaby send collections/orders/01-创建订单.json --suggest   # 单发：完整响应 + 建议的 expect / capture
+codebaby send collections/chat/01-流式对话.json --stream-view concat --suggest   # 流式实时输出（events / concat / raw，--raw 等价 --stream-view raw，与 --stream-view 互斥）
 ```
 
 - `send` 用到前面用例捕获的变量（如 `token`）时，自动先运行捕获它的用例
+- `send` 调试 HTTP 流式响应时，响应头到达即打印状态、TTFB 与响应头，并边收边实时打印每帧（未传 `--raw` / `--stream-view` 时，配置了 `request.stream.concat` 默认 `concat`，否则 `events`）；流结束输出统计尾行与 `--suggest`（含 `expect.stream` 与 `capture: stream:*` 建议）。Unix 上按第 1 次 Ctrl-C（`SIGINT`）优雅中止流、保留已收帧并继续输出尾行 / `--save-body` / `--suggest`，以退出码 `130` 退出；第 2 次 Ctrl-C 立即强制退出
 
 - `--video` / `--video=always|failed|off`：`run`、`workflow <key>`、`verify` 共有，覆盖 `codebaby.json` 的 `video.mode`；只支持本机执行（远端 Runner 会拒绝，须加 `--local` 或 `--video=off`），`send` 不录屏。前置条件、产物与隐私提示见 `codebaby guide video`，格式规范见 `codebaby guide process`
 - `results[].tests[]`：`{expr, pass, detail}`，如 `{"expr": "body.code = 0", "pass": false, "detail": "期望 0，实际 4030001"}`

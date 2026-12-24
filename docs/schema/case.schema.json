@@ -146,12 +146,40 @@
           "type": "object",
           "description": "响应体路径 → 期望值。路径用点号分段：data.user.name；数组下标 data.items[0] 或 data.items.0；data.items[*].id 表示每个元素都要满足；$ 表示整个响应体（非 JSON 响应可用 {\"$\": {\"contains\": \"ok\"}}）。gRPC：响应消息（流式为消息数组，用 [*] / [0] / $ 断言）；WebSocket：收到的全部消息数组",
           "additionalProperties": { "$ref": "#/definitions/matcher" }
+        },
+        "stream": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "HTTP 流式响应断言（仅用于 HTTP 用例）：首字节耗时、非心跳事件数、停止原因、拼接文本与事件数组路径",
+          "properties": {
+            "ttfbMs": {
+              "$ref": "#/definitions/matcher",
+              "description": "首字节耗时（毫秒）"
+            },
+            "events": {
+              "$ref": "#/definitions/matcher",
+              "description": "非心跳事件数"
+            },
+            "stopReason": {
+              "$ref": "#/definitions/matcher",
+              "description": "停止原因：eof / until / max_events / cancelled / idle_timeout / timeout"
+            },
+            "concat": {
+              "$ref": "#/definitions/matcher",
+              "description": "按 request.stream.concat 拼接后的文本（未配 concat 时按纯文本帧拼接）"
+            },
+            "items": {
+              "type": "object",
+              "description": "非心跳事件数组路径 → 期望值（元素为 {kind, event?, id?, atMs, data}，支持负下标如 [-1].id、[-1].data.content 与 [*]）",
+              "additionalProperties": { "$ref": "#/definitions/matcher" }
+            }
+          }
         }
       }
     },
     "capture": {
       "type": "object",
-      "description": "声明式捕获（推荐，不用写 post 脚本）：变量名 → 来源。来源是响应体路径（如 data.token、data.items[0].id），或 header:名称（如 header:X-Trace-Id）；exec 用例还可写 exec:stdout / exec:stderr / exec:exitCode。捕获的变量后续用例可用 {{变量名}} 引用；取不到值时本用例失败",
+      "description": "声明式捕获（推荐，不用写 post 脚本）：变量名 → 来源。来源是响应体路径（如 data.token、data.items[0].id），或 header:名称（如 header:X-Trace-Id）；HTTP 流式响应还可写 stream:concat 或 stream:<事件数组路径>（如 stream:[-1].id、stream:[0].data.content，不能含 [*]）；exec 用例还可写 exec:stdout / exec:stderr / exec:exitCode。捕获的变量后续用例可用 {{变量名}} 引用；取不到值时本用例失败",
       "additionalProperties": { "type": "string", "minLength": 1 }
     },
     "cases": {
@@ -319,6 +347,13 @@
             }
           ]
         },
+        "stream": {
+          "description": "HTTP 流式响应：true 启用自动检测，false 禁用自动检测，或写对象配置 format / idleTimeoutMs / maxEvents / until / concat",
+          "oneOf": [
+            { "type": "boolean" },
+            { "$ref": "#/definitions/stream" }
+          ]
+        },
         "timeoutMs": {
           "type": "integer",
           "minimum": 1,
@@ -332,6 +367,36 @@
         },
         "insecure": { "type": "boolean", "default": false, "description": "跳过 TLS 证书校验（curl -k）" },
         "followRedirects": { "type": "boolean", "default": false, "description": "跟随 3xx 重定向（curl -L）" }
+      }
+    },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "HTTP 流式响应配置（SSE / NDJSON / chunk）：按 Content-Type 自动检测，或显式指定格式、空闲超时、停止条件与文本拼接路径",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": ["auto", "sse", "ndjson", "chunk"],
+          "description": "流式解析格式：auto（缺省，2xx 且 Content-Type 为 text/event-stream / application/x-ndjson / application/jsonl 时自动启用）、sse、ndjson、chunk"
+        },
+        "idleTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "空闲超时毫秒（超过该时长未收到任何帧或心跳则中止流）"
+        },
+        "maxEvents": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "最多接收的非心跳事件数，达到后优雅停止"
+        },
+        "until": {
+          "type": "string",
+          "description": "停止条件子串：非心跳事件 data 包含该子串时优雅停止（如 \"[DONE]\"），支持 {{var}}"
+        },
+        "concat": {
+          "type": "string",
+          "description": "文本拼接路径：从每条非心跳事件 JSON data 中提取并拼接为 concat_text（如 \"choices[0].delta.content\"），支持 {{var}}"
+        }
       }
     },
     "matcher": {
